@@ -1,0 +1,23 @@
+.venv/
+target/
+__pycache__/
+*.pyc
+*.pcap
+*.db
+figures/
+.pytest_cache/
+*.egg-info/
+
+# runtime-generated (DESIGN.md §1)
+fixtures/certs/
+runs/
+calibration.json
+*.calibration.json
+.gstack/
+
+# Datasets we DO ship (the gzipped run-1 database and derived CSVs) — these
+# negations must come after the *.db and figures/ rules above.
+!data/
+!data/*.gz
+!data/**/*.csv
+!data/README.md

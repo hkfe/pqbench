@@ -1,0 +1,946 @@
+"""``ResultRepository`` — the ONLY module in the pqbench package that contains SQL.
+
+Design (DESIGN.md §9.4):
+
+* ``sqlite3`` with ``journal_mode=DELETE`` (deliberately **not** WAL: the sweep
+  runs as root and WAL would leave root-owned ``-wal``/``-shm`` sidecars next to
+  the user's database), ``foreign_keys=ON`` on every connection, and explicit
+  commits — ``insert_trial`` commits immediately so a crash three hours into a
+  sweep loses at most the trial in flight, ``insert_packets`` writes one batch
+  per trial in a single transaction.
+* Row <-> dataclass conversion is by column name through the models'
+  ``to_row``/``from_row``; the INSERT statements are generated once, at import
+  time, from ``dataclasses.fields`` so a new column is added in exactly two
+  places (``schema.sql`` and the model).
+* :meth:`ResultRepository.read_snapshot` groups a set of reads into one
+  ``BEGIN DEFERRED`` / rollback-only transaction, so a live reader (the dashboard)
+  never assembles one payload out of several points in time.
+* The one place a caller-supplied column list becomes SQL is
+  :meth:`ResultRepository.fetch_metric_rows`; it is validated against the
+  :data:`METRIC_COLUMNS` allow-list and rejects anything else with ``ValueError``.
+* Schema compatibility is checked up front (:meth:`ResultRepository.check_schema`):
+  on first open every table that already exists must have every column its model
+  has, and ``PRAGMA user_version`` must be 0 (never stamped) or exactly :data:`SCHEMA_VERSION`;
+  ``init_schema`` re-checks after creating the tables and stamps the version.
+  The raw ``sqlite3.Connection`` is private — nothing outside this module can run SQL.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import sqlite3
+import time
+from collections.abc import Iterator, Mapping, Sequence
+from importlib import resources
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Final, NamedTuple, Self, TypeAlias
+
+from pqbench import PqbenchError
+from pqbench.storage.models import (
+    PacketRecord,
+    ProfileCount,
+    ProfileVerification,
+    Run,
+    RunCounts,
+    Trial,
+    TrialKey,
+    column_names,
+    iso_utc_now,
+)
+
+_LOG = logging.getLogger("pqbench.storage")
+
+
+class StorageError(PqbenchError):
+    """Raised for every database-level failure (constraint violation, missing row, unusable file)."""
+
+
+class DatabaseMissingError(StorageError):
+    """The database file does not exist (yet). The dashboard shows 'waiting for sweep to start'."""
+
+
+class DatabaseBusyError(StorageError):
+    """SQLITE_BUSY persisted through every retry (the sweep held the file in its commit phase)."""
+
+
+_MEMORY_PATH: Final[str] = ":memory:"
+"""The ``sqlite3`` spelling of an in-memory database; never valid together with ``read_only``."""
+
+_BUSY_MARKERS: Final[tuple[str, ...]] = ("locked", "busy")
+"""Substrings of the ``sqlite3.OperationalError`` messages that mean SQLITE_BUSY / SQLITE_LOCKED
+(``"database is locked"`` is what SQLITE_BUSY reads as once the connection's own ``timeout`` expired)."""
+
+
+def _is_busy(exc: sqlite3.OperationalError) -> bool:
+    """Whether an operational error is a transient lock conflict worth retrying."""
+    message = str(exc).lower()
+    return any(marker in message for marker in _BUSY_MARKERS)
+
+
+class MetricRow(NamedTuple):
+    """One measured, non-warm-up, successful trial reduced to its condition and the requested metrics.
+
+    It is a plain 7-tuple ``(latency_ms, loss_pct, jitter_ms, kex_group, cert_profile,
+    chain_depth, values)`` exactly as DESIGN.md §9.4 specifies; the names are a
+    convenience. ``values`` maps each requested metric to its raw column value
+    (``None`` when that column is NULL for the trial) — no statistics are computed
+    in SQL, ``analysis/queries.py`` does that with numpy.
+    """
+
+    latency_ms: float
+    loss_pct: float
+    jitter_ms: float
+    kex_group: str
+    cert_profile: str
+    chain_depth: int
+    values: dict[str, float | int | None]
+
+
+Condition: TypeAlias = tuple[float, float, float, str, str, int]
+"""``(latency_ms, loss_pct, jitter_ms, kex_group, cert_profile, chain_depth)``."""
+
+RUN_STATUSES: Final[frozenset[str]] = frozenset({"running", "finished", "aborted"})
+"""Every value the ``runs.status`` CHECK constraint admits (mirrors ``schema.sql``)."""
+
+_FINAL_STATUSES: Final[frozenset[str]] = frozenset({"finished", "aborted"})
+"""The statuses :meth:`ResultRepository.finish_run` may set; only :meth:`ResultRepository.reopen_run`
+returns a run to ``running`` (otherwise a row could carry ``finished_at`` while still ``running``)."""
+
+SCHEMA_VERSION: Final[int] = 2
+"""Stamped into ``PRAGMA user_version`` by :meth:`ResultRepository.init_schema`.
+
+History: 1 = initial schema; 2 = ``profile_verifications.rtt_quantum_ms`` (the print resolution of
+ping's reply lines, without which the stored median/p95 cannot be read honestly -- see DESIGN §13).
+There is no migration: a v1 database must be regenerated.
+
+The column comparison in :meth:`ResultRepository.check_schema` is the primary compatibility
+guard: databases created before this stamp existed carry ``user_version`` 0, which is
+indistinguishable from a current, never-stamped one. Any other value that differs from
+:data:`SCHEMA_VERSION` is refused, naming both versions, so a file written by a newer pqbench
+(or, once this number is bumped, by an older one) never reaches the generated INSERT/SELECT.
+"""
+
+METRIC_COLUMNS: Final[frozenset[str]] = frozenset({
+    # condition / configuration (numeric)
+    "latency_ms", "jitter_ms", "loss_pct", "mtu", "bandwidth_mbit", "configured_rtt_ms",
+    "chain_depth", "repetition_index", "kex_codepoint",
+    # emulation verification
+    "measured_rtt_ms", "measured_rtt_p95_ms", "measured_rtt_min_ms", "measured_rtt_mdev_ms",
+    "ping_replies", "ping_sent",
+    # client-side timing and bytes (Rust CountingStream / Instant)
+    "tcp_connect_ns", "handshake_ns", "total_ns", "server_handshake_ns", "server_total_ns",
+    "bytes_c2s", "bytes_s2c", "client_hello_bytes", "server_flight_bytes",
+    "server_bytes_c2s", "server_bytes_s2c", "server_client_hello_bytes", "server_server_flight_bytes",
+    "peer_cert_chain_bytes", "cert_chain_len",
+    # pcap-derived
+    "packet_count_c2s", "packet_count_s2c", "max_packet_size", "retransmit_count",
+    "data_packet_count_c2s", "data_packet_count_s2c", "direction_changes",
+    "dup_ack_count", "out_of_order_count", "foreign_frames", "bytes_c2s_wire", "bytes_s2c_wire",
+    "client_hello_record_bytes", "server_flight_payload_bytes", "server_flight_wire_bytes",
+    "server_flight_aligned", "hello_retry_request", "selected_group", "syn_mss", "syn_to_synack_ns",
+    "capture_ok", "tcpdump_captured", "tcpdump_received_by_filter", "tcpdump_dropped_by_kernel",
+    # kernel / netem counters
+    "client_tcpi_total_retrans", "server_tcpi_total_retrans", "client_tcpi_snd_mss",
+    "client_tcpi_snd_cwnd", "client_tcpi_rtt_us",
+    "netem_pkts_c2s", "netem_drops_c2s", "netem_pkts_s2c", "netem_drops_s2c",
+    # bookkeeping
+    "server_port", "client_port", "wall_clock_ns", "client_exit_code", "server_exit_code",
+})
+"""Every numeric ``trials`` column that :meth:`ResultRepository.fetch_metric_rows` may select.
+
+Identifiers (``trial_id``, ``run_id``) and the two filter flags (``is_warmup``,
+``success``) are excluded on purpose; ``tests/test_storage.py`` checks this set
+against ``PRAGMA table_info(trials)``.
+"""
+
+# --- prepared statement text, generated once from the models -----------------------------------
+
+_RUN_COLUMNS: Final[tuple[str, ...]] = column_names(Run)
+_TRIAL_COLUMNS: Final[tuple[str, ...]] = column_names(Trial)
+_PACKET_COLUMNS: Final[tuple[str, ...]] = column_names(PacketRecord)
+_VERIFICATION_COLUMNS: Final[tuple[str, ...]] = column_names(ProfileVerification)
+_TABLE_COLUMNS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+    {
+        "runs": _RUN_COLUMNS,
+        "trials": _TRIAL_COLUMNS,
+        "packets": _PACKET_COLUMNS,
+        "profile_verifications": _VERIFICATION_COLUMNS,
+    }
+)
+"""Table -> columns the models expect; :meth:`ResultRepository.check_schema` compares this to ``PRAGMA table_info``."""
+
+
+def _insert_sql(table: str, columns: Sequence[str]) -> str:
+    """``INSERT INTO table (c1, c2, …) VALUES (:c1, :c2, …)`` with named parameters."""
+    return (
+        f"INSERT INTO {table} ({', '.join(columns)}) "
+        f"VALUES ({', '.join(':' + c for c in columns)})"
+    )
+
+
+def _select_sql(table: str, columns: Sequence[str]) -> str:
+    return f"SELECT {', '.join(columns)} FROM {table}"
+
+
+_INSERT_RUN: Final[str] = _insert_sql("runs", _RUN_COLUMNS)
+_INSERT_TRIAL: Final[str] = _insert_sql("trials", _TRIAL_COLUMNS)
+_INSERT_PACKET: Final[str] = _insert_sql("packets", _PACKET_COLUMNS)
+_INSERT_VERIFICATION: Final[str] = _insert_sql("profile_verifications", _VERIFICATION_COLUMNS)
+_SELECT_RUNS: Final[str] = _select_sql("runs", _RUN_COLUMNS)
+_SELECT_TRIALS: Final[str] = _select_sql("trials", _TRIAL_COLUMNS)
+_SELECT_PACKETS: Final[str] = _select_sql("packets", _PACKET_COLUMNS)
+_SELECT_VERIFICATIONS: Final[str] = _select_sql("profile_verifications", _VERIFICATION_COLUMNS)
+
+_TRIAL_KEY_WHERE: Final[str] = (
+    "run_id = ? AND profile_id = ? AND kex_group = ? AND cert_profile = ? "
+    "AND chain_depth = ? AND repetition_index = ?"
+)
+
+
+class ResultRepository:
+    """All database access for pqbench (SPEC §4.4: *no raw SQL anywhere else*).
+
+    The connection is opened lazily on first use, configured with
+    ``PRAGMA foreign_keys = ON`` and ``PRAGMA journal_mode = DELETE`` and checked with
+    :meth:`check_schema` (an older or foreign database is refused on open, not on the
+    first INSERT/SELECT). Use it as a context manager or call :meth:`close`. ``path``
+    may be ``":memory:"``. The ``sqlite3.Connection`` itself is never exposed.
+    Not thread-safe: one repository per thread (the sweep writes from its main thread).
+
+    A repository opened with ``read_only=True`` (see :meth:`open_read_only`) connects through
+    the ``file:...?mode=ro`` URI, never issues a write request (not even the ``journal_mode``
+    PRAGMA), raises :class:`DatabaseMissingError` while the file does not exist, retries reads
+    that hit a lock held by the sweep (``busy_retries`` times, sleeping ``backoff_s * 2**attempt``
+    between attempts) before raising :class:`DatabaseBusyError`, and refuses every write method
+    with ``StorageError`` before touching the connection.
+    """
+
+    def __init__(self, path: Path | str, *, timeout_s: float = 30.0,
+                 read_only: bool = False, busy_retries: int = 0, backoff_s: float = 0.1) -> None:
+        if busy_retries < 0:
+            raise ValueError(f"busy_retries must be >= 0, got {busy_retries!r}")
+        if backoff_s < 0:
+            raise ValueError(f"backoff_s must be >= 0, got {backoff_s!r}")
+        self._path = Path(path)
+        self._timeout_s = float(timeout_s)
+        self._read_only = bool(read_only)
+        self._busy_retries = int(busy_retries)
+        self._backoff_s = float(backoff_s)
+        self._conn: sqlite3.Connection | None = None
+        self._snapshot_depth = 0
+
+    @classmethod
+    def open_read_only(cls, path: Path | str, *, timeout_s: float = 2.0,
+                       busy_retries: int = 3, backoff_s: float = 0.1) -> Self:
+        """A read-only repository for the live dashboard (``file:...?mode=ro``).
+
+        Nothing is opened here (the connection stays lazy) so a not-yet-existing file is fine
+        until the first query, which raises :class:`DatabaseMissingError`; the connection is
+        re-attempted on the next query once the file appears. ``timeout_s`` is the sqlite busy
+        timeout of each attempt; a read still failing with SQLITE_BUSY is retried ``busy_retries``
+        times with exponential back-off (``backoff_s``, 2x per attempt) before
+        :class:`DatabaseBusyError`.
+        """
+        return cls(path, timeout_s=timeout_s, read_only=True, busy_retries=busy_retries, backoff_s=backoff_s)
+
+    # ---- lifecycle -----------------------------------------------------------------------------
+
+    @property
+    def path(self) -> Path:
+        """Database file path (``Path(":memory:")`` for an in-memory database)."""
+        return self._path
+
+    @property
+    def is_read_only(self) -> bool:
+        """Whether this repository was opened read-only (every write method raises ``StorageError``)."""
+        return self._read_only
+
+    @property
+    def is_open(self) -> bool:
+        """Whether a connection is currently held."""
+        return self._conn is not None
+
+    @property
+    def in_transaction(self) -> bool:
+        """Whether the held connection has an uncommitted transaction (``False`` when closed).
+
+        Never opens a connection, so asking a closed repository creates no database file.
+        """
+        return self._conn is not None and self._conn.in_transaction
+
+    @property
+    def _connection(self) -> sqlite3.Connection:
+        """The underlying connection, opened, configured and schema-checked on first access.
+
+        Private on purpose (SPEC §4.4: no SQL outside this module). :meth:`pragmas`,
+        :meth:`table_columns`, :meth:`index_columns` and friends are the sanctioned
+        introspection surface. If :meth:`check_schema` rejects the file (or, read-only, the
+        file is locked through every retry) the connection is closed again and the
+        ``StorageError`` propagates, so the next access starts over.
+        """
+        if self._conn is None:
+            self._conn = self._open()
+            try:
+                self.check_schema()
+            except BaseException:
+                self.close()
+                raise
+        return self._conn
+
+    def _open(self) -> sqlite3.Connection:
+        """Connect and configure a new connection (writable by default, ``mode=ro`` when read-only).
+
+        Read-only: ``:memory:`` is a ``ValueError`` (there is nothing to read), a missing file is
+        :class:`DatabaseMissingError` (checked before connecting so sqlite never creates it),
+        and ``PRAGMA journal_mode = DELETE`` is skipped — it is a write request with no business
+        on a read-only connection (the sweep's DELETE journal is a sibling file the reader only
+        ever reads). ``mode=ro`` is also what lets a root-owned ``0644`` file be read without
+        "attempt to write a readonly database".
+        """
+        try:
+            if self._read_only:
+                if str(self._path) == _MEMORY_PATH:
+                    raise ValueError("an in-memory database cannot be opened read-only (nothing to read)")
+                if not self._path.is_file():
+                    raise DatabaseMissingError(f"database {self._path} does not exist")
+                uri = f"{self._path.resolve().as_uri()}?mode=ro"
+                conn = sqlite3.connect(uri, uri=True, timeout=self._timeout_s, isolation_level="DEFERRED")
+            else:
+                conn = sqlite3.connect(str(self._path), timeout=self._timeout_s, isolation_level="DEFERRED")
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            if not self._read_only:
+                conn.execute("PRAGMA journal_mode = DELETE")
+        except sqlite3.Error as exc:
+            raise StorageError(f"cannot open database {self._path}: {exc}") from exc
+        return conn
+
+    @staticmethod
+    def schema_sql() -> str:
+        """The packaged ``schema.sql`` text."""
+        return resources.files("pqbench.storage").joinpath("schema.sql").read_text(encoding="utf-8")
+
+    def init_schema(self) -> None:
+        """Create tables and indexes (idempotent: every statement uses ``IF NOT EXISTS``), then stamp the version.
+
+        :meth:`check_schema` runs before (on open) and after the script, so a pre-existing
+        database whose tables lack columns the models have raises ``StorageError`` naming the
+        table and columns here instead of failing later with an opaque ``no such column``.
+        A never-stamped database (``PRAGMA user_version`` 0) is stamped with :data:`SCHEMA_VERSION`.
+        ``StorageError`` before anything is opened when the repository is read-only.
+        """
+        self._require_writable("init_schema")
+        try:
+            self._connection.executescript(self.schema_sql())
+        except sqlite3.Error as exc:
+            raise StorageError(f"init_schema failed: {exc}") from exc
+        self.check_schema()
+        if self.schema_version() == 0:
+            with self._transaction("init_schema") as conn:
+                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION:d}")
+
+    def close(self) -> None:
+        """Close the connection (safe to call twice)."""
+        self._snapshot_depth = 0
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    # ---- internals -----------------------------------------------------------------------------
+
+    def _require_writable(self, what: str) -> None:
+        """``StorageError`` when the repository is read-only; called before any connection is touched."""
+        if self._read_only:
+            raise StorageError(f"{what}: repository {self._path} is opened read-only")
+
+    @contextlib.contextmanager
+    def _transaction(self, what: str) -> Iterator[sqlite3.Connection]:
+        """Run a write; commit on success, roll back and raise ``StorageError`` on any failure.
+
+        A read-only repository raises before the connection is opened, so no journal file is
+        ever created next to a database it only watches.
+        """
+        self._require_writable(what)
+        conn = self._connection
+        try:
+            yield conn
+        except sqlite3.IntegrityError as exc:
+            conn.rollback()
+            raise StorageError(f"{what}: constraint violated: {exc}") from exc
+        except sqlite3.Error as exc:
+            conn.rollback()
+            raise StorageError(f"{what}: {exc}") from exc
+        except BaseException:
+            conn.rollback()
+            raise
+        else:
+            conn.commit()
+
+    @contextlib.contextmanager
+    def read_snapshot(self) -> Iterator[None]:
+        """Group several reads into ONE deferred read transaction so they see one committed state.
+
+        ``sqlite3`` starts no transaction for a bare SELECT, so a group of reads normally
+        interleaves with the sweep's per-trial commits and the caller assembles a mixture of
+        points in time (``DASHBOARD-DESIGN.md`` §2.1).  Inside this block every read sees the
+        state committed when the first of them ran.
+
+        ``BEGIN DEFERRED`` takes no lock until that first read, so opening the snapshot itself
+        cannot fail with SQLITE_BUSY; the busy retries of :meth:`_execute_read` still apply to
+        the reads inside it.  The block is re-entrant (only the outermost ``with`` begins and
+        ends the transaction) and **rollback-only** — it never commits, so a read-only
+        repository stays read-only and leaves no journal behind.  ``StorageError`` when a write
+        transaction is already open on the connection.
+        """
+        if self._snapshot_depth == 0 and self.in_transaction:
+            raise StorageError("read_snapshot: a transaction is already open on this repository")
+        if self._snapshot_depth > 0:
+            self._snapshot_depth += 1
+            try:
+                yield
+            finally:
+                self._snapshot_depth -= 1
+            return
+        conn = self._connection  # opened and schema-checked *before* the transaction starts
+        try:
+            conn.execute("BEGIN DEFERRED")
+        except sqlite3.Error as exc:
+            raise StorageError(f"read_snapshot: {exc}") from exc
+        self._snapshot_depth = 1
+        try:
+            yield
+        finally:
+            self._snapshot_depth = 0
+            if self._conn is not None and self._conn.in_transaction:
+                self._conn.rollback()  # a read transaction wrote nothing; never commit
+
+    def _execute_read(self, sql: str, params: Sequence[Any] | dict[str, Any], *, fetch_all: bool) -> Any:
+        """Run one SELECT/PRAGMA, retrying lock conflicts ``busy_retries`` times with exponential back-off.
+
+        Every attempt first waits the connection's own ``timeout``; when sqlite still reports
+        SQLITE_BUSY (``"database is locked"``) the call sleeps ``backoff_s * 2**attempt`` and
+        tries again, then raises :class:`DatabaseBusyError`. With ``busy_retries == 0`` (the
+        default of a writable repository) there is exactly one attempt and a lock conflict
+        raises :class:`DatabaseBusyError` at once — still a ``StorageError``, as before. Any
+        other ``sqlite3`` error is a plain ``StorageError``. Errors raised while *opening* the
+        connection (missing file, refused schema, busy during ``check_schema``) propagate as
+        they are: they carry their own type and have already been retried where applicable.
+        """
+        attempts = self._busy_retries + 1
+        for attempt in range(attempts):
+            try:
+                cursor = self._connection.execute(sql, params)
+                return cursor.fetchall() if fetch_all else cursor.fetchone()
+            except sqlite3.OperationalError as exc:
+                if not _is_busy(exc):
+                    raise StorageError(f"query failed: {exc}") from exc
+                if attempt + 1 >= attempts:
+                    raise DatabaseBusyError(
+                        f"database {self._path} is busy after {attempts} attempt(s): {exc}"
+                    ) from exc
+                delay = self._backoff_s * 2 ** attempt
+                _LOG.debug("database %s is busy (%s); retry %d/%d in %.3f s",
+                           self._path, exc, attempt + 1, self._busy_retries, delay)
+                time.sleep(delay)
+            except sqlite3.Error as exc:
+                raise StorageError(f"query failed: {exc}") from exc
+        raise AssertionError("unreachable: the retry loop always returns or raises")  # pragma: no cover
+
+    def _query(self, sql: str, params: Sequence[Any] | dict[str, Any] = ()) -> list[sqlite3.Row]:
+        rows: list[sqlite3.Row] = self._execute_read(sql, params, fetch_all=True)
+        return rows
+
+    def _query_one(self, sql: str, params: Sequence[Any] | dict[str, Any] = ()) -> sqlite3.Row | None:
+        row: sqlite3.Row | None = self._execute_read(sql, params, fetch_all=False)
+        return row
+
+    # ---- introspection (used by check-env and the tests; keeps PRAGMA text in this module) -----
+
+    def pragmas(self) -> dict[str, Any]:
+        """Current ``journal_mode`` and ``foreign_keys`` settings of this connection."""
+        journal = self._query_one("PRAGMA journal_mode")
+        fkeys = self._query_one("PRAGMA foreign_keys")
+        return {
+            "journal_mode": None if journal is None else str(journal[0]).lower(),
+            "foreign_keys": None if fkeys is None else bool(fkeys[0]),
+        }
+
+    def schema_version(self) -> int:
+        """``PRAGMA user_version``: 0 until :meth:`init_schema` stamps :data:`SCHEMA_VERSION`."""
+        row = self._query_one("PRAGMA user_version")
+        return 0 if row is None else int(row[0])
+
+    def check_schema(self) -> None:
+        """Refuse a database this code cannot use safely; the ``StorageError`` names what is wrong.
+
+        Two guards, run on first open and again at the end of :meth:`init_schema`:
+
+        * ``PRAGMA user_version`` must be 0 (never stamped) or :data:`SCHEMA_VERSION`: above it a
+          newer pqbench wrote the file, any other non-zero value an older one (no migration exists);
+        * every table that exists must have every column its model has. Tables that do not
+          exist are skipped (:meth:`init_schema` creates them; a read on one still fails as
+          ``no such table``). Missing columns mean an older or foreign schema whose generated
+          INSERT/SELECT would otherwise fail later with an opaque ``no such column``.
+
+        Extra columns are tolerated (``from_row`` ignores columns the model does not know).
+        """
+        version = self.schema_version()
+        if version > SCHEMA_VERSION:
+            raise StorageError(
+                f"database {self._path} has schema version {version}, newer than this pqbench supports "
+                f"({SCHEMA_VERSION}); upgrade pqbench or use a different database file"
+            )
+        if version != 0 and version != SCHEMA_VERSION:
+            raise StorageError(
+                f"database {self._path} has schema version {version}, this pqbench expects {SCHEMA_VERSION}; "
+                "there is no automatic migration, use a fresh database file"
+            )
+        existing = set(self.table_names())
+        problems: list[str] = []
+        for table, expected in _TABLE_COLUMNS.items():
+            if table not in existing:
+                continue
+            present = set(self.table_columns(table))
+            missing = [column for column in expected if column not in present]
+            if missing:
+                problems.append(f"table {table!r} is missing columns {', '.join(missing)}")
+        if problems:
+            raise StorageError(
+                f"database {self._path} has an incompatible schema ({'; '.join(problems)}); "
+                "it was created by an older or foreign pqbench schema, use a fresh database file"
+            )
+
+    def table_names(self) -> list[str]:
+        """User tables present in the database, sorted."""
+        rows = self._query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        return [str(r["name"]) for r in rows]
+
+    def index_names(self, table: str | None = None) -> list[str]:
+        """Named indexes (optionally restricted to one table), sorted."""
+        if table is None:
+            rows = self._query("SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        else:
+            rows = self._query(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                (table,),
+            )
+        return [str(r["name"]) for r in rows]
+
+    def index_columns(self, index: str) -> list[str]:
+        """Columns of an index in index order (``PRAGMA index_info``)."""
+        self._check_identifier(index)
+        rows = self._query(f"PRAGMA index_info({index})")
+        return [str(r["name"]) for r in sorted(rows, key=lambda r: int(r["seqno"]))]
+
+    def table_columns(self, table: str) -> list[str]:
+        """Column names of a table in declaration order (``PRAGMA table_info``)."""
+        self._check_identifier(table)
+        rows = self._query(f"PRAGMA table_info({table})")
+        return [str(r["name"]) for r in sorted(rows, key=lambda r: int(r["cid"]))]
+
+    def table_column_types(self, table: str) -> dict[str, str]:
+        """Column name -> declared type (upper-cased) for a table."""
+        self._check_identifier(table)
+        rows = self._query(f"PRAGMA table_info({table})")
+        return {str(r["name"]): str(r["type"]).upper() for r in rows}
+
+    @staticmethod
+    def _check_identifier(name: str) -> None:
+        if not name or not name.replace("_", "").isalnum() or not (name[0].isalpha() or name[0] == "_"):
+            raise ValueError(f"not a valid SQL identifier: {name!r}")
+
+    # ---- runs ----------------------------------------------------------------------------------
+
+    def create_run(self, run: Run) -> int:
+        """Insert a run and return its ``run_id`` (``run.run_id`` ``None`` -> AUTOINCREMENT)."""
+        with self._transaction("create_run") as conn:
+            cursor = conn.execute(_INSERT_RUN, run.to_row())
+            run_id = cursor.lastrowid
+        if run_id is None:  # pragma: no cover - sqlite always reports lastrowid for INSERT
+            raise StorageError("create_run: no run_id assigned")
+        return int(run_id)
+
+    def finish_run(self, run_id: int, *, status: str, finished_at: str | None = None,
+                   notes_append: str | None = None) -> None:
+        """Set ``status`` (``finished``/``aborted``) and ``finished_at`` (now, UTC, if omitted).
+
+        ``notes_append`` is appended to ``notes`` on its own line. ``StorageError`` if the run is missing.
+        """
+        if status not in _FINAL_STATUSES:
+            raise StorageError(
+                f"finish_run: invalid status {status!r}; expected one of {sorted(_FINAL_STATUSES)} "
+                "(only reopen_run returns a run to 'running')"
+            )
+        stamp = iso_utc_now() if finished_at is None else finished_at
+        with self._transaction("finish_run") as conn:
+            if notes_append is None:
+                cursor = conn.execute(
+                    "UPDATE runs SET status = ?, finished_at = ? WHERE run_id = ?", (status, stamp, run_id)
+                )
+            else:
+                cursor = conn.execute(
+                    "UPDATE runs SET status = ?, finished_at = ?, "
+                    "notes = CASE WHEN notes = '' THEN ? ELSE notes || char(10) || ? END WHERE run_id = ?",
+                    (status, stamp, notes_append, notes_append, run_id),
+                )
+            if cursor.rowcount == 0:
+                raise StorageError(f"finish_run: run {run_id} does not exist")
+
+    def reopen_run(self, run_id: int) -> None:
+        """Resume support: ``status -> 'running'``, ``finished_at -> NULL``. ``StorageError`` if missing."""
+        with self._transaction("reopen_run") as conn:
+            cursor = conn.execute(
+                "UPDATE runs SET status = 'running', finished_at = NULL WHERE run_id = ?", (run_id,)
+            )
+            if cursor.rowcount == 0:
+                raise StorageError(f"reopen_run: run {run_id} does not exist")
+
+    def get_run(self, run_id: int) -> Run:
+        """Fetch one run; ``StorageError`` if it does not exist."""
+        row = self._query_one(f"{_SELECT_RUNS} WHERE run_id = ?", (run_id,))
+        if row is None:
+            raise StorageError(f"run {run_id} does not exist")
+        return Run.from_row(row)
+
+    def has_run(self, run_id: int) -> bool:
+        """Whether a run with this id exists."""
+        return self._query_one("SELECT 1 FROM runs WHERE run_id = ?", (run_id,)) is not None
+
+    def list_runs(self) -> list[Run]:
+        """All runs, newest (highest ``run_id``) first."""
+        return [Run.from_row(r) for r in self._query(f"{_SELECT_RUNS} ORDER BY run_id DESC")]
+
+    def latest_run_id(self) -> int | None:
+        """``MAX(run_id)`` over ``runs``; ``None`` when there are no runs or no ``runs`` table yet.
+
+        The sweep may have created the file before ``init_schema`` ran, so the table's presence
+        is checked through :meth:`table_names` rather than by catching ``no such table``.
+        """
+        if "runs" not in self.table_names():
+            return None
+        row = self._query_one("SELECT MAX(run_id) AS run_id FROM runs")
+        if row is None or row["run_id"] is None:
+            return None
+        return int(row["run_id"])
+
+    def update_run_notes(self, run_id: int, notes: str) -> None:
+        """Replace ``notes`` wholesale. ``StorageError`` if the run is missing."""
+        with self._transaction("update_run_notes") as conn:
+            cursor = conn.execute("UPDATE runs SET notes = ? WHERE run_id = ?", (notes, run_id))
+            if cursor.rowcount == 0:
+                raise StorageError(f"update_run_notes: run {run_id} does not exist")
+
+    # ---- trials --------------------------------------------------------------------------------
+
+    def insert_trial(self, trial: Trial) -> int:
+        """INSERT one trial and commit immediately; returns ``trial_id``.
+
+        A duplicate ``(run_id, profile_id, kex_group, cert_profile, chain_depth,
+        repetition_index)`` or an unknown ``run_id`` raises ``StorageError`` and leaves
+        the connection usable.
+        """
+        try:
+            with self._transaction("insert_trial") as conn:
+                cursor = conn.execute(_INSERT_TRIAL, trial.to_row())
+                trial_id = cursor.lastrowid
+        except StorageError as exc:
+            raise StorageError(f"{exc} (run_id={trial.run_id}, key={trial.trial_key})") from exc.__cause__
+        if trial_id is None:  # pragma: no cover
+            raise StorageError("insert_trial: no trial_id assigned")
+        return int(trial_id)
+
+    def fetch_trial(self, trial_id: int) -> Trial:
+        """Fetch one trial by id; ``StorageError`` if missing."""
+        row = self._query_one(f"{_SELECT_TRIALS} WHERE trial_id = ?", (trial_id,))
+        if row is None:
+            raise StorageError(f"trial {trial_id} does not exist")
+        return Trial.from_row(row)
+
+    def has_trial(self, run_id: int, key: TrialKey) -> bool:
+        """Whether a trial with this key is stored for the run (success or failure alike)."""
+        profile_id, kex_group, cert_profile, chain_depth, repetition_index = key
+        row = self._query_one(
+            f"SELECT 1 FROM trials WHERE {_TRIAL_KEY_WHERE} LIMIT 1",
+            (run_id, profile_id, str(kex_group), str(cert_profile), chain_depth, repetition_index),
+        )
+        return row is not None
+
+    def completed_trial_keys(self, run_id: int) -> set[TrialKey]:
+        """Keys of every stored trial of the run. Failures count as completed (they are data)."""
+        rows = self._query(
+            "SELECT profile_id, kex_group, cert_profile, chain_depth, repetition_index "
+            "FROM trials WHERE run_id = ?",
+            (run_id,),
+        )
+        return {
+            (str(r["profile_id"]), str(r["kex_group"]), str(r["cert_profile"]),
+             int(r["chain_depth"]), int(r["repetition_index"]))
+            for r in rows
+        }
+
+    def fetch_trials(self, run_id: int, *, include_warmup: bool = False, only_success: bool = False,
+                     kex_group: str | None = None, cert_profile: str | None = None) -> list[Trial]:
+        """Trials of a run in insertion order; warm-ups excluded unless ``include_warmup``."""
+        clauses = ["run_id = :run_id"]
+        params: dict[str, Any] = {"run_id": run_id}
+        if not include_warmup:
+            clauses.append("is_warmup = 0")
+        if only_success:
+            clauses.append("success = 1")
+        if kex_group is not None:
+            clauses.append("kex_group = :kex_group")
+            params["kex_group"] = str(kex_group)
+        if cert_profile is not None:
+            clauses.append("cert_profile = :cert_profile")
+            params["cert_profile"] = str(cert_profile)
+        sql = f"{_SELECT_TRIALS} WHERE {' AND '.join(clauses)} ORDER BY trial_id"
+        return [Trial.from_row(r) for r in self._query(sql, params)]
+
+    def count_trials(self, run_id: int) -> int:
+        """Number of stored trials (all of them: warm-ups and failures included)."""
+        row = self._query_one("SELECT COUNT(*) AS n FROM trials WHERE run_id = ?", (run_id,))
+        return 0 if row is None else int(row["n"])
+
+    def trial_failure_summary(self, run_id: int) -> dict[str, int]:
+        """``error_kind -> count`` over failed trials (``'unknown'`` when ``error_kind`` is NULL)."""
+        rows = self._query(
+            "SELECT COALESCE(error_kind, 'unknown') AS kind, COUNT(*) AS n "
+            "FROM trials WHERE run_id = ? AND success = 0 GROUP BY kind ORDER BY kind",
+            (run_id,),
+        )
+        return {str(r["kind"]): int(r["n"]) for r in rows}
+
+    # ---- live-monitor reads (pqbench watch; DASHBOARD-DESIGN.md §2.3) --------------------------
+
+    def run_counts(self, run_id: int) -> RunCounts:
+        """Trial counts of a run and its per-profile breakdown, in two aggregate queries.
+
+        ``total`` is every stored row, ``warmup`` those with ``is_warmup = 1`` (whatever their
+        outcome), ``measured`` ``is_warmup = 0 AND success = 1``, ``failed`` ``is_warmup = 0 AND
+        success = 0`` (so ``total == warmup + measured + failed``), ``capture_attempted`` the rows
+        with a non-NULL ``capture_ok`` and ``capture_ok`` those where it is 1; ``first_ts`` /
+        ``last_ts`` are ``MIN`` / ``MAX`` of ``started_at``. ``per_profile`` groups by
+        ``profile_id`` (network fields via ``MIN``, identical within a profile; ``netem_drops_*``
+        summed, ``None`` when every row is NULL) ordered by first ``started_at`` then
+        ``profile_id`` — block execution order. Both queries use ``idx_trials_condition``.
+        A run without trials returns zero counts, ``None`` stamps and an empty tuple;
+        ``StorageError`` if the run does not exist.
+        """
+        if not self.has_run(run_id):
+            raise StorageError(f"run_counts: run {run_id} does not exist")
+        totals = self._query_one(
+            "SELECT COUNT(*) AS total, "
+            "COALESCE(SUM(is_warmup), 0) AS warmup, "
+            "COALESCE(SUM(is_warmup = 0 AND success = 1), 0) AS measured, "
+            "COALESCE(SUM(is_warmup = 0 AND success = 0), 0) AS failed, "
+            "COUNT(capture_ok) AS capture_attempted, "
+            "COALESCE(SUM(capture_ok = 1), 0) AS capture_ok, "
+            "MIN(started_at) AS first_ts, MAX(started_at) AS last_ts "
+            "FROM trials WHERE run_id = ?",
+            (run_id,),
+        )
+        per_profile = self._query(
+            "SELECT profile_id, MIN(latency_ms) AS latency_ms, MIN(loss_pct) AS loss_pct, "
+            "MIN(jitter_ms) AS jitter_ms, COUNT(*) AS total, "
+            "COALESCE(SUM(is_warmup), 0) AS warmup, "
+            "COALESCE(SUM(is_warmup = 0 AND success = 1), 0) AS measured, "
+            "COALESCE(SUM(is_warmup = 0 AND success = 0), 0) AS failed, "
+            "COUNT(capture_ok) AS capture_attempted, "
+            "COALESCE(SUM(capture_ok = 1), 0) AS capture_ok, "
+            "MIN(started_at) AS first_ts, MAX(started_at) AS last_ts, "
+            "SUM(netem_drops_c2s) AS netem_drops_c2s, SUM(netem_drops_s2c) AS netem_drops_s2c "
+            "FROM trials WHERE run_id = ? GROUP BY profile_id ORDER BY MIN(started_at), profile_id",
+            (run_id,),
+        )
+        profiles = tuple(
+            ProfileCount(
+                profile_id=str(r["profile_id"]),
+                latency_ms=float(r["latency_ms"]),
+                loss_pct=float(r["loss_pct"]),
+                jitter_ms=float(r["jitter_ms"]),
+                total=int(r["total"]),
+                warmup=int(r["warmup"]),
+                measured=int(r["measured"]),
+                failed=int(r["failed"]),
+                capture_attempted=int(r["capture_attempted"]),
+                capture_ok=int(r["capture_ok"]),
+                first_ts=None if r["first_ts"] is None else str(r["first_ts"]),
+                last_ts=None if r["last_ts"] is None else str(r["last_ts"]),
+                netem_drops_c2s=None if r["netem_drops_c2s"] is None else int(r["netem_drops_c2s"]),
+                netem_drops_s2c=None if r["netem_drops_s2c"] is None else int(r["netem_drops_s2c"]),
+            )
+            for r in per_profile
+        )
+        if totals is None:  # pragma: no cover - an aggregate without GROUP BY always yields one row
+            raise StorageError(f"run_counts: no aggregate row for run {run_id}")
+        return RunCounts(
+            total=int(totals["total"]),
+            warmup=int(totals["warmup"]),
+            measured=int(totals["measured"]),
+            failed=int(totals["failed"]),
+            capture_attempted=int(totals["capture_attempted"]),
+            capture_ok=int(totals["capture_ok"]),
+            first_ts=None if totals["first_ts"] is None else str(totals["first_ts"]),
+            last_ts=None if totals["last_ts"] is None else str(totals["last_ts"]),
+            per_profile=profiles,
+        )
+
+    def trials_started_since(self, run_id: int, since_iso: str) -> int:
+        """``COUNT(*)`` of the run's trials with ``started_at >= since_iso``.
+
+        Every ``started_at`` is an ISO-8601 UTC string of the fixed form
+        ``YYYY-MM-DDTHH:MM:SSZ`` (:func:`iso_utc_now`), so text comparison orders correctly.
+        """
+        row = self._query_one(
+            "SELECT COUNT(*) AS n FROM trials WHERE run_id = ? AND started_at >= ?", (run_id, since_iso)
+        )
+        return 0 if row is None else int(row["n"])
+
+    def recent_trials(self, run_id: int, *, after_trial_id: int | None = None,
+                      limit: int = 40) -> tuple[Trial, ...]:
+        """Trials of a run ordered by **ascending** ``trial_id``, at most ``limit`` rows.
+
+        ``after_trial_id=None`` returns the ``limit`` newest rows (fetched ``DESC`` and reversed,
+        so the result is still ascending); an integer returns the rows with
+        ``trial_id > after_trial_id`` in ascending order — the feed's incremental poll.
+        ``limit < 1`` is a ``ValueError``. Full :class:`Trial` objects (all columns).
+        """
+        if limit < 1:
+            raise ValueError(f"recent_trials: limit must be >= 1, got {limit!r}")
+        if after_trial_id is None:
+            rows = self._query(
+                f"{_SELECT_TRIALS} WHERE run_id = ? ORDER BY trial_id DESC LIMIT ?", (run_id, limit)
+            )
+            rows.reverse()
+        else:
+            rows = self._query(
+                f"{_SELECT_TRIALS} WHERE run_id = ? AND trial_id > ? ORDER BY trial_id LIMIT ?",
+                (run_id, after_trial_id, limit),
+            )
+        return tuple(Trial.from_row(r) for r in rows)
+
+    # ---- packets -------------------------------------------------------------------------------
+
+    def insert_packets(self, trial_id: int, packets: Sequence[PacketRecord]) -> int:
+        """Store a trial's packets in ONE transaction (``executemany`` + commit); returns the count.
+
+        Every record is re-parented onto ``trial_id`` (records are usually built before
+        the trial row exists). A single bad record rolls the whole batch back.
+        """
+        rows = [{**p.to_row(), "trial_id": trial_id} for p in packets]
+        if not rows:
+            return 0
+        with self._transaction("insert_packets") as conn:
+            conn.executemany(_INSERT_PACKET, rows)
+        return len(rows)
+
+    def fetch_packets(self, trial_id: int) -> list[PacketRecord]:
+        """Packets of a trial ordered by ``sequence``."""
+        rows = self._query(f"{_SELECT_PACKETS} WHERE trial_id = ? ORDER BY sequence, packet_id", (trial_id,))
+        return [PacketRecord.from_row(r) for r in rows]
+
+    def count_packets(self, trial_id: int) -> int:
+        """Number of stored packets for a trial."""
+        row = self._query_one("SELECT COUNT(*) AS n FROM packets WHERE trial_id = ?", (trial_id,))
+        return 0 if row is None else int(row["n"])
+
+    # ---- profile verifications -----------------------------------------------------------------
+
+    def insert_profile_verification(self, v: ProfileVerification) -> int:
+        """Insert one RTT/loss verification row and commit; returns ``verification_id``."""
+        with self._transaction("insert_profile_verification") as conn:
+            cursor = conn.execute(_INSERT_VERIFICATION, v.to_row())
+            verification_id = cursor.lastrowid
+        if verification_id is None:  # pragma: no cover
+            raise StorageError("insert_profile_verification: no id assigned")
+        return int(verification_id)
+
+    def fetch_profile_verifications(self, run_id: int) -> list[ProfileVerification]:
+        """Verifications of a run in insertion order."""
+        rows = self._query(f"{_SELECT_VERIFICATIONS} WHERE run_id = ? ORDER BY verification_id", (run_id,))
+        return [ProfileVerification.from_row(r) for r in rows]
+
+    # ---- aggregation inputs for pqbench.analysis -----------------------------------------------
+
+    @staticmethod
+    def validate_metrics(metrics: Sequence[str]) -> tuple[str, ...]:
+        """Check ``metrics`` against :data:`METRIC_COLUMNS`; returns them de-duplicated, order kept.
+
+        ``ValueError`` for a bare string, a non-string entry, or any name outside the allow-list.
+        """
+        if isinstance(metrics, str):
+            raise ValueError("metrics must be a sequence of column names, not a bare string")
+        seen: list[str] = []
+        for metric in metrics:
+            if not isinstance(metric, str):
+                raise ValueError(f"metric names must be strings, got {metric!r}")
+            if metric not in METRIC_COLUMNS:
+                raise ValueError(f"unknown or non-numeric trials column {metric!r}; allowed: {sorted(METRIC_COLUMNS)}")
+            if metric not in seen:
+                seen.append(metric)
+        return tuple(seen)
+
+    def fetch_metric_rows(self, run_id: int, metrics: Sequence[str]) -> list[MetricRow]:
+        """Per-trial rows for the analysis layer, **excluding warm-ups and failures**.
+
+        Each row is ``(latency_ms, loss_pct, jitter_ms, kex_group, cert_profile, chain_depth,
+        {metric: value | None})``. ``metrics`` must be a subset of :data:`METRIC_COLUMNS`
+        (``ValueError`` otherwise) — this is the single place a column list becomes SQL.
+        """
+        selected = self.validate_metrics(metrics)
+        extra = "".join(f", {m}" for m in selected)
+        sql = (
+            "SELECT latency_ms, loss_pct, jitter_ms, kex_group, cert_profile, chain_depth" + extra +
+            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1 ORDER BY trial_id"
+        )
+        rows = self._query(sql, (run_id,))
+        return [
+            MetricRow(
+                latency_ms=float(r["latency_ms"]),
+                loss_pct=float(r["loss_pct"]),
+                jitter_ms=float(r["jitter_ms"]),
+                kex_group=str(r["kex_group"]),
+                cert_profile=str(r["cert_profile"]),
+                chain_depth=int(r["chain_depth"]),
+                values={m: r[m] for m in selected},
+            )
+            for r in rows
+        ]
+
+    def conditions(self, run_id: int) -> list[Condition]:
+        """Distinct ``(latency_ms, loss_pct, jitter_ms, kex_group, cert_profile, chain_depth)`` of a run, sorted.
+
+        Every stored trial contributes (warm-ups and failures included) so the list equals
+        the executed grid; :meth:`fetch_metric_rows` is what excludes them.
+        """
+        rows = self._query(
+            "SELECT DISTINCT latency_ms, loss_pct, jitter_ms, kex_group, cert_profile, chain_depth "
+            "FROM trials WHERE run_id = ? ORDER BY latency_ms, loss_pct, jitter_ms, kex_group, cert_profile, chain_depth",
+            (run_id,),
+        )
+        return [
+            (float(r["latency_ms"]), float(r["loss_pct"]), float(r["jitter_ms"]),
+             str(r["kex_group"]), str(r["cert_profile"]), int(r["chain_depth"]))
+            for r in rows
+        ]
+
+
+__all__ = [
+    "METRIC_COLUMNS",
+    "RUN_STATUSES",
+    "SCHEMA_VERSION",
+    "Condition",
+    "DatabaseBusyError",
+    "DatabaseMissingError",
+    "MetricRow",
+    "ResultRepository",
+    "StorageError",
+]

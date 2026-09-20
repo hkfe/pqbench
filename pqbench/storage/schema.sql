@@ -1,0 +1,87 @@
+-- pqbench SQLite schema (DESIGN.md §9.2). SPEC §4.4 column names are kept verbatim;
+-- additions beyond the spec are marked with "+". Every statement is idempotent
+-- (IF NOT EXISTS) so ResultRepository.init_schema() may run on an existing database.
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS runs (
+  run_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  started_at        TEXT NOT NULL,            -- ISO 8601 UTC
+  finished_at       TEXT,
+  git_commit        TEXT NOT NULL,
+  rustls_version    TEXT NOT NULL,
+  provider_version  TEXT NOT NULL,
+  kernel_version    TEXT NOT NULL,
+  cpu_model         TEXT NOT NULL,
+  notes             TEXT NOT NULL DEFAULT '',
+  status            TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running','finished','aborted')),   -- +
+  provider_name     TEXT NOT NULL DEFAULT 'aws-lc-rs',   -- +
+  wsl_version       TEXT, python_version TEXT, tcpdump_version TEXT, ac_power TEXT, initcwnd INTEGER,      -- +
+  capture_point     TEXT NOT NULL DEFAULT 'veth-c-post-qdisc',                                             -- +
+  timestamp_precision TEXT NOT NULL DEFAULT 'nano',                                                        -- +
+  loss_model        TEXT NOT NULL DEFAULT 'per_direction',                                                 -- +
+  delay_model       TEXT NOT NULL DEFAULT 'rtt_split_half_per_direction',                                  -- +
+  plan_seed         INTEGER,                  -- +
+  warmup_count      INTEGER NOT NULL,         -- +
+  repetitions       INTEGER NOT NULL,         -- +
+  sweep_config_json TEXT NOT NULL,            -- + SweepConfig.to_json()
+  environment_json  TEXT NOT NULL,            -- + EnvironmentInfo.to_json()
+  cert_profiles_json TEXT NOT NULL DEFAULT '{}', -- + gen-certs manifest availability {"mldsa44": {"available": bool, "reason": str|null}, ...}
+  pqbench_version   TEXT NOT NULL DEFAULT ''  -- +
+);
+CREATE TABLE IF NOT EXISTS trials (
+  trial_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER NOT NULL REFERENCES runs(run_id),
+  profile_id TEXT NOT NULL,
+  latency_ms REAL NOT NULL, jitter_ms REAL NOT NULL, loss_pct REAL NOT NULL, mtu INTEGER NOT NULL,
+  bandwidth_mbit REAL,                        -- +
+  configured_rtt_ms REAL NOT NULL,            -- + (= latency_ms)
+  measured_rtt_ms REAL,                       -- ping MEDIAN of the profile block
+  measured_rtt_p95_ms REAL, measured_rtt_min_ms REAL, measured_rtt_mdev_ms REAL, ping_replies INTEGER, ping_sent INTEGER,  -- +
+  kex_group TEXT NOT NULL,                    -- CONFIG name: classical|hybrid|pq_only (spec column; see decisions)
+  kex_group_name TEXT, kex_codepoint INTEGER, -- + negotiated IANA name / codepoint
+  cert_profile TEXT NOT NULL, chain_depth INTEGER NOT NULL,
+  repetition_index INTEGER NOT NULL, is_warmup INTEGER NOT NULL CHECK (is_warmup IN (0,1)),
+  tcp_connect_ns INTEGER, handshake_ns INTEGER, total_ns INTEGER,          -- client-side
+  server_handshake_ns INTEGER, server_total_ns INTEGER,                     -- +
+  bytes_c2s INTEGER, bytes_s2c INTEGER, client_hello_bytes INTEGER, server_flight_bytes INTEGER,   -- client-side
+  server_bytes_c2s INTEGER, server_bytes_s2c INTEGER, server_client_hello_bytes INTEGER, server_server_flight_bytes INTEGER,  -- +
+  peer_cert_chain_bytes INTEGER, cert_chain_len INTEGER,                    -- +
+  tls_version TEXT, cipher_suite TEXT, handshake_kind TEXT, sni TEXT,       -- +
+  packet_count_c2s INTEGER, packet_count_s2c INTEGER, max_packet_size INTEGER, retransmit_count INTEGER,
+  data_packet_count_c2s INTEGER, data_packet_count_s2c INTEGER, direction_changes INTEGER,          -- +
+  dup_ack_count INTEGER, out_of_order_count INTEGER, foreign_frames INTEGER,                          -- +
+  bytes_c2s_wire INTEGER, bytes_s2c_wire INTEGER,                                                    -- +
+  client_hello_record_bytes INTEGER, server_flight_payload_bytes INTEGER, server_flight_wire_bytes INTEGER, server_flight_aligned INTEGER,  -- +
+  hello_retry_request INTEGER, offered_groups TEXT, selected_group INTEGER, syn_mss INTEGER, syn_to_synack_ns INTEGER,  -- + offered_groups: JSON list, '[]' when unknown
+  capture_ok INTEGER, capture_issues TEXT, pcap_path TEXT,  -- + capture_ok/pcap_path NULL when not captured; capture_issues always a JSON list ('[]' when none); use capture_ok IS NULL to find un-captured trials
+  tcpdump_captured INTEGER, tcpdump_received_by_filter INTEGER, tcpdump_dropped_by_kernel INTEGER,   -- +
+  client_tcpi_total_retrans INTEGER, server_tcpi_total_retrans INTEGER, client_tcpi_snd_mss INTEGER, client_tcpi_snd_cwnd INTEGER, client_tcpi_rtt_us INTEGER,  -- +
+  netem_pkts_c2s INTEGER, netem_drops_c2s INTEGER, netem_pkts_s2c INTEGER, netem_drops_s2c INTEGER, -- + deltas over the trial
+  server_port INTEGER, client_port INTEGER,                                                          -- +
+  started_at TEXT NOT NULL, wall_clock_ns INTEGER,                                                   -- +
+  client_exit_code INTEGER, server_exit_code INTEGER, error_kind TEXT,                               -- +
+  client_json TEXT, server_json TEXT,                                                                -- + raw TrialResult lines
+  success INTEGER NOT NULL CHECK (success IN (0,1)),
+  error_message TEXT,
+  UNIQUE (run_id, profile_id, kex_group, cert_profile, chain_depth, repetition_index)
+);
+CREATE INDEX IF NOT EXISTS idx_trials_condition ON trials (run_id, profile_id, kex_group, cert_profile);
+CREATE TABLE IF NOT EXISTS packets (
+  packet_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  trial_id INTEGER NOT NULL REFERENCES trials(trial_id),
+  sequence INTEGER NOT NULL, direction TEXT NOT NULL CHECK (direction IN ('c2s','s2c')),
+  size_bytes INTEGER NOT NULL, timestamp_ns INTEGER NOT NULL, is_retransmit INTEGER NOT NULL CHECK (is_retransmit IN (0,1)),
+  payload_len INTEGER, tcp_flags INTEGER, rel_seq INTEGER, is_out_of_order INTEGER, is_dup_ack INTEGER   -- +
+);
+CREATE INDEX IF NOT EXISTS idx_packets_trial ON packets (trial_id, sequence);
+CREATE TABLE IF NOT EXISTS profile_verifications (      -- + one row per (run, profile block execution)
+  verification_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER NOT NULL REFERENCES runs(run_id), profile_id TEXT NOT NULL, verified_at TEXT NOT NULL,
+  configured_rtt_ms REAL NOT NULL, tolerance_ms REAL NOT NULL, ok INTEGER NOT NULL, reason TEXT,
+  ping_sent INTEGER, ping_received INTEGER, ping_loss_pct REAL,
+  rtt_min_ms REAL, rtt_avg_ms REAL, rtt_max_ms REAL, rtt_mdev_ms REAL, rtt_median_ms REAL, rtt_p95_ms REAL,
+  rtt_quantum_ms REAL,   -- + print resolution of ping's reply lines (1.0 / 0.1 / 0.01 / 0.001 ms):
+                         --   min/avg/max/mdev are 3 dp, median/p95 are order statistics of the
+                         --   reply lines and only exact to this quantum (schema v2)
+  loss_probe_sent INTEGER, loss_probe_received INTEGER, loss_probe_loss_pct REAL, expected_e2e_loss_pct REAL,
+  netem_json TEXT NOT NULL, ping_output TEXT
+);

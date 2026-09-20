@@ -1,0 +1,7 @@
+figure,latency_ms,loss_pct,jitter_ms,kex_group,cert_profile,chain_depth,metric,statistic,bin,value,n
+fig3_bytes_on_wire,,,,classical,ecdsa_p256,1,bytes_c2s,p50,,284,12
+fig3_bytes_on_wire,,,,classical,ecdsa_p256,1,bytes_s2c,p50,,754,12
+fig3_bytes_on_wire,,,,classical,ecdsa_p256,1,bytes_total,p50,,1038,12
+fig3_bytes_on_wire,,,,hybrid,ecdsa_p256,1,bytes_c2s,p50,,1468,12
+fig3_bytes_on_wire,,,,hybrid,ecdsa_p256,1,bytes_s2c,p50,,1843,12
+fig3_bytes_on_wire,,,,hybrid,ecdsa_p256,1,bytes_total,p50,,3311,12

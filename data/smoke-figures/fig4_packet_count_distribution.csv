@@ -1,0 +1,3 @@
+figure,latency_ms,loss_pct,jitter_ms,kex_group,cert_profile,chain_depth,metric,statistic,bin,value,n
+fig4_packet_count_distribution,,0,,classical,ecdsa_p256,1,data_packet_count_total,fraction,5,1,12
+fig4_packet_count_distribution,,0,,hybrid,ecdsa_p256,1,data_packet_count_total,fraction,6,1,12

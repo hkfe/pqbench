@@ -1,0 +1,18 @@
+# pqbench smoke test (SPEC §7.5): 3 profiles x 2 kex x 1 cert x 5 repetitions = 30 trials, packets captured.
+# Must complete end to end (populated DB + figures) before the full sweep is attempted: `pqbench smoke`.
+latencies_ms: [0, 20, 100]        # target RTT (half installed on each veth egress)
+jitter_ms: [0]
+losses_pct: [0]                   # per-direction loss
+mtu: 1500
+bandwidth_mbit: null
+kex_configs: [classical, hybrid]
+cert_profiles: [ecdsa_p256]
+chain_depths: [1]
+repetitions: 5
+warmup: 1
+pcap: true                        # tcpdump + pcap analysis per trial (the default; ~30 KB per pcap)
+capture_packets: true             # also store per-packet rows in `packets` (opt-in; the smoke run exercises it)
+rtt_tolerance: {abs_ms: 2.0, rel: 0.10}
+trial_timeout_s: 20
+loss_probe: false
+notes: "smoke"

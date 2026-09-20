@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "pqbench_core_version": "0.1.0",
+  "rustls_version": "0.23.45",
+  "provider_name": "aws-lc-rs",
+  "provider_version": "1.18.1",
+  "groups": [
+    {
+      "name": "X25519MLKEM768",
+      "codepoint": 4588,
+      "codepoint_hex": "0x11ec",
+      "config_name": "hybrid",
+      "available": true
+    },
+    {
+      "name": "secp256r1MLKEM768",
+      "codepoint": 4587,
+      "codepoint_hex": "0x11eb",
+      "config_name": null,
+      "available": true
+    },
+    {
+      "name": "X25519",
+      "codepoint": 29,
+      "codepoint_hex": "0x001d",
+      "config_name": "classical",
+      "available": true
+    },
+    {
+      "name": "secp256r1",
+      "codepoint": 23,
+      "codepoint_hex": "0x0017",
+      "config_name": null,
+      "available": true
+    },
+    {
+      "name": "secp384r1",
+      "codepoint": 24,
+      "codepoint_hex": "0x0018",
+      "config_name": null,
+      "available": true
+    },
+    {
+      "name": "MLKEM768",
+      "codepoint": 513,
+      "codepoint_hex": "0x0201",
+      "config_name": "pq_only",
+      "available": true
+    },
+    {
+      "name": "MLKEM1024",
+      "codepoint": 514,
+      "codepoint_hex": "0x0202",
+      "config_name": null,
+      "available": true
+    }
+  ],
+  "configs": [
+    {
+      "config_name": "classical",
+      "group": "X25519",
+      "codepoint": 29,
+      "available": true
+    },
+    {
+      "config_name": "hybrid",
+      "group": "X25519MLKEM768",
+      "codepoint": 4588,
+      "available": true
+    },
+    {
+      "config_name": "pq_only",
+      "group": "MLKEM768",
+      "codepoint": 513,
+      "available": true
+    }
+  ],
+  "cert_profiles": [
+    {
+      "name": "ecdsa_p256",
+      "available": true,
+      "reason": null
+    },
+    {
+      "name": "mldsa44",
+      "available": true,
+      "reason": null
+    }
+  ]
+}

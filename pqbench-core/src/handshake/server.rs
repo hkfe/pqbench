@@ -1,0 +1,173 @@
+//! `ServerHandshaker` — accepts exactly one connection (DESIGN.md §2.3, §3.6 server procedure).
+
+use std::net::{SocketAddr, TcpListener};
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use super::{
+    CLOSE_BOUND, Handshaker, abort_close, coalesced_close_notify_bytes, drain_until_closed,
+    drive_handshake, flush_pending, offered_groups, record_negotiation, remaining_budget,
+    validate_negotiation, warm_up_crypto,
+};
+use crate::config::{HandshakeConfig, build_server_config};
+use crate::counting::CountingStream;
+use crate::error::PqbenchError;
+use crate::result::{Role, TrialResult, ns, unix_now_ns};
+use crate::tcpinfo::{read_tcp_info, wait_readable};
+use crate::transport::Transport;
+
+/// Binds, announces readiness, serves ONE handshake, closes, and reports.
+pub struct ServerHandshaker {
+    pub bind: SocketAddr,
+    pub config: HandshakeConfig,
+    /// One `DIR/<profile>/depth<N>` directory holding `chain.pem` and `leaf.key`.
+    pub cert_dir: PathBuf,
+    pub transport: Box<dyn Transport>,
+    /// Called with the bound address right after `bind()`; `main` prints `READY ip:port`
+    /// to stderr and flushes.
+    pub ready_sink: Box<dyn Fn(SocketAddr) + Send>,
+}
+
+impl Handshaker for ServerHandshaker {
+    fn run(&self) -> Result<TrialResult, PqbenchError> {
+        // 1. Anchors.
+        let t0 = Instant::now();
+        let epoch_start_ns = unix_now_ns();
+        let timeout = self.config.timeout;
+        let deadline = t0 + timeout;
+        let mut result = TrialResult::empty(
+            Role::Server,
+            self.config.kex,
+            &self.config.sni,
+            self.transport.name(),
+            epoch_start_ns,
+        );
+
+        // 2. Configuration and bind (errors here → Err → exit 2, no READY line).
+        let (cfg, chain) = build_server_config(self.config.kex, &self.cert_dir)?;
+        // Pay aws-lc's one-time RNG seeding (~16 ms) here, before READY, so it can never
+        // land inside the timed ClientHello -> first-flight window. See `warm_up_crypto`.
+        let _crypto_warm_up = warm_up_crypto(cfg.crypto_provider());
+        result.kex_groups_offered = offered_groups(cfg.crypto_provider());
+        result.peer_cert_chain_bytes = Some(chain.iter().map(|c| c.len() as u64).sum());
+        result.cert_chain_len = Some(u32::try_from(chain.len()).unwrap_or(u32::MAX));
+        let listener = TcpListener::bind(self.bind)
+            .map_err(|e| PqbenchError::Config(format!("bind {} failed: {e}", self.bind)))?;
+        let local = listener.local_addr()?;
+        (self.ready_sink)(local);
+        result.timestamps.ready_ns = Some(ns(t0.elapsed()));
+
+        // 3. Accept exactly one connection within the budget.
+        match wait_readable(listener.as_raw_fd(), remaining_budget(t0, timeout)) {
+            Ok(true) => {}
+            Ok(false) => return Ok(result.fail(&PqbenchError::Timeout(timeout))),
+            Err(e) => return Ok(result.fail(&PqbenchError::Io(e))),
+        }
+        let (tcp, peer) = match listener.accept() {
+            Ok(x) => x,
+            Err(e) => return Ok(result.fail(&PqbenchError::from_io(e, timeout))),
+        };
+        let accept_at = Instant::now();
+        drop(listener); // never accept a second connection
+        result.timestamps.accept_ns = Some(ns(accept_at - t0));
+        let setup = (|| -> Result<(), std::io::Error> {
+            tcp.set_nodelay(true)?;
+            // Upper bound only; the counting stream re-arms both timeouts to the remaining
+            // budget before every read/write (see `ByteCounters::set_deadline`).
+            let rem = remaining_budget(t0, timeout);
+            tcp.set_read_timeout(Some(rem))?;
+            tcp.set_write_timeout(Some(rem))?;
+            Ok(())
+        })();
+        if let Err(e) = setup {
+            return Ok(result.fail(&PqbenchError::Io(e)));
+        }
+        result.local_addr = tcp.local_addr().ok().map(|a| a.to_string());
+        result.peer_addr = Some(peer.to_string());
+        let fd = tcp.as_raw_fd();
+        let control = tcp.try_clone().ok();
+        let counting = CountingStream::new(tcp, t0);
+        let counters = counting.counters();
+        counters.set_deadline(deadline);
+        let mut io = self.transport.wrap(counting)?;
+        // Runs after accept (READY was printed long ago), so this stays a trial error (`tls`,
+        // exit 1) rather than a configuration error; with the default fragment size rustls
+        // cannot actually fail here.
+        let mut conn = match rustls::ServerConnection::new(cfg) {
+            Ok(c) => c,
+            Err(e) => return Ok(result.fail(&PqbenchError::Tls(e))),
+        };
+
+        // 4. Handshake.
+        let hs = drive_handshake(&mut conn, &mut *io, deadline, timeout);
+        let handshake_end = Instant::now();
+        let snap = counters.snapshot();
+        result.read_calls = snap.read_calls;
+        result.write_calls = snap.write_calls;
+        result.timestamps.first_read_ns = snap.first_read_ns;
+        result.timestamps.first_write_ns = snap.first_write_ns;
+        record_negotiation(&mut result, &conn);
+        result.tcp_info = read_tcp_info(fd);
+        if let Err(e) = hs {
+            result.bytes_client_to_server = Some(snap.bytes_read);
+            result.bytes_server_to_client = Some(snap.bytes_written);
+            result.client_hello_bytes = snap.read_before_first_write;
+            abort_close(
+                &mut conn,
+                &mut *io,
+                &counters,
+                control.as_ref(),
+                t0,
+                timeout,
+            );
+            return Ok(result.fail(&e));
+        }
+
+        // 5. Metrics. `handshake_ns` starts at the first TLS byte READ (DESIGN §2.5, §13.8):
+        // the return of the first read() that delivered data. The first read() is *issued*
+        // right after accept and blocks until the ClientHello arrives (RTO-scale under loss),
+        // so anchoring on the call time would fold the ClientHello wait into the server value.
+        result.timestamps.handshake_end_ns = Some(ns(handshake_end - t0));
+        result.handshake_ns = counters
+            .first_data_read_at()
+            .map(|fr| ns(handshake_end.saturating_duration_since(fr)));
+        result.total_ns = Some(ns(handshake_end - accept_at));
+        // The client's close_notify may have been read together with its Finished; move it
+        // from the handshake count to the post-handshake count (see handshake::coalesced_close_notify_bytes).
+        let coalesced = coalesced_close_notify_bytes(&mut conn);
+        result.bytes_client_to_server = Some(snap.bytes_read.saturating_sub(coalesced));
+        result.bytes_server_to_client = Some(snap.bytes_written);
+        result.client_hello_bytes = snap.read_before_first_write;
+        result.server_flight_bytes = Some(snap.bytes_written);
+        let mut failure: Option<PqbenchError> = None;
+        if let Err(e) = validate_negotiation(&conn, self.config.kex) {
+            failure = Some(e);
+        }
+
+        // 6. Close: wait for the client's close_notify / EOF, then send ours and shut down.
+        // The deadline moves to the close bound so every read/write of the close respects it.
+        let close_budget = remaining_budget(t0, timeout).min(CLOSE_BOUND);
+        counters.set_deadline(Instant::now() + close_budget);
+        drain_until_closed(&mut conn, &mut *io, Instant::now() + close_budget);
+        conn.send_close_notify();
+        let _ = flush_pending(&mut conn, &mut *io);
+        if let Some(ctl) = &control {
+            let _ = ctl.shutdown(std::net::Shutdown::Both);
+        }
+        result.timestamps.close_ns = Some(ns(t0.elapsed()));
+        let after = counters.snapshot();
+        result.post_handshake_bytes_read =
+            after.bytes_read.saturating_sub(snap.bytes_read) + coalesced;
+        result.post_handshake_bytes_written =
+            after.bytes_written.saturating_sub(snap.bytes_written);
+
+        match failure {
+            Some(e) => Ok(result.fail(&e)),
+            None => {
+                result.success = true;
+                Ok(result)
+            }
+        }
+    }
+}

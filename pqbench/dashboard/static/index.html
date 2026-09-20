@@ -1,0 +1,2381 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pqbench · live</title>
+<style>
+/* ===========================================================================
+   pqbench live dashboard - design tokens.
+   Light values live on :root; the dark steps are declared twice, exactly as the
+   data-viz palette reference prescribes: once inside the OS media query (with a
+   :not([data-theme="light"]) guard so an explicit light stamp wins) and once on
+   :root[data-theme="dark"] so an explicit dark stamp wins.  The page stamps
+   data-theme from the ?theme=dark / ?theme=light query parameter.
+   --is-dark is the single flag the script reads to pick series colours, so the
+   dark media query string exists in exactly one place in this file.
+   =========================================================================== */
+:root {
+  color-scheme: light;
+  --is-dark: 0;
+  --page: #f9f9f7;
+  --surface: #fcfcfb;
+  --ink: #0b0b0b;
+  --ink-2: #52514e;
+  --muted: #898781;
+  --grid: #e1e0d9;
+  --axis: #c3c2b7;
+  --ring: rgba(11,11,11,0.10);
+  --s1: #2a78d6;
+  --s2: #eb6834;
+  --s3: #1baf7a;
+  --good: #0ca30c;
+  --warning: #fab219;
+  --serious: #ec835a;
+  --critical: #d03b3b;
+  /* The palette's "delta up good (success text)" step.  The status palette is
+     never themed, but --good (#0ca30c) is only 3.27:1 on the light surface, so
+     success set as normal-size TEXT - where the 4.5:1 floor applies - wears
+     this themed token instead.  --good stays the icon/mark step; keep them
+     apart. */
+  --good-text: #006300;
+  --band-alpha: 0.18;
+  --track: #cde2fb;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --is-dark: 1;
+    --page: #0d0d0d;
+    --surface: #1a1a19;
+    --ink: #ffffff;
+    --ink-2: #c3c2b7;
+    --muted: #898781;
+    --grid: #2c2c2a;
+    --axis: #383835;
+    --ring: rgba(255,255,255,0.10);
+    --s1: #3987e5;
+    --s2: #d95926;
+    --s3: #199e70;
+    --good-text: #0ca30c;
+    --track: #184f95;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --is-dark: 1;
+  --page: #0d0d0d;
+  --surface: #1a1a19;
+  --ink: #ffffff;
+  --ink-2: #c3c2b7;
+  --muted: #898781;
+  --grid: #2c2c2a;
+  --axis: #383835;
+  --ring: rgba(255,255,255,0.10);
+  --s1: #3987e5;
+  --s2: #d95926;
+  --s3: #199e70;
+  --good-text: #0ca30c;
+  --track: #184f95;
+}
+
+* { box-sizing: border-box; }
+/* Author-origin rule: the id-level display rules below would otherwise beat the
+   user-agent [hidden] rule, and every section is shown or hidden by that flag. */
+[hidden] { display: none !important; }
+html, body { margin: 0; padding: 0; }
+body {
+  background: var(--page);
+  color: var(--ink);
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 14px;
+  line-height: 1.45;
+  padding: 0 16px 28px;
+}
+h1, h2 { margin: 0; font-weight: 600; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+
+/* ---------- header ---------- */
+#header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px 18px;
+  padding: 14px 0 10px;
+}
+#header .brand { font-size: 16px; font-weight: 600; letter-spacing: 0.2px; }
+#header .mid { display: flex; align-items: baseline; gap: 8px; color: var(--ink-2); }
+#header .right { margin-left: auto; display: flex; align-items: baseline; gap: 14px; color: var(--ink-2); }
+#run-label { color: var(--ink-2); }
+#status-pill {
+  border: 1px solid var(--ring);
+  border-radius: 999px;
+  padding: 1px 9px;
+  font-size: 12px;
+  color: var(--ink-2);
+  background: var(--surface);
+  white-space: nowrap;
+}
+#status-pill[data-status="finished"] { color: var(--ink-2); }
+#status-pill[data-status="aborted"] { color: var(--critical); }
+#status-pill[data-status="waiting"] { color: var(--muted); }
+#db-path { color: var(--muted); word-break: break-all; }
+#last-refresh { font-size: 12px; color: var(--muted); white-space: nowrap; }
+#last-refresh[data-state="retrying"] { color: var(--warning); }
+#last-refresh[data-state="error"] { color: var(--critical); }
+
+/* ---------- cards ---------- */
+.card {
+  background: var(--surface);
+  border: 1px solid var(--ring);
+  border-radius: 10px;
+  padding: 14px 16px;
+  margin: 0 0 12px;
+}
+.card > h2 {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  font-weight: 600;
+  margin-bottom: 10px;
+}
+.note { color: var(--ink-2); font-size: 13px; }
+.note.serious { color: var(--serious); }
+
+/* ---------- empty state ---------- */
+#empty-state {
+  text-align: center;
+  padding: 44px 16px;
+  color: var(--ink-2);
+}
+#empty-state .big { font-size: 20px; font-weight: 600; color: var(--ink); }
+#empty-state .small { margin-top: 8px; color: var(--muted); font-size: 13px; }
+
+/* ---------- hero tiles ---------- */
+#hero {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0 0 12px;
+}
+.tile {
+  background: var(--surface);
+  border: 1px solid var(--ring);
+  border-radius: 10px;
+  padding: 12px 14px;
+  min-width: 0;
+}
+.tile .label { font-size: 12px; color: var(--muted); }
+.tile .value { font-size: 26px; font-weight: 600; line-height: 1.15; margin-top: 2px; }
+.tile .value.small { font-size: 18px; }
+.tile .sub { font-size: 12px; color: var(--ink-2); margin-top: 2px; }
+.tile .value.critical { color: var(--critical); }
+.meter { height: 4px; border-radius: 2px; background: var(--track); margin-top: 8px; overflow: hidden; }
+.meter > i { display: block; height: 4px; border-radius: 2px; background: var(--s1); }
+
+/* ---------- legend chips ---------- */
+#legend .chips { display: flex; flex-wrap: wrap; gap: 10px 22px; }
+.chip { display: flex; align-items: flex-start; gap: 8px; max-width: 420px; flex: 1 1 260px; }
+.chip.out { opacity: 0.5; }
+.chip .swatch {
+  width: 12px; height: 12px; border-radius: 3px; margin-top: 4px; flex: none;
+  box-shadow: 0 0 0 2px var(--surface);
+}
+.chip .name { font-weight: 600; }
+.chip .group { color: var(--ink-2); }
+.chip .desc { color: var(--ink-2); font-size: 12px; display: block; }
+.chip .tag { color: var(--muted); font-size: 12px; }
+
+/* ---------- tables ---------- */
+.table-wrap { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 4px 8px; white-space: nowrap; border-bottom: 1px solid var(--grid); }
+th { color: var(--muted); font-weight: 600; font-size: 12px; }
+th:first-child, td:first-child { text-align: left; }
+td.txt, th.txt { text-align: left; }
+tbody tr:last-child td { border-bottom: none; }
+.verdict.pass { color: var(--good-text); }
+.verdict.fail { color: var(--critical); }
+.verdict.pending { color: var(--muted); }
+.warnish { color: var(--serious); }
+tr.row-new { background: color-mix(in srgb, var(--ink) 6%, transparent); }
+tr.row-fail { background: color-mix(in srgb, var(--critical) 8%, transparent); }
+tbody tr { transition: background 1.5s ease; }
+.swatch-inline {
+  display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 6px;
+  box-shadow: 0 0 0 2px var(--surface);
+}
+
+/* ---------- filters ---------- */
+#filters { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; }
+#filters label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+#filters select {
+  font: inherit; font-size: 13px; color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--ring);
+  border-radius: 6px;
+  padding: 3px 6px;
+}
+#filters .hint { color: var(--muted); font-size: 12px; }
+
+/* ---------- figures ---------- */
+.chart-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+figure.card {
+  margin: 0 0 12px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 12px;
+  row-gap: 8px;
+}
+figcaption { grid-area: 1 / 1; align-self: baseline; font-size: 13px; font-weight: 600; color: var(--ink); }
+/* A figure's own controls share the header's right-hand cell: the view toggle,
+   plus a metric select on the chart that has one.  Both are view controls, not
+   data filters - the filter row above still scopes every chart to one slice -
+   so they belong to the figure whose marks they change.  The figcaption stays a
+   direct child of the <figure>, which is what lets it name it. */
+.fig-tools {
+  grid-area: 1 / 2; align-self: baseline; justify-self: end;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px 10px;
+}
+.fig-tools label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.fig-tools select {
+  font: inherit; font-size: 12px; color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--ring);
+  border-radius: 6px;
+  padding: 2px 6px;
+}
+.table-toggle {
+  font: inherit; font-size: 12px;
+  color: var(--ink-2); background: var(--surface);
+  border: 1px solid var(--ring); border-radius: 6px;
+  padding: 2px 8px; cursor: pointer;
+}
+.table-toggle:hover:not(:disabled) { color: var(--ink); }
+/* An empty figure has no table twin, so its toggle is inert until data lands. */
+.table-toggle:disabled { color: var(--muted); cursor: default; opacity: 0.65; }
+.fig-body { grid-column: 1 / -1; min-width: 0; }
+svg { display: block; width: 100%; height: auto; overflow: visible; }
+svg text { fill: var(--ink-2); font-size: 11px; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+svg text.tick { fill: var(--muted); font-variant-numeric: tabular-nums; }
+svg text.end-label { fill: var(--ink-2); font-size: 11px; font-weight: 600; }
+svg text.cap-label { fill: var(--ink-2); }
+svg text.axis-title { fill: var(--muted); font-size: 11px; }
+.hit { fill: transparent; }
+.keys { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 8px; }
+.keys .key { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2); }
+.keys .line-key { width: 14px; height: 2px; border-radius: 1px; }
+.keys .rect-key { width: 11px; height: 11px; border-radius: 2px; }
+.small-multiples { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.sm h3 { margin: 0 0 4px; font-size: 12px; font-weight: 600; color: var(--ink-2); }
+.fig-empty { color: var(--muted); font-size: 13px; padding: 26px 0; text-align: center; }
+/* One muted line under a figure, same weight as the filter row's hint. */
+.fig-hint { color: var(--muted); font-size: 12px; margin-top: 8px; }
+/* Every chart's table twin: the same numbers the marks and tooltips carry. */
+.table-view { margin-top: 2px; overflow-x: auto; }
+
+/* ---------- tooltip ---------- */
+#tip {
+  position: fixed;
+  z-index: 20;
+  pointer-events: none;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--ring);
+  border-radius: 8px;
+  padding: 7px 9px;
+  font-size: 12px;
+  box-shadow: 0 2px 10px var(--ring);
+  max-width: 280px;
+}
+#tip .tip-head { color: var(--muted); font-size: 11px; margin-bottom: 3px; }
+#tip .tip-row { display: flex; align-items: center; gap: 7px; }
+#tip .tip-row .line-key { width: 12px; height: 2px; border-radius: 1px; flex: none; }
+#tip .tip-row .tip-value { font-weight: 600; }
+#tip .tip-row .tip-name { color: var(--ink-2); }
+
+/* ---------- footer ---------- */
+#footer { color: var(--muted); font-size: 12px; padding: 4px 0 0; word-break: break-all; }
+
+/* ---------- responsive ---------- */
+@media (min-width: 1200px) {
+  /* minmax(0, 1fr), never a bare 1fr: a bare track takes an automatic minimum
+     from the 16-column chart A table twin and grows past its half share, which
+     scrolls the page instead of the table. */
+  .chart-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+}
+@media (max-width: 1100px) {
+  #hero { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 900px) {
+  /* Mirrored in the script as SM_STACK_QUERY: a stacked panel paints its
+     viewBox across the full card, so the coordinate system has to follow. */
+  .small-multiples { grid-template-columns: 1fr; }
+  .chip { flex-basis: 100%; }
+}
+@media (max-width: 700px) {
+  #hero { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tile .value { font-size: 22px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  tbody tr { transition: none; }
+}
+</style>
+</head>
+<body>
+
+<header id="header">
+  <span class="brand">pqbench · live</span>
+  <span class="mid"><span id="run-label">run —</span><span id="status-pill" data-status="waiting">waiting</span></span>
+  <span class="right"><code id="db-path"></code><span id="last-refresh">starting…</span></span>
+</header>
+
+<main>
+  <section id="empty-state" class="card" hidden></section>
+
+  <section id="hero"></section>
+
+  <section id="legend" class="card">
+    <h2>key-exchange configurations</h2>
+    <div class="chips"></div>
+  </section>
+
+  <section id="emulation" class="card">
+    <h2>network emulation</h2>
+    <div class="table-wrap"></div>
+  </section>
+
+  <section id="filters" class="card">
+    <label for="f-loss">loss<select id="f-loss"></select></label>
+    <label for="f-cert">cert<select id="f-cert"></select></label>
+    <label for="f-depth">depth<select id="f-depth"></select></label>
+    <label for="f-jitter" id="f-jitter-label" hidden>jitter<select id="f-jitter"></select></label>
+    <span class="hint">scopes the handshake-time and packet charts; the bytes chart is pooled over every network condition</span>
+  </section>
+
+  <div class="chart-row">
+    <figure id="chart-a" class="card"></figure>
+    <figure id="chart-b" class="card"></figure>
+  </div>
+
+  <figure id="chart-c" class="card"></figure>
+
+  <section id="feed" class="card">
+    <h2>latest trials</h2>
+    <div class="table-wrap"></div>
+  </section>
+</main>
+
+<footer id="footer"></footer>
+<div id="tip" hidden></div>
+
+<script>
+(function () {
+  "use strict";
+
+  /* ======================================================================
+     0. URL parameters.
+        ?theme=dark | ?theme=light  stamps data-theme on the root element so a
+                                    screenshot can pin either palette; inert
+                                    otherwise (the OS setting rules).
+        ?demo=1                     renders a built-in sample state and never
+                                    fetches - the page's own self-test.
+        ?metric=p50 | ?metric=p95   preselects chart A's metric control on load,
+                                    so a headless screenshot - which cannot
+                                    click - can pin either view; the control
+                                    still rules from the first change onwards.
+     ====================================================================== */
+  var PARAMS = new URLSearchParams(window.location.search);
+  var THEME = PARAMS.get("theme");
+  if (THEME === "dark" || THEME === "light") {
+    document.documentElement.setAttribute("data-theme", THEME);
+  }
+  var SELFTEST = PARAMS.get("demo") === "1";
+  var METRIC_PARAM = PARAMS.get("metric");
+
+  var SVGNS = "http" + "://www.w3.org/2000/svg";
+  var DASH = "—";
+  var MIDDOT = "·";
+  var NBSP = "\u00a0";                 /* binds a unit to the number before it */
+  var NBHY = "\u2011";                 /* non-breaking hyphen ("warm-up") */
+  var MSG_NO_CELLS = "no measured trials yet (warm-ups only)";
+  var MSG_NO_FILTER = "no data for this filter";
+  var CONFIG_ORDER = ["classical", "hybrid", "pq_only"];
+  var SLOT_TOKEN = { 1: "--s1", 2: "--s2", 3: "--s3" };
+
+  /* Chart A's two metrics.  A post-quantum handshake sends more packets, so
+     under loss it is likelier to lose one and wait out a retransmission
+     timeout: the cost lands in the tail while the medians stay on top of each
+     other.  Every string the figure shows - caption, y-axis title, svg
+     aria-label, tooltip header - comes from the selected row, so nothing can
+     say "median" over a p95 line.  band: the p25-p75 wash belongs to the median
+     only; around a p95 line it would describe a spread the line is not in.  */
+  var METRIC_A = {
+    p50: {
+      key: "p50",
+      option: "median (p50)",
+      caption: "median handshake time vs configured RTT",
+      axis: "median handshake",
+      aria: "median handshake time per key-exchange configuration against configured round-trip time",
+      tip: "median handshake",
+      band: true,
+      hint: null
+    },
+    p95: {
+      key: "p95",
+      option: "tail (p95)",
+      caption: "95th-percentile handshake time vs configured RTT",
+      axis: "95th percentile handshake",
+      aria: "95th percentile handshake time per key-exchange configuration against configured round-trip time",
+      tip: "95th percentile handshake",
+      band: false,
+      hint: "the tail is where a lost packet turns into a retransmission timeout, so the configurations" +
+        " that put more packets on the wire diverge here even when their medians agree"
+    }
+  };
+  var METRIC_A_ORDER = ["p50", "p95"];
+  var UNIT_MS = " (ms)";
+  var UNIT_MS_PLOTTED = " (ms, plotted)";
+  function metricA() { return METRIC_A[ui.metrics.a] || METRIC_A.p50; }
+
+  /* ======================================================================
+     1. Formatting helpers - every one of them returns an em dash for null.
+     ====================================================================== */
+  var nfCache = {};
+  function nf(digits) {
+    var key = String(digits);
+    if (!nfCache[key]) {
+      try {
+        nfCache[key] = new Intl.NumberFormat("en-US", {
+          minimumFractionDigits: digits, maximumFractionDigits: digits
+        });
+      } catch (err) {
+        nfCache[key] = { format: function (v) { return v.toFixed(digits); } };
+      }
+    }
+    return nfCache[key];
+  }
+  function isNum(v) { return typeof v === "number" && isFinite(v); }
+  function numOrNull(v) { return isNum(v) ? v : null; }
+
+  var fmt = {
+    num: function (v, digits) { return isNum(v) ? nf(digits || 0).format(v) : DASH; },
+    int: function (v) { return isNum(v) ? nf(0).format(Math.round(v)) : DASH; },
+    ms: function (v) {
+      if (!isNum(v)) { return DASH; }
+      return (v >= 100 ? nf(1).format(v) : nf(2).format(v)) + " ms";
+    },
+    msNum: function (v) {
+      if (!isNum(v)) { return DASH; }
+      return v >= 100 ? nf(1).format(v) : nf(2).format(v);
+    },
+    pct: function (v) { return isNum(v) ? nf(1).format(v) + " %" : DASH; },
+    /* Terse form for the stat-tile sub-lines: 1.0 prints "1", 0.5 prints "0.5",
+       so the doc's "RTT 50 ms · loss 1 % · jitter 0" fits one tile line
+       without rounding a fractional profile away. */
+    trim: function (v, digits) { return isNum(v) ? String(Number(v.toFixed(digits || 0))) : DASH; },
+    bytes: function (v) {
+      if (!isNum(v)) { return DASH; }
+      if (Math.abs(v) < 1000) { return nf(0).format(Math.round(v)) + " B"; }
+      return nf(1).format(v / 1024) + " KB";
+    },
+    clock: function (iso) {
+      if (typeof iso !== "string" || !iso) { return DASH; }
+      var d = new Date(iso);
+      if (isNaN(d.getTime())) { return DASH; }
+      return pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+    },
+    eta: function (seconds) {
+      if (!isNum(seconds) || seconds < 0) { return DASH; }
+      var total = Math.round(seconds);
+      var h = Math.floor(total / 3600);
+      var m = Math.floor((total % 3600) / 60);
+      return h + ":" + pad2(m);
+    },
+    duration: function (seconds) {
+      if (!isNum(seconds) || seconds < 0) { return DASH; }
+      var total = Math.round(seconds);
+      if (total < 60) { return total + " s"; }
+      if (total < 3600) { return Math.floor(total / 60) + " m " + pad2(total % 60) + " s"; }
+      return Math.floor(total / 3600) + " h " + pad2(Math.floor((total % 3600) / 60)) + " m";
+    }
+  };
+  function pad2(n) { return (n < 10 ? "0" : "") + n; }
+
+  /* ======================================================================
+     2. Linear scale with nice ticks.
+     ====================================================================== */
+  function niceTicks(lo, hi, count) {
+    if (!isNum(lo) || !isNum(hi) || hi <= lo) { return [lo || 0]; }
+    var target = Math.max(2, count || 5);
+    var raw = (hi - lo) / target;
+    var mag = Math.pow(10, Math.floor(Math.log(raw) / Math.LN10));
+    var norm = raw / mag;
+    var step = (norm >= 5 ? 10 : norm >= 2 ? 5 : norm >= 1 ? 2 : 1) * mag;
+    var out = [];
+    var first = Math.ceil(lo / step) * step;
+    for (var v = first; v <= hi + step * 1e-6 && out.length < 24; v += step) {
+      out.push(Math.abs(v) < step * 1e-9 ? 0 : Number(v.toFixed(10)));
+    }
+    return out.length ? out : [lo, hi];
+  }
+
+  /* One precision for a whole axis (or a whole table column): the fewest
+     decimals, 0-2, at which every value of it prints exactly.  Per-value
+     precision makes neighbouring ticks of one axis disagree about how many
+     decimals a millisecond has ("300.0" beside "0.00"); fmt.msNum keeps that
+     magnitude-adaptive behaviour for standalone scalars (tooltips, tiles). */
+  function axisDigits(values) {
+    for (var d = 0; d <= 2; d += 1) {
+      var exact = true;
+      for (var i = 0; i < values.length; i += 1) {
+        var v = values[i];
+        if (isNum(v) && Number(v.toFixed(d)) !== Number(v.toFixed(6))) { exact = false; break; }
+      }
+      if (exact) { return d; }
+    }
+    return 2;
+  }
+  function axisFmt(values) {
+    var digits = axisDigits(values);
+    return function (v) { return isNum(v) ? nf(digits).format(v) : DASH; };
+  }
+
+  var scale = {
+    linear: function (domain, range) {
+      var d0 = isNum(domain[0]) ? domain[0] : 0;
+      var d1 = isNum(domain[1]) ? domain[1] : d0 + 1;
+      if (d1 === d0) { d1 = d0 + (d0 === 0 ? 1 : Math.abs(d0) * 0.1); }
+      var r0 = range[0], r1 = range[1];
+      var f = function (v) {
+        if (!isNum(v)) { return r0; }
+        return r0 + (v - d0) * (r1 - r0) / (d1 - d0);
+      };
+      f.invert = function (px) { return d0 + (px - r0) * (d1 - d0) / (r1 - r0); };
+      f.domain = function () { return [d0, d1]; };
+      f.ticks = function (n) { return niceTicks(d0, d1, n); };
+      return f;
+    }
+  };
+
+  /* ======================================================================
+     3. DOM / SVG builders.  All text goes in through textContent.
+     ====================================================================== */
+  function $(id) { return document.getElementById(id); }
+  function clear(node) { while (node && node.firstChild) { node.removeChild(node.firstChild); } }
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) { node.className = cls; }
+    if (text !== undefined && text !== null) { node.textContent = String(text); }
+    return node;
+  }
+
+  var svg = {
+    el: function (tag, attrs, children) {
+      var node = document.createElementNS(SVGNS, tag);
+      if (attrs) {
+        Object.keys(attrs).forEach(function (k) {
+          var v = attrs[k];
+          if (v === null || v === undefined) { return; }
+          if (k === "style") { node.setAttribute("style", String(v)); }
+          else { node.setAttribute(k, String(v)); }
+        });
+      }
+      (children || []).forEach(function (child) { if (child) { node.appendChild(child); } });
+      return node;
+    },
+    path: function (d, attrs) {
+      var a = attrs || {};
+      a.d = d;
+      return svg.el("path", a);
+    },
+    text: function (x, y, str, cls, attrs) {
+      var a = attrs || {};
+      a.x = x; a.y = y;
+      if (cls) { a["class"] = cls; }
+      var node = svg.el("text", a);
+      node.textContent = str === null || str === undefined ? "" : String(str);
+      return node;
+    },
+    line: function (x1, y1, x2, y2, attrs) {
+      var a = attrs || {};
+      a.x1 = x1; a.y1 = y1; a.x2 = x2; a.y2 = y2;
+      return svg.el("line", a);
+    }
+  };
+
+  function polyline(points) {
+    return points.map(function (p, i) {
+      return (i === 0 ? "M" : "L") + round2(p[0]) + "," + round2(p[1]);
+    }).join("");
+  }
+  function round2(v) { return Math.round(v * 100) / 100; }
+
+  /* Column: square at the baseline, 4px rounded data-end. */
+  function columnPath(x, yTop, w, yBase, radius) {
+    var h = Math.max(0, yBase - yTop);
+    var r = Math.min(radius, w / 2, h);
+    if (h <= 0.4) { return "M" + round2(x) + "," + round2(yBase) + "h" + round2(w); }
+    return "M" + round2(x) + "," + round2(yBase) +
+      "L" + round2(x) + "," + round2(yTop + r) +
+      "Q" + round2(x) + "," + round2(yTop) + " " + round2(x + r) + "," + round2(yTop) +
+      "L" + round2(x + w - r) + "," + round2(yTop) +
+      "Q" + round2(x + w) + "," + round2(yTop) + " " + round2(x + w) + "," + round2(yTop + r) +
+      "L" + round2(x + w) + "," + round2(yBase) + "Z";
+  }
+
+  /* fill-opacity blends the mark toward whatever is behind it - the card's
+     --surface - so it lightens on the light surface and DARKENS on the dark
+     one.  brightness() multiplies the mark's own channels, so the hovered
+     column lifts in either theme. */
+  function liftMark(node) { node.setAttribute("style", "filter:brightness(1.14)"); }
+  function dropMark(node) { node.removeAttribute("style"); }
+
+  /* Advance-width estimate for the 11px svg label face.  Chart SVGs are built
+     detached (the root is mounted only by mountTwins), where
+     getComputedTextLength() returns 0, so direct labels are measured by
+     estimate before they are drawn. */
+  var LABEL_CHAR_PX = 6.4;
+  function estTextPx(str) { return String(str).length * LABEL_CHAR_PX; }
+
+  /* ======================================================================
+     4. Theme-aware series colours.
+        --is-dark is set by the CSS above (OS media query or data-theme stamp),
+        so the script needs no copy of the media query.
+     ====================================================================== */
+  function isDark() {
+    try {
+      var flag = getComputedStyle(document.documentElement).getPropertyValue("--is-dark");
+      return String(flag).trim() === "1";
+    } catch (err) {
+      return false;
+    }
+  }
+  function cssToken(name) {
+    try {
+      return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || "#888888";
+    } catch (err) {
+      return "#888888";
+    }
+  }
+  function colorFor(config, codenames) {
+    var cn = codenames && codenames[config];
+    if (cn) {
+      var hex = ui.dark ? cn.color_dark : cn.color_light;
+      if (typeof hex === "string" && hex) { return hex; }
+      if (cn.slot && SLOT_TOKEN[cn.slot]) { return cssToken(SLOT_TOKEN[cn.slot]); }
+    }
+    var idx = CONFIG_ORDER.indexOf(config);
+    return cssToken(SLOT_TOKEN[idx >= 0 ? idx + 1 : 1]);
+  }
+  function labelFor(config, codenames) {
+    var cn = codenames && codenames[config];
+    if (cn && typeof cn.label === "string" && cn.label) { return cn.label; }
+    return String(config);
+  }
+
+  /* ======================================================================
+     5. UI state.
+     ====================================================================== */
+  var ui = {
+    filters: { loss: null, cert: null, depth: null, jitter: null },
+    tables: { a: false, b: false, c: false },
+    /* Per-figure metric choice, held here for the same reason the filters are:
+       the page re-renders from scratch every two seconds and the reader's
+       selection has to survive it.  ?metric= seeds it, nothing else writes it
+       but the control's own change handler. */
+    metrics: { a: METRIC_PARAM === "p95" ? "p95" : "p50" },
+    maxTrialId: 0,
+    dark: false,
+    last: null,
+    seenFeed: false,
+    unreachable: false
+  };
+
+  /* ======================================================================
+     6. Tooltip - one shared element, kept inside the viewport.
+     ====================================================================== */
+  var tipEl = $("tip");
+  var tip = {
+    show: function (x, y, rows, head) {
+      if (!tipEl) { return; }
+      clear(tipEl);
+      if (head) { tipEl.appendChild(el("div", "tip-head", head)); }
+      (rows || []).forEach(function (row) {
+        var line = el("div", "tip-row");
+        if (row.color) {
+          var key = el("span", "line-key");
+          key.style.background = row.color;
+          line.appendChild(key);
+        }
+        line.appendChild(el("span", "tip-value", row.value));
+        if (row.name !== undefined && row.name !== null) {
+          line.appendChild(el("span", "tip-name", row.name));
+        }
+        tipEl.appendChild(line);
+      });
+      tipEl.hidden = false;
+      var pad = 12;
+      var w = tipEl.offsetWidth || 180;
+      var h = tipEl.offsetHeight || 60;
+      var left = x + pad;
+      var top = y + pad;
+      var vw = window.innerWidth || 1024;
+      var vh = window.innerHeight || 768;
+      if (left + w + pad > vw) { left = Math.max(pad, x - w - pad); }
+      if (top + h + pad > vh) { top = Math.max(pad, y - h - pad); }
+      tipEl.style.left = left + "px";
+      tipEl.style.top = top + "px";
+    },
+    hide: function () { if (tipEl) { tipEl.hidden = true; } }
+  };
+  window.addEventListener("scroll", function () { tip.hide(); }, true);
+
+  /* ======================================================================
+     7. Figure scaffolding: caption + table toggle + svg twin.
+     ====================================================================== */
+  function figureShell(fig, caption, key, control) {
+    /* The header is rebuilt on every poll, which drops the focus with it.  A
+       select that is replaced every two seconds is unreachable by keyboard
+       otherwise: each arrow key fires change -> rerender -> a brand-new,
+       unfocused element.  Ids are the only stable handle across the rebuild. */
+    var focusedId = document.activeElement ? document.activeElement.id : null;
+    clear(fig);
+    var cap = document.createElement("figcaption");
+    cap.textContent = caption;
+    fig.appendChild(cap);
+    var tools = el("div", "fig-tools");
+    if (control) { tools.appendChild(control); }
+    var btn = el("button", "table-toggle", ui.tables[key] ? "chart view" : "table view");
+    btn.type = "button";
+    btn.setAttribute("aria-pressed", ui.tables[key] ? "true" : "false");
+    btn.addEventListener("click", function () {
+      ui.tables[key] = !ui.tables[key];
+      tip.hide();
+      rerender();
+    });
+    tools.appendChild(btn);
+    fig.appendChild(tools);
+    var body = el("div", "fig-body");
+    fig.appendChild(body);
+    if (focusedId) {
+      var again = document.getElementById(focusedId);
+      if (again && fig.contains && fig.contains(again) && typeof again.focus === "function") {
+        again.focus();
+      }
+    }
+    return body;
+  }
+
+  /* A figure-scoped metric control, built fresh with the header it sits in and
+     seeded from ui so the choice outlives the poll.  It is not a filter: it
+     changes which measured quantity this one chart draws, and the global filter
+     row above it still scopes every chart to the same slice.  Charts B and C
+     have no percentile to choose, so hoisting it into that row would promise a
+     scope it does not have. */
+  function metricControl(id, key, table, order) {
+    var label = el("label", null, "metric");
+    label.setAttribute("for", id);
+    var select = document.createElement("select");
+    select.id = id;
+    order.forEach(function (name) {
+      var option = document.createElement("option");
+      option.value = name;
+      option.textContent = table[name].option;
+      if (name === ui.metrics[key]) { option.selected = true; }
+      select.appendChild(option);
+    });
+    select.addEventListener("change", function () {
+      ui.metrics[key] = table[select.value] ? select.value : order[0];
+      tip.hide();
+      rerender();
+    });
+    label.appendChild(select);
+    return label;
+  }
+
+  /* An empty figure never reaches mountTwins, so there is no table twin behind
+     the shell's toggle: keep the control visible (the contract) but inert, and
+     leave ui.tables alone so a transient empty poll cannot forget the reader's
+     table-view choice.  Every empty path of charts A/B/C funnels through here. */
+  function figureEmpty(body, message) {
+    body.appendChild(el("div", "fig-empty", message));
+    var fig = body.parentNode;
+    var btn = fig && fig.querySelector ? fig.querySelector(".table-toggle") : null;
+    if (btn) {
+      btn.disabled = true;
+      btn.setAttribute("aria-disabled", "true");
+      btn.title = "no rows to tabulate";
+    }
+  }
+
+  function mountTwins(body, key, chartNode, tableNode) {
+    var showTable = !!ui.tables[key];
+    if (chartNode) {
+      chartNode.hidden = showTable;
+      body.appendChild(chartNode);
+    }
+    var wrap = el("div", "table-view table-wrap");
+    wrap.hidden = !showTable;
+    if (tableNode) { wrap.appendChild(tableNode); }
+    body.appendChild(wrap);
+  }
+
+  function buildTable(columns, rows) {
+    var table = document.createElement("table");
+    var thead = document.createElement("thead");
+    var htr = document.createElement("tr");
+    columns.forEach(function (col) {
+      var th = document.createElement("th");
+      th.textContent = col.label;
+      if (col.text) { th.className = "txt"; }
+      htr.appendChild(th);
+    });
+    thead.appendChild(htr);
+    table.appendChild(thead);
+    var tbody = document.createElement("tbody");
+    rows.forEach(function (row) {
+      var tr = document.createElement("tr");
+      if (row.cls) { tr.className = row.cls; }
+      (row.cells || []).forEach(function (cell, i) {
+        var td = document.createElement("td");
+        var col = columns[i] || {};
+        if (col.text) { td.className = "txt"; }
+        if (cell && typeof cell === "object" && cell.node) {
+          if (cell.cls) { td.className = (td.className ? td.className + " " : "") + cell.cls; }
+          td.appendChild(cell.node);
+        } else if (cell && typeof cell === "object") {
+          if (cell.cls) { td.className = (td.className ? td.className + " " : "") + cell.cls; }
+          td.textContent = cell.value === null || cell.value === undefined ? DASH : String(cell.value);
+        } else {
+          td.textContent = cell === null || cell === undefined ? DASH : String(cell);
+        }
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    return table;
+  }
+
+  function swatchNode(color) {
+    var s = el("span", "swatch-inline");
+    s.style.background = color;
+    return s;
+  }
+  function labelWithSwatch(color, text) {
+    var wrap = el("span");
+    wrap.appendChild(swatchNode(color));
+    wrap.appendChild(document.createTextNode(text));
+    return wrap;
+  }
+
+  function keysRow(entries, kind) {
+    var wrap = el("div", "keys");
+    entries.forEach(function (entry) {
+      var key = el("span", "key");
+      var mark = el("span", kind === "rect" ? "rect-key" : "line-key");
+      mark.style.background = entry.color;
+      key.appendChild(mark);
+      key.appendChild(el("span", null, entry.label));
+      wrap.appendChild(key);
+    });
+    return wrap;
+  }
+
+  function figureWidth(body, fallback) {
+    var w = body && body.clientWidth ? body.clientWidth : 0;
+    if (!w) {
+      var parent = body && body.parentNode ? body.parentNode.clientWidth : 0;
+      w = parent || fallback || 640;
+    }
+    return Math.max(280, w);
+  }
+
+  /* The small-multiples grid collapses to one column at this stylesheet
+     breakpoint (see .small-multiples in the max-width: 900px block).  An SVG's
+     coordinate system must equal its painted width, so the script mirrors that
+     one query; the debounced resize handler re-renders when it flips. */
+  var SM_STACK_QUERY = "(max-width: 900px)";
+  function smStacked() {
+    try { return window.matchMedia(SM_STACK_QUERY).matches; }
+    catch (err) { return false; }       /* matchMedia missing: assume three across */
+  }
+
+  /* ======================================================================
+     8. State accessors (every optional field guarded).
+     ====================================================================== */
+  function listOf(state, key) {
+    return state && Array.isArray(state[key]) ? state[key] : [];
+  }
+  function codenamesOf(state) {
+    var run = state ? state.run : null;
+    var cn = run && run.codenames && typeof run.codenames === "object" ? run.codenames : {};
+    return cn;
+  }
+  function orderedConfigs(state) {
+    var cn = codenamesOf(state);
+    var keys = Object.keys(cn);
+    if (!keys.length) { return CONFIG_ORDER.slice(); }
+    keys.sort(function (a, b) {
+      var sa = isNum(cn[a].slot) ? cn[a].slot : 99;
+      var sb = isNum(cn[b].slot) ? cn[b].slot : 99;
+      if (sa !== sb) { return sa - sb; }
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+    return keys;
+  }
+  function seriesOrder(state, present) {
+    var ordered = orderedConfigs(state).filter(function (k) { return present.indexOf(k) >= 0; });
+    present.forEach(function (k) { if (ordered.indexOf(k) < 0) { ordered.push(k); } });
+    return ordered;
+  }
+  function uniqueSorted(values) {
+    var out = [];
+    values.forEach(function (v) { if (out.indexOf(v) < 0) { out.push(v); } });
+    out.sort(function (a, b) { return a - b; });
+    return out;
+  }
+
+  /* ======================================================================
+     9. Header, hero, legend, emulation, filters, feed, footer.
+     ====================================================================== */
+  function renderHeader(state) {
+    var run = state ? state.run : null;
+    var server = (state && state.server) || {};
+    var runLabel = $("run-label");
+    var pill = $("status-pill");
+    if (runLabel) {
+      runLabel.textContent = run && isNum(run.id) ? "run #" + run.id : "run " + DASH;
+    }
+    if (pill) {
+      var status = run && typeof run.status === "string" ? run.status : "waiting";
+      if (["running", "finished", "aborted"].indexOf(status) < 0) { status = "waiting"; }
+      pill.setAttribute("data-status", status);
+      var icon = status === "running" ? "● " : status === "aborted" ? "✗ " : status === "finished" ? "✓ " : "… ";
+      pill.textContent = icon + status;
+    }
+    var dbPath = $("db-path");
+    if (dbPath) { dbPath.textContent = typeof server.db_path === "string" ? server.db_path : ""; }
+  }
+
+  function setRefresh(text, state) {
+    var node = $("last-refresh");
+    if (!node) { return; }
+    node.textContent = text;
+    if (state) { node.setAttribute("data-state", state); }
+    else { node.removeAttribute("data-state"); }
+  }
+
+  function renderHero(state) {
+    var hero = $("hero");
+    if (!hero) { return; }
+    clear(hero);
+    var p = (state && state.progress) || {};
+    var planned = numOrNull(p.planned_total);
+    var done = numOrNull(p.done);
+    var percent = numOrNull(p.percent);
+
+    var tiles = [];
+
+    var progressTile = tile("trials done",
+      (done === null ? DASH : fmt.int(done)) + " / " + (planned === null ? DASH : fmt.int(planned)),
+      (percent === null ? DASH : fmt.num(percent, 1) + NBSP + "%") +
+        "  " + MIDDOT + "  " + fmt.int(numOrNull(p.measured_done)) + " measured, " +
+        fmt.int(numOrNull(p.warmup_done)) + NBSP + "warm" + NBHY + "up");
+    var meter = el("div", "meter");
+    var fill = document.createElement("i");
+    fill.style.width = Math.max(0, Math.min(100, percent === null ? 0 : percent)) + "%";
+    meter.appendChild(fill);
+    progressTile.appendChild(meter);
+    tiles.push(progressTile);
+
+    tiles.push(tile("rate", numOrNull(p.rate_per_min) === null ? DASH : fmt.num(p.rate_per_min, 1),
+      "trials / min"));
+    tiles.push(tile("eta", fmt.eta(numOrNull(p.eta_seconds)), "h:mm remaining"));
+    tiles.push(tile("elapsed", fmt.duration(numOrNull(p.elapsed_seconds)), null, "small"));
+
+    var failed = numOrNull(p.failed);
+    var failTile = tile("failures",
+      (failed !== null && failed > 0 ? "✗ " : "✓ ") + (failed === null ? DASH : fmt.int(failed)),
+      failed !== null && failed > 0 ? "measured trials that did not complete" : "no failed trials",
+      null, failed !== null && failed > 0 ? "critical" : null);
+    tiles.push(failTile);
+
+    var block = p.current_block && typeof p.current_block === "object" ? p.current_block : null;
+    if (block) {
+      tiles.push(tile("current block",
+        fmt.int(numOrNull(block.done)) + " / " + fmt.int(numOrNull(block.total)),
+        "RTT " + fmt.trim(numOrNull(block.latency_ms), 1) + NBSP + "ms " + MIDDOT +
+          " loss " + fmt.trim(numOrNull(block.loss_pct), 1) + NBSP + "% " + MIDDOT +
+          " jitter " + fmt.trim(numOrNull(block.jitter_ms), 1),
+        "small"));
+    } else {
+      tiles.push(tile("current block", DASH, "no block in flight", "small"));
+    }
+
+    tiles.forEach(function (node) { hero.appendChild(node); });
+  }
+
+  function tile(label, value, sub, valueCls, valueTone) {
+    var node = el("div", "tile");
+    node.appendChild(el("div", "label", label));
+    var valueNode = el("div", "value" + (valueCls ? " " + valueCls : "") + (valueTone ? " " + valueTone : ""), value);
+    node.appendChild(valueNode);
+    if (sub) { node.appendChild(el("div", "sub", sub)); }
+    return node;
+  }
+
+  function renderLegend(state) {
+    var legend = $("legend");
+    if (!legend) { return; }
+    var chips = legend.querySelector(".chips");
+    if (!chips) { return; }
+    clear(chips);
+    var cn = codenamesOf(state);
+    var order = orderedConfigs(state);
+    order.forEach(function (config) {
+      var entry = cn[config] || {};
+      var inGrid = entry.in_grid !== false;
+      var chip = el("div", "chip" + (inGrid ? "" : " out"));
+      var swatch = el("span", "swatch");
+      swatch.style.background = colorFor(config, cn);
+      chip.appendChild(swatch);
+      var body = el("div");
+      var line = el("div");
+      line.appendChild(el("b", "name", labelFor(config, cn)));
+      line.appendChild(document.createTextNode(" "));
+      line.appendChild(el("span", "group", typeof entry.group === "string" ? entry.group : config));
+      if (typeof entry.codepoint_hex === "string") {
+        line.appendChild(document.createTextNode(" "));
+        line.appendChild(el("code", null, entry.codepoint_hex));
+      }
+      if (!inGrid) {
+        line.appendChild(document.createTextNode(" "));
+        line.appendChild(el("span", "tag", "not in this run"));
+      }
+      body.appendChild(line);
+      if (typeof entry.description === "string" && entry.description) {
+        body.appendChild(el("span", "desc", entry.description));
+      }
+      chip.appendChild(body);
+      chips.appendChild(chip);
+    });
+
+    var run = state ? state.run : null;
+    var cfg = run && run.config ? run.config : null;
+    var dropped = [];
+    if (cfg && Array.isArray(cfg.dropped_kex)) {
+      cfg.dropped_kex.forEach(function (k) { dropped.push(labelFor(k, cn)); });
+    }
+    if (cfg && Array.isArray(cfg.dropped_certs)) {
+      cfg.dropped_certs.forEach(function (c) { dropped.push(String(c)); });
+    }
+    var old = legend.querySelector(".note");
+    if (old) { legend.removeChild(old); }
+    if (dropped.length) {
+      legend.appendChild(el("div", "note serious",
+        "⚠ dropped as unavailable on this host: " + dropped.join(", ")));
+    }
+  }
+
+  function quantumText(value) {
+    // Print resolution of ping's `time=` lines (1 / 0.1 / 0.01 / 0.001 ms): the median is exact to +/- this.
+    var q = numOrNull(value);
+    if (q === null) { return DASH; }
+    return "±" + fmt.num(q, q >= 1 ? 0 : q >= 0.1 ? 1 : 3);
+  }
+
+  function renderEmulation(state) {
+    var section = $("emulation");
+    if (!section) { return; }
+    var wrap = section.querySelector(".table-wrap");
+    if (!wrap) { return; }
+    clear(wrap);
+    var rows = listOf(state, "emulation");
+    if (!rows.length) {
+      wrap.appendChild(el("div", "fig-empty", "no network profiles verified yet"));
+      return;
+    }
+    var columns = [
+      { label: "RTT configured (ms)" }, { label: "measured median (ms)" }, { label: "reply res (ms)" },
+      { label: "Δ (ms)" },
+      { label: "tolerance (ms)" }, { label: "verdict", text: true }, { label: "loss %" },
+      { label: "capture ok %" }, { label: "netem drops" }, { label: "trials" }
+    ];
+    var configuredFmt = axisFmt(rows.map(function (r) { return numOrNull(r.configured_rtt_ms); }));
+    var measuredFmt = axisFmt(rows.map(function (r) { return numOrNull(r.measured_rtt_ms); }));
+    var body = rows.map(function (row) {
+      var verdict = typeof row.verdict === "string" ? row.verdict : "pending";
+      var icon = verdict === "pass" ? "✓ pass" : verdict === "fail" ? "✗ fail" : "… pending";
+      var captureOk = numOrNull(row.capture_ok_pct);
+      var captureCell = {
+        value: captureOk === null ? DASH : (captureOk < 100 ? "⚠ " : "") + fmt.num(captureOk, 1),
+        cls: captureOk !== null && captureOk < 100 ? "warnish" : null
+      };
+      return {
+        cls: verdict === "fail" ? "row-fail" : null,
+        cells: [
+          configuredFmt(numOrNull(row.configured_rtt_ms)),
+          measuredFmt(numOrNull(row.measured_rtt_ms)),
+          quantumText(row.rtt_quantum_ms),
+          numOrNull(row.delta_ms) === null ? DASH : fmt.num(row.delta_ms, 2),
+          numOrNull(row.tolerance_ms) === null ? DASH : fmt.num(row.tolerance_ms, 1),
+          { value: icon, cls: "verdict " + verdict },
+          fmt.num(numOrNull(row.loss_pct), 1),
+          captureCell,
+          fmt.int(numOrNull(row.netem_drops)),
+          fmt.int(numOrNull(row.trials_done))
+        ]
+      };
+    });
+    wrap.appendChild(buildTable(columns, body));
+    wrap.appendChild(el("div", "note",
+      "measured median is an order statistic of ping's reply lines, which print fewer decimals as the RTT grows: "
+      + "reply res is that resolution, so read the median as ± it (min/avg/max keep ping's 3 decimals)"));
+    var failing = rows.filter(function (r) { return r.verdict === "fail"; });
+    if (failing.length) {
+      var reason = typeof failing[0].reason === "string" ? failing[0].reason : "";
+      wrap.appendChild(el("div", "note", reason ? "✗ fail: " + reason : ""));
+    }
+  }
+
+  function renderFilters(state) {
+    var section = $("filters");
+    if (!section) { return; }
+    var cells = listOf(state, "cells");
+    var losses = uniqueSorted(cells.map(function (c) { return numOrNull(c.loss_pct); })
+      .filter(function (v) { return v !== null; }));
+    var depths = uniqueSorted(cells.map(function (c) { return numOrNull(c.chain_depth); })
+      .filter(function (v) { return v !== null; }));
+    var jitters = uniqueSorted(cells.map(function (c) { return numOrNull(c.jitter_ms); })
+      .filter(function (v) { return v !== null; }));
+    var certOrder = [];
+    var run = state ? state.run : null;
+    if (run && run.config && Array.isArray(run.config.cert_profiles)) {
+      run.config.cert_profiles.forEach(function (c) { certOrder.push(String(c)); });
+    }
+    var certs = [];
+    cells.forEach(function (c) {
+      var name = typeof c.cert_profile === "string" ? c.cert_profile : null;
+      if (name && certs.indexOf(name) < 0) { certs.push(name); }
+    });
+    certs.sort(function (a, b) {
+      var ia = certOrder.indexOf(a), ib = certOrder.indexOf(b);
+      if (ia < 0) { ia = 900 + certs.indexOf(a); }
+      if (ib < 0) { ib = 900 + certs.indexOf(b); }
+      return ia - ib;
+    });
+
+    if (ui.filters.loss === null || losses.indexOf(ui.filters.loss) < 0) {
+      ui.filters.loss = losses.length ? losses[0] : null;
+    }
+    if (ui.filters.cert === null || certs.indexOf(ui.filters.cert) < 0) {
+      ui.filters.cert = certs.length ? certs[0] : null;
+    }
+    if (ui.filters.depth === null || depths.indexOf(ui.filters.depth) < 0) {
+      ui.filters.depth = depths.indexOf(1) >= 0 ? 1 : (depths.length ? depths[0] : null);
+    }
+    if (ui.filters.jitter === null || jitters.indexOf(ui.filters.jitter) < 0) {
+      ui.filters.jitter = jitters.length ? jitters[0] : null;
+    }
+
+    fillSelect($("f-loss"), losses.map(function (v) {
+      return { value: String(v), label: fmt.num(v, 1) + " %" };
+    }), ui.filters.loss === null ? "" : String(ui.filters.loss));
+    fillSelect($("f-cert"), certs.map(function (v) {
+      return { value: v, label: v };
+    }), ui.filters.cert === null ? "" : ui.filters.cert);
+    fillSelect($("f-depth"), depths.map(function (v) {
+      return { value: String(v), label: fmt.int(v) };
+    }), ui.filters.depth === null ? "" : String(ui.filters.depth));
+
+    var jitterLabel = $("f-jitter-label");
+    var showJitter = jitters.length > 1;
+    if (jitterLabel) { jitterLabel.hidden = !showJitter; }
+    fillSelect($("f-jitter"), showJitter ? jitters.map(function (v) {
+      return { value: String(v), label: fmt.num(v, 1) + " ms" };
+    }) : [], ui.filters.jitter === null ? "" : String(ui.filters.jitter));
+    if (!showJitter) { ui.filters.jitter = null; }
+  }
+
+  /* Options are rebuilt in place so the controls keep their identity (and the
+     keyboard focus) across polls; the selection survives when still present. */
+  function fillSelect(select, options, current) {
+    if (!select) { return; }
+    clear(select);
+    if (!options.length) {
+      var none = document.createElement("option");
+      none.value = "";
+      none.textContent = DASH;
+      select.appendChild(none);
+      select.disabled = true;
+      return;
+    }
+    select.disabled = false;
+    options.forEach(function (opt) {
+      var node = document.createElement("option");
+      node.value = opt.value;
+      node.textContent = opt.label;
+      if (opt.value === current) { node.selected = true; }
+      select.appendChild(node);
+    });
+  }
+
+  function wireFilters() {
+    bindFilter("f-loss", function (raw) { ui.filters.loss = raw === "" ? null : Number(raw); });
+    bindFilter("f-cert", function (raw) { ui.filters.cert = raw === "" ? null : raw; });
+    bindFilter("f-depth", function (raw) { ui.filters.depth = raw === "" ? null : Number(raw); });
+    bindFilter("f-jitter", function (raw) { ui.filters.jitter = raw === "" ? null : Number(raw); });
+  }
+
+  function bindFilter(id, apply) {
+    var select = $(id);
+    if (!select) { return; }
+    select.addEventListener("change", function () {
+      apply(select.value);
+      tip.hide();
+      rerender();
+    });
+  }
+
+  function filteredCells(state) {
+    var f = ui.filters;
+    return listOf(state, "cells").filter(function (c) {
+      if (f.loss !== null && numOrNull(c.loss_pct) !== f.loss) { return false; }
+      if (f.cert !== null && c.cert_profile !== f.cert) { return false; }
+      if (f.depth !== null && numOrNull(c.chain_depth) !== f.depth) { return false; }
+      if (f.jitter !== null && numOrNull(c.jitter_ms) !== f.jitter) { return false; }
+      return true;
+    });
+  }
+
+  function renderFeed(state) {
+    var section = $("feed");
+    if (!section) { return; }
+    var wrap = section.querySelector(".table-wrap");
+    if (!wrap) { return; }
+    clear(wrap);
+    var rows = listOf(state, "feed");
+    if (!rows.length) {
+      wrap.appendChild(el("div", "fig-empty", "no trials recorded yet"));
+      return;
+    }
+    var cn = codenamesOf(state);
+    var columns = [
+      { label: "time", text: true }, { label: "RTT (ms)" }, { label: "loss %" },
+      { label: "key exchange", text: true }, { label: "cert", text: true }, { label: "depth" },
+      { label: "warm-up", text: true }, { label: "handshake (ms)" }, { label: "bytes" },
+      { label: "packets" }, { label: "status", text: true }
+    ];
+    var rttFmt = axisFmt(rows.map(function (r) { return numOrNull(r.latency_ms); }));
+    var handshakeFmt = axisFmt(rows.map(function (r) { return numOrNull(r.handshake_ms); }));
+    var previousMax = ui.maxTrialId;
+    var newIds = [];
+    var body = rows.map(function (row) {
+      var trialId = numOrNull(row.trial_id);
+      var isNew = ui.seenFeed && trialId !== null && trialId > previousMax;
+      if (trialId !== null && trialId > ui.maxTrialId) { ui.maxTrialId = trialId; }
+      var ok = row.success === true;
+      var statusText = ok ? "✓ ok" :
+        "✗ " + (typeof row.error_kind === "string" && row.error_kind ? row.error_kind : "failed");
+      var config = typeof row.kex === "string" ? row.kex : "";
+      var cls = ok ? null : "row-fail";
+      if (isNew) { cls = (cls ? cls + " " : "") + "row-new"; newIds.push(trialId); }
+      return {
+        cls: cls,
+        trialId: trialId,
+        isNew: isNew,
+        cells: [
+          fmt.clock(row.ts),
+          rttFmt(numOrNull(row.latency_ms)),
+          fmt.num(numOrNull(row.loss_pct), 1),
+          { node: labelWithSwatch(colorFor(config, cn),
+            typeof row.codename === "string" && row.codename ? row.codename : labelFor(config, cn)), cls: "txt" },
+          { value: typeof row.cert_profile === "string" ? row.cert_profile : DASH, cls: "txt" },
+          fmt.int(numOrNull(row.chain_depth)),
+          { value: row.is_warmup === true ? "w" : "", cls: "txt" },
+          handshakeFmt(numOrNull(row.handshake_ms)),
+          numOrNull(row.bytes_total) === null ? DASH : fmt.int(row.bytes_total),
+          fmt.int(numOrNull(row.packets)),
+          { value: statusText, cls: ok ? "verdict pass" : "verdict fail" }
+        ]
+      };
+    });
+    var table = buildTable(columns, body);
+    wrap.appendChild(table);
+    var lastError = null;
+    rows.forEach(function (row) {
+      if (lastError === null && typeof row.error_message === "string" && row.error_message) {
+        lastError = row.error_message;
+      }
+    });
+    if (lastError !== null) {
+      wrap.appendChild(el("div", "note", "✗ latest error: " + lastError));
+    }
+    ui.seenFeed = true;
+    if (newIds.length) {
+      var trs = table.querySelectorAll("tbody tr.row-new");
+      window.setTimeout(function () {
+        for (var i = 0; i < trs.length; i += 1) { trs[i].classList.remove("row-new"); }
+      }, 60);
+    }
+  }
+
+  function renderFooter(state) {
+    var footer = $("footer");
+    if (!footer) { return; }
+    var server = (state && state.server) || {};
+    var refresh = numOrNull(server.refresh_seconds);
+    var parts = ["read-only"];
+    parts.push("polls every " + (refresh === null ? DASH : fmt.num(refresh, 1)) + " s");
+    if (typeof server.db_path === "string" && server.db_path) { parts.push(server.db_path); }
+    if (typeof server.generated_at === "string" && server.generated_at) {
+      parts.push("snapshot " + fmt.clock(server.generated_at));
+    }
+    footer.textContent = parts.join(" " + MIDDOT + " ");
+  }
+
+  /* ======================================================================
+     10. Chart A - handshake time vs configured RTT (lines, band in median mode).
+         The figure's own metric control picks the percentile; METRIC_A holds
+         every string and the band flag that follow from it.
+     ====================================================================== */
+  function renderChartA(state) {
+    var fig = $("chart-a");
+    if (!fig) { return; }
+    var metric = metricA();
+    var body = figureShell(fig, metric.caption, "a",
+      metricControl("chart-a-metric", "a", METRIC_A, METRIC_A_ORDER));
+    var all = listOf(state, "cells");
+    if (!all.length) { figureEmpty(body, MSG_NO_CELLS); return; }
+    var cells = filteredCells(state);
+    if (!cells.length) { figureEmpty(body, MSG_NO_FILTER); return; }
+
+    var cn = codenamesOf(state);
+    var present = [];
+    cells.forEach(function (c) {
+      if (typeof c.kex === "string" && present.indexOf(c.kex) < 0) { present.push(c.kex); }
+    });
+    var order = seriesOrder(state, present);
+
+    var byConfig = {};
+    order.forEach(function (k) { byConfig[k] = {}; });
+    cells.forEach(function (c) {
+      var x = numOrNull(c.latency_ms);
+      var q = c.handshake_ms && typeof c.handshake_ms === "object" ? c.handshake_ms : {};
+      /* value is the selected percentile: a cell that does not carry it drops
+         out of the series exactly as a null p50 always did, and a series left
+         with no point drops out of the chart rather than drawing a break.  The
+         other quantiles ride along for the table twin either way. */
+      var value = numOrNull(q[metric.key]);
+      if (x === null || value === null || !byConfig[c.kex]) { return; }
+      var slotKey = String(x);
+      var existing = byConfig[c.kex][slotKey];
+      var candidate = {
+        x: x, value: value,
+        p25: numOrNull(q.p25), p50: numOrNull(q.p50), p75: numOrNull(q.p75), p95: numOrNull(q.p95),
+        n: numOrNull(c.n) || 0
+      };
+      if (!existing || candidate.n > existing.n) { byConfig[c.kex][slotKey] = candidate; }
+    });
+
+    var series = order.map(function (k) {
+      var pts = Object.keys(byConfig[k]).map(function (key) { return byConfig[k][key]; });
+      pts.sort(function (a, b) { return a.x - b.x; });
+      return { config: k, label: labelFor(k, cn), color: colorFor(k, cn), points: pts };
+    }).filter(function (s) { return s.points.length > 0; });
+
+    if (!series.length) { figureEmpty(body, MSG_NO_FILTER); return; }
+
+    var xs = [];
+    var yMax = 0;
+    series.forEach(function (s) {
+      s.points.forEach(function (p) {
+        if (xs.indexOf(p.x) < 0) { xs.push(p.x); }
+        /* The domain covers what is drawn and nothing else: the line always,
+           the band's top only while the band is drawn. */
+        yMax = Math.max(yMax, p.value);
+        if (metric.band && p.p75 !== null) { yMax = Math.max(yMax, p.p75); }
+      });
+    });
+    xs.sort(function (a, b) { return a - b; });
+
+    var width = figureWidth(body, 620);
+    var height = 300;
+    var margin = { top: 16, right: 86, bottom: 40, left: 58 };
+    var iw = Math.max(80, width - margin.left - margin.right);
+    var ih = height - margin.top - margin.bottom;
+    var xMin = xs[0];
+    var xMax = xs[xs.length - 1];
+    var x = scale.linear([xs.length > 1 ? xMin : Math.max(0, xMin - 1), xs.length > 1 ? xMax : xMin + 1],
+      [0, iw]);
+    var y = scale.linear([0, yMax > 0 ? yMax * 1.06 : 1], [ih, 0]);
+
+    var root = svg.el("svg", {
+      viewBox: "0 0 " + width + " " + height,
+      width: width, height: height,
+      role: "group",
+      "aria-label": metric.aria
+    });
+    var g = svg.el("g", { transform: "translate(" + margin.left + "," + margin.top + ")" });
+    root.appendChild(g);
+
+    var yTicks = y.ticks(5);
+    var yFmt = axisFmt(yTicks);
+    yTicks.forEach(function (t) {
+      var py = y(t);
+      g.appendChild(svg.line(0, py, iw, py, { stroke: "var(--grid)", "stroke-width": 1 }));
+      g.appendChild(svg.text(-8, py + 3.5, yFmt(t), "tick", { "text-anchor": "end" }));
+    });
+    g.appendChild(svg.line(0, ih, iw, ih, { stroke: "var(--axis)", "stroke-width": 1 }));
+    var xFmt = axisFmt(xs);
+    xs.forEach(function (v) {
+      var px = x(v);
+      g.appendChild(svg.text(px, ih + 16, xFmt(v), "tick", { "text-anchor": "middle" }));
+    });
+    g.appendChild(svg.text(iw / 2, ih + 33, "configured RTT (ms)", "axis-title", { "text-anchor": "middle" }));
+    g.appendChild(svg.text(0, -6, metric.axis + " (ms)", "axis-title", { "text-anchor": "start" }));
+
+    /* p25-p75 band as a wash - median mode only.  A p25-p75 wash hung around a
+       p95 line would claim the line sits inside that spread, which it does not;
+       no substitute band is invented, the table twin carries the quantiles. */
+    if (metric.band) { series.forEach(function (s) {
+      var lower = [], upper = [];
+      s.points.forEach(function (p) {
+        if (p.p25 === null || p.p75 === null) { return; }
+        upper.push([x(p.x), y(p.p75)]);
+        lower.push([x(p.x), y(p.p25)]);
+      });
+      if (upper.length < 2) { return; }
+      lower.reverse();
+      g.appendChild(svg.path(polyline(upper) + polyline(lower).replace(/^M/, "L") + "Z", {
+        fill: s.color, stroke: "none", style: "fill-opacity:var(--band-alpha)"
+      }));
+    }); }
+
+    /* 2px lines and markers with a 2px surface ring, on the selected metric. */
+    series.forEach(function (s) {
+      if (s.points.length > 1) {
+        g.appendChild(svg.path(polyline(s.points.map(function (p) { return [x(p.x), y(p.value)]; })), {
+          fill: "none", stroke: s.color, "stroke-width": 2,
+          "stroke-linejoin": "round", "stroke-linecap": "round"
+        }));
+      }
+      s.points.forEach(function (p) {
+        g.appendChild(svg.el("circle", {
+          cx: round2(x(p.x)), cy: round2(y(p.value)), r: 4,
+          fill: s.color, stroke: "var(--surface)", "stroke-width": 2
+        }));
+      });
+    });
+
+    /* Direct end labels for the series that actually draw a line, nudged with
+       leader lines when they collide.  A one-point series has no line end to
+       label: parking its label in the right gutter would make the leader the
+       only line-shaped mark in the chart and read as a trend that is not in the
+       data (the normal state for the first minutes of a sweep).  The legend
+       below carries the naming then.  margin.right stays at 86 so the plot does
+       not re-lay-out when the second RTT block starts reporting. */
+    var labels = series.filter(function (s) { return s.points.length > 1; }).map(function (s) {
+      var last = s.points[s.points.length - 1];
+      return { label: s.label, color: s.color, px: x(last.x), py: y(last.value), y: y(last.value) };
+    }).sort(function (a, b) { return a.y - b.y; });
+    for (var i = 1; i < labels.length; i += 1) {
+      if (labels[i].y - labels[i - 1].y < 12) { labels[i].y = labels[i - 1].y + 12; }
+    }
+    labels.forEach(function (lab) {
+      var lx = iw + 10;
+      if (Math.abs(lab.y - lab.py) > 1.5) {
+        g.appendChild(svg.path(polyline([[lab.px + 5, lab.py], [lx - 4, lab.y - 3.5]]), {
+          fill: "none", stroke: "var(--axis)", "stroke-width": 1
+        }));
+      }
+      g.appendChild(svg.text(lx, lab.y + 3.5, lab.label, "end-label"));
+    });
+
+    /* Crosshair: one transparent column per x, so the reader aims at an RTT. */
+    var crosshair = svg.line(0, 0, 0, ih, { stroke: "var(--axis)", "stroke-width": 1 });
+    crosshair.setAttribute("visibility", "hidden");
+    g.appendChild(crosshair);
+
+    /* One band per x, from the midpoint to the left neighbour to the midpoint
+       to the right one, so the bands tile [0, iw] with no gap and no overlap and
+       the crosshair always snaps to the mark under the pointer.  A uniform width
+       cannot do that on an unevenly spaced linear axis: it collapsed the two
+       leftmost bands onto each other (making RTT 0 unreachable and misreported)
+       and left a quarter of the plot with no hover target at all.  No minimum
+       width is applied - widening a tiling band is exactly the overlap this
+       fixes, and the narrowest band of the documented grid is still ~24px. */
+    var hits = svg.el("g", null);
+    g.appendChild(hits);
+    var pxs = xs.map(function (v) { return x(v); });
+    xs.forEach(function (v, i) {
+      var px = pxs[i];
+      var lo = i === 0 ? 0 : (pxs[i - 1] + px) / 2;
+      var hi = i === xs.length - 1 ? iw : (px + pxs[i + 1]) / 2;
+      var readout = [];
+      series.forEach(function (s) {
+        var seen = null;
+        s.points.forEach(function (p) { if (p.x === v) { seen = p; } });
+        if (seen) { readout.push(s.label + " " + fmt.ms(seen.value)); }
+      });
+      var rect = svg.el("rect", {
+        x: round2(lo), y: 0,
+        width: round2(Math.max(1, hi - lo)), height: ih,
+        "class": "hit", tabindex: "0",
+        role: "button",
+        "aria-label": "RTT " + fmt.msNum(v) + " ms" +
+          (readout.length ? ", " + readout.join(", ") : "")
+      });
+      function showAt(clientX, clientY) {
+        crosshair.setAttribute("x1", round2(px));
+        crosshair.setAttribute("x2", round2(px));
+        crosshair.setAttribute("visibility", "visible");
+        var rows = [];
+        series.forEach(function (s) {
+          var point = null;
+          s.points.forEach(function (p) { if (p.x === v) { point = p; } });
+          if (!point) { return; }
+          rows.push({
+            color: s.color, value: fmt.ms(point.value),
+            name: s.label + "  n " + fmt.int(point.n), sortKey: point.value
+          });
+        });
+        rows.sort(function (a, b) { return a.sortKey - b.sortKey; });
+        tip.show(clientX, clientY, rows, "RTT " + fmt.msNum(v) + " ms " + MIDDOT + " " + metric.tip);
+      }
+      rect.addEventListener("pointermove", function (ev) { showAt(ev.clientX, ev.clientY); });
+      rect.addEventListener("pointerenter", function (ev) { showAt(ev.clientX, ev.clientY); });
+      rect.addEventListener("pointerleave", function () {
+        crosshair.setAttribute("visibility", "hidden");
+        tip.hide();
+      });
+      rect.addEventListener("focus", function () {
+        var box = rect.getBoundingClientRect ? rect.getBoundingClientRect() : { left: 0, top: 0, width: 0 };
+        showAt(box.left + box.width / 2, box.top + 20);
+      });
+      rect.addEventListener("blur", function () {
+        crosshair.setAttribute("visibility", "hidden");
+        tip.hide();
+      });
+      hits.appendChild(rect);
+    });
+
+    var chartBox = el("div");
+    chartBox.appendChild(root);
+    chartBox.appendChild(keysRow(series.map(function (s) {
+      return { color: s.color, label: s.label };
+    }), "line"));
+
+    /* The table twin carries every quantile in both modes - p50 and p95 side by
+       side, so the switch itself stays auditable - and the unit and the plotted
+       marker ride in the header, never in the cells. */
+    var columns = [{ label: "RTT (ms)" }];
+    var quantiles = ["p25", "p50", "p75", "p95"];
+    var cellFmt = {};
+    series.forEach(function (s) {
+      quantiles.forEach(function (q) {
+        columns.push({ label: s.label + " " + q + (q === metric.key ? UNIT_MS_PLOTTED : UNIT_MS) });
+        cellFmt[s.config + "|" + q] = axisFmt(s.points.map(function (p) { return p[q]; }));
+      });
+      columns.push({ label: s.label + " n" });
+    });
+    var tableRows = xs.map(function (v) {
+      var cells2 = [xFmt(v)];
+      series.forEach(function (s) {
+        var point = null;
+        s.points.forEach(function (p) { if (p.x === v) { point = p; } });
+        quantiles.forEach(function (q) {
+          cells2.push(point ? cellFmt[s.config + "|" + q](point[q]) : DASH);
+        });
+        cells2.push(point ? fmt.int(point.n) : DASH);
+      });
+      return { cells: cells2 };
+    });
+    mountTwins(body, "a", chartBox, buildTable(columns, tableRows));
+    /* One muted line, tail mode only: it says why this view exists and is the
+       only place the phenomenon is named, so it cannot be read as a caption for
+       the median chart. */
+    if (metric.hint) { body.appendChild(el("div", "fig-hint", metric.hint)); }
+  }
+
+  /* ======================================================================
+     11. Chart B - median handshake bytes per group (grouped columns).
+     ====================================================================== */
+  function renderChartB(state) {
+    var fig = $("chart-b");
+    if (!fig) { return; }
+    var body = figureShell(fig, "median handshake bytes per group (c2s + s2c)", "b");
+    var rows = listOf(state, "bytes");
+    if (!rows.length) { figureEmpty(body, MSG_NO_CELLS); return; }
+
+    var cn = codenamesOf(state);
+    var groups = [];
+    var present = [];
+    var byKey = {};
+    rows.forEach(function (row) {
+      var cert = typeof row.cert_profile === "string" ? row.cert_profile : "?";
+      var depth = numOrNull(row.chain_depth);
+      var gkey = cert + "|" + (depth === null ? "?" : depth);
+      if (groups.indexOf(gkey) < 0) { groups.push(gkey); }
+      if (typeof row.kex === "string" && present.indexOf(row.kex) < 0) { present.push(row.kex); }
+      byKey[gkey + "|" + row.kex] = row;
+    });
+    var order = seriesOrder(state, present);
+    var series = order.map(function (k) {
+      return { config: k, label: labelFor(k, cn), color: colorFor(k, cn) };
+    });
+
+    var yMax = 0;
+    rows.forEach(function (row) {
+      var total = numOrNull(row.bytes_total_p50);
+      if (total !== null) { yMax = Math.max(yMax, total); }
+    });
+
+    var width = figureWidth(body, 620);
+    var height = 300;
+    var margin = { top: 20, right: 14, bottom: 46, left: 62 };
+    var iw = Math.max(80, width - margin.left - margin.right);
+    var ih = height - margin.top - margin.bottom;
+    var y = scale.linear([0, yMax > 0 ? yMax * 1.1 : 1], [ih, 0]);
+    var band = iw / Math.max(1, groups.length);
+    var gap = 2;
+    var slot = Math.max(3, (band * 0.78 - gap * (series.length - 1)) / Math.max(1, series.length));
+    var colW = Math.min(24, slot);
+    var groupW = colW * series.length + gap * (series.length - 1);
+
+    /* Cap labels are centred on their column, and colW saturates at 24px, so the
+       column pitch is 26px however wide the chart gets while a label like
+       "9.1 KB" is ~38px: a count-based rule always collided.  Estimate the
+       widest label and degrade instead - every cap, then one per group (its
+       tallest column, whose overhang falls over empty space rather than over a
+       neighbouring bar), then none.  The per-column tooltip and the table twin
+       carry every value in all three modes. */
+    var pitch = colW + gap;
+    var capStride = series.length > 1 ? pitch : band;
+    var widestCap = 0;
+    rows.forEach(function (row) {
+      var total = numOrNull(row.bytes_total_p50);
+      if (total !== null) { widestCap = Math.max(widestCap, estTextPx(fmt.bytes(total))); }
+    });
+    var capMode = widestCap + 4 <= capStride ? "all"
+      : (groups.length <= 12 && widestCap + 6 <= band ? "peak" : "none");
+
+    /* Group labels degrade in the same measured steps, because svg overflow is
+       visible: one line, then cert over depth on two lines (truncated to the
+       band), then every second or third group.  The full name stays in the
+       tooltip, the hit target's label and the table twin's "group" column. */
+    var oneLineFits = groups.every(function (gkey) {
+      var p = gkey.split("|");
+      return estTextPx(p[0] + " " + MIDDOT + " d" + p[1]) <= band - 6;
+    });
+    var certFits = groups.every(function (gkey) {
+      return estTextPx(gkey.split("|")[0]) <= band - 6;
+    });
+    var widestCert = 0;
+    groups.forEach(function (gkey) {
+      widestCert = Math.max(widestCert, estTextPx(gkey.split("|")[0]));
+    });
+    var labelEvery = (oneLineFits || certFits) ? 1 : (widestCert <= band * 2 - 6 ? 2 : 3);
+    function shortenTo(str, maxPx) {
+      var max = Math.max(3, Math.floor(maxPx / LABEL_CHAR_PX));
+      return str.length <= max ? str : str.slice(0, max - 1) + "…";
+    }
+
+    var root = svg.el("svg", {
+      viewBox: "0 0 " + width + " " + height, width: width, height: height,
+      role: "group", "aria-label": "median handshake bytes per certificate profile and chain depth"
+    });
+    var g = svg.el("g", { transform: "translate(" + margin.left + "," + margin.top + ")" });
+    root.appendChild(g);
+
+    y.ticks(5).forEach(function (t) {
+      var py = y(t);
+      g.appendChild(svg.line(0, py, iw, py, { stroke: "var(--grid)", "stroke-width": 1 }));
+      g.appendChild(svg.text(-8, py + 3.5, fmt.int(t), "tick", { "text-anchor": "end" }));
+    });
+    g.appendChild(svg.line(0, ih, iw, ih, { stroke: "var(--axis)", "stroke-width": 1 }));
+    g.appendChild(svg.text(0, -8, "median TLS handshake bytes (client + server)", "axis-title", { "text-anchor": "start" }));
+
+    groups.forEach(function (gkey, gi) {
+      var parts = gkey.split("|");
+      var centre = band * gi + band / 2;
+      if (gi % labelEvery === 0) {
+        if (oneLineFits) {
+          g.appendChild(svg.text(centre, ih + 16, parts[0] + " " + MIDDOT + " d" + parts[1], "tick",
+            { "text-anchor": "middle" }));
+        } else {
+          g.appendChild(svg.text(centre, ih + 14, shortenTo(parts[0], band * labelEvery - 6), "tick",
+            { "text-anchor": "middle" }));
+          g.appendChild(svg.text(centre, ih + 26, "d" + parts[1], "tick",
+            { "text-anchor": "middle" }));
+        }
+      }
+      var peakConfig = null;
+      var peakValue = null;
+      series.forEach(function (s) {
+        var peakRow = byKey[gkey + "|" + s.config];
+        var candidate = peakRow ? numOrNull(peakRow.bytes_total_p50) : null;
+        if (candidate !== null && (peakValue === null || candidate > peakValue)) {
+          peakValue = candidate;
+          peakConfig = s.config;
+        }
+      });
+      series.forEach(function (s, si) {
+        var row = byKey[gkey + "|" + s.config];
+        var value = row ? numOrNull(row.bytes_total_p50) : null;
+        var x0 = centre - groupW / 2 + si * (colW + gap);
+        if (value === null) { return; }
+        var top = y(value);
+        var bar = svg.path(columnPath(x0, top, colW, ih, 4), { fill: s.color, stroke: "none" });
+        g.appendChild(bar);
+        if (capMode === "all" || (capMode === "peak" && s.config === peakConfig)) {
+          var half = estTextPx(fmt.bytes(value)) / 2;
+          var lx = x0 + colW / 2;
+          var loX = centre - band / 2 + half + 2;
+          var hiX = centre + band / 2 - half - 2;
+          if (loX <= hiX) { lx = Math.max(loX, Math.min(hiX, lx)); }
+          g.appendChild(svg.text(round2(lx), top - 5, fmt.bytes(value), "cap-label",
+            { "text-anchor": "middle" }));
+        }
+        var hit = svg.el("rect", {
+          x: round2(x0 - gap), y: 0, width: round2(colW + gap * 2), height: ih,
+          "class": "hit", tabindex: "0", role: "button",
+          "aria-label": s.label + " " + parts[0] + " depth " + parts[1] + " " + fmt.bytes(value)
+        });
+        function showTip(cx, cy) {
+          liftMark(bar);
+          var tipRows = [
+            { color: s.color, value: fmt.bytes(value), name: "TLS total (plotted)" },
+            { value: fmt.bytes(numOrNull(row.bytes_c2s_p50)), name: "client → server" },
+            { value: fmt.bytes(numOrNull(row.bytes_s2c_p50)), name: "server → client" }
+          ];
+          if (numOrNull(row.wire_bytes_p50) !== null) {
+            tipRows.push({ value: fmt.bytes(row.wire_bytes_p50), name: "wire (captured)" });
+          }
+          tipRows.push({ value: fmt.int(numOrNull(row.n)), name: "trials" });
+          tip.show(cx, cy, tipRows, s.label + " " + MIDDOT + " " + parts[0] + " " + MIDDOT + " depth " + parts[1]);
+        }
+        function hideTip() {
+          dropMark(bar);
+          tip.hide();
+        }
+        hit.addEventListener("pointermove", function (ev) { showTip(ev.clientX, ev.clientY); });
+        hit.addEventListener("pointerenter", function (ev) { showTip(ev.clientX, ev.clientY); });
+        hit.addEventListener("pointerleave", hideTip);
+        hit.addEventListener("focus", function () {
+          var box = hit.getBoundingClientRect ? hit.getBoundingClientRect() : { left: 0, top: 0, width: 0 };
+          showTip(box.left + box.width / 2, box.top + 20);
+        });
+        hit.addEventListener("blur", hideTip);
+        g.appendChild(hit);
+      });
+    });
+
+    var chartBox = el("div");
+    chartBox.appendChild(root);
+    chartBox.appendChild(keysRow(series.map(function (s) {
+      return { color: s.color, label: s.label };
+    }), "rect"));
+    chartBox.appendChild(el("div", "note", "pooled over every network condition"));
+
+    var columns = [
+      { label: "group", text: true }, { label: "key exchange", text: true },
+      { label: "c2s (B)" }, { label: "s2c (B)" }, { label: "TLS total (B, plotted)" }, { label: "wire (B, captured)" }, { label: "n" }
+    ];
+    var tableRows = [];
+    groups.forEach(function (gkey) {
+      var parts = gkey.split("|");
+      series.forEach(function (s) {
+        var row = byKey[gkey + "|" + s.config];
+        if (!row) { return; }
+        tableRows.push({
+          cells: [
+            { value: parts[0] + " " + MIDDOT + " d" + parts[1], cls: "txt" },
+            { node: labelWithSwatch(s.color, s.label), cls: "txt" },
+            fmt.int(numOrNull(row.bytes_c2s_p50)),
+            fmt.int(numOrNull(row.bytes_s2c_p50)),
+            fmt.int(numOrNull(row.bytes_total_p50)),
+            fmt.int(numOrNull(row.wire_bytes_p50)),
+            fmt.int(numOrNull(row.n))
+          ]
+        });
+      });
+    });
+    mountTwins(body, "b", chartBox, buildTable(columns, tableRows));
+  }
+
+  /* ======================================================================
+     12. Chart C - data packets per handshake, three small multiples.
+     ====================================================================== */
+  function renderChartC(state) {
+    var fig = $("chart-c");
+    if (!fig) { return; }
+    var body = figureShell(fig, "data packets per handshake", "c");
+    var all = listOf(state, "cells");
+    if (!all.length) { figureEmpty(body, MSG_NO_CELLS); return; }
+    var cells = filteredCells(state);
+    if (!cells.length) { figureEmpty(body, MSG_NO_FILTER); return; }
+
+    var cn = codenamesOf(state);
+    var present = [];
+    var totals = {};
+    var byConfig = {};
+    cells.forEach(function (c) {
+      var config = typeof c.kex === "string" ? c.kex : null;
+      if (!config || !Array.isArray(c.packet_hist)) { return; }
+      if (present.indexOf(config) < 0) { present.push(config); byConfig[config] = {}; totals[config] = 0; }
+      c.packet_hist.forEach(function (bin) {
+        var count = numOrNull(bin && bin.count);
+        var trials = numOrNull(bin && bin.trials);
+        if (count === null || trials === null) { return; }
+        byConfig[config][String(count)] = (byConfig[config][String(count)] || 0) + trials;
+        totals[config] += trials;
+      });
+    });
+    var order = seriesOrder(state, present).filter(function (k) { return totals[k] > 0; });
+    if (!order.length) { figureEmpty(body, MSG_NO_FILTER); return; }
+
+    var counts = [];
+    order.forEach(function (k) {
+      Object.keys(byConfig[k]).forEach(function (key) {
+        var v = Number(key);
+        if (counts.indexOf(v) < 0) { counts.push(v); }
+      });
+    });
+    counts.sort(function (a, b) { return a - b; });
+
+    var shareMax = 0;
+    order.forEach(function (k) {
+      counts.forEach(function (c) {
+        var share = 100 * (byConfig[k][String(c)] || 0) / totals[k];
+        shareMax = Math.max(shareMax, share);
+      });
+    });
+
+    var grid = el("div", "small-multiples");
+    var wide = figureWidth(body, 900);
+    /* Below the stylesheet's breakpoint the multiples stack into one column and
+       `svg { width: 100% }` paints the viewBox across the whole card, so a panel
+       width computed for three-across would scale every mark (11px ticks at
+       ~34px, hairlines at ~3px).  `wide` is the real measured body width, so in
+       the stacked case the CSS stretch becomes a no-op.  Measuring the panel
+       element instead is not possible here: panels are built detached, and
+       mountTwins hides the chart node while the table twin is up. */
+    var panelW = smStacked() ? wide : Math.max(220, Math.floor((wide - 24) / 3));
+    var height = 200;
+    var margin = { top: 14, right: 10, bottom: 34, left: 44 };
+
+    order.forEach(function (config) {
+      var panel = el("div", "sm");
+      var color = colorFor(config, cn);
+      var head = el("h3");
+      head.appendChild(swatchNode(color));
+      head.appendChild(document.createTextNode(labelFor(config, cn)));
+      panel.appendChild(head);
+
+      var iw = Math.max(80, panelW - margin.left - margin.right);
+      var ih = height - margin.top - margin.bottom;
+      var y = scale.linear([0, shareMax > 0 ? shareMax * 1.12 : 1], [ih, 0]);
+      var band = iw / Math.max(1, counts.length);
+      var colW = Math.min(24, Math.max(3, band - 2));
+
+      var root = svg.el("svg", {
+        viewBox: "0 0 " + panelW + " " + height, width: panelW, height: height,
+        role: "group",
+        "aria-label": labelFor(config, cn) + " share of trials by data packet count"
+      });
+      var g = svg.el("g", { transform: "translate(" + margin.left + "," + margin.top + ")" });
+      root.appendChild(g);
+
+      var yTicks = y.ticks(4);
+      var yFmt = axisFmt(yTicks);
+      yTicks.forEach(function (t) {
+        var py = y(t);
+        g.appendChild(svg.line(0, py, iw, py, { stroke: "var(--grid)", "stroke-width": 1 }));
+        g.appendChild(svg.text(-6, py + 3.5, yFmt(t), "tick", { "text-anchor": "end" }));
+      });
+      g.appendChild(svg.line(0, ih, iw, ih, { stroke: "var(--axis)", "stroke-width": 1 }));
+      g.appendChild(svg.text(0, -4, "share of trials (%)", "axis-title", { "text-anchor": "start" }));
+      g.appendChild(svg.text(iw / 2, ih + 30, "data packets", "axis-title", { "text-anchor": "middle" }));
+
+      counts.forEach(function (count, ci) {
+        var trials = byConfig[config][String(count)] || 0;
+        var share = 100 * trials / totals[config];
+        var centre = band * ci + band / 2;
+        var x0 = centre - colW / 2;
+        g.appendChild(svg.text(centre, ih + 15, fmt.int(count), "tick", { "text-anchor": "middle" }));
+        if (trials <= 0) { return; }
+        var top = y(share);
+        var bar = svg.path(columnPath(x0, top, colW, ih, 4), { fill: color, stroke: "none" });
+        g.appendChild(bar);
+        var hit = svg.el("rect", {
+          x: round2(centre - band / 2), y: 0, width: round2(band), height: ih,
+          "class": "hit", tabindex: "0", role: "button",
+          "aria-label": labelFor(config, cn) + " " + count + " packets " + fmt.num(share, 1) + " percent"
+        });
+        function showTip(cx, cy) {
+          liftMark(bar);
+          tip.show(cx, cy, [
+            { color: color, value: fmt.num(share, 1) + " %", name: "of trials" },
+            { value: fmt.int(trials), name: "trials" }
+          ], labelFor(config, cn) + " " + MIDDOT + " " + fmt.int(count) + " data packets");
+        }
+        function hideTip() { dropMark(bar); tip.hide(); }
+        hit.addEventListener("pointermove", function (ev) { showTip(ev.clientX, ev.clientY); });
+        hit.addEventListener("pointerenter", function (ev) { showTip(ev.clientX, ev.clientY); });
+        hit.addEventListener("pointerleave", hideTip);
+        hit.addEventListener("focus", function () {
+          var box = hit.getBoundingClientRect ? hit.getBoundingClientRect() : { left: 0, top: 0, width: 0 };
+          showTip(box.left + box.width / 2, box.top + 20);
+        });
+        hit.addEventListener("blur", hideTip);
+        g.appendChild(hit);
+      });
+
+      panel.appendChild(root);
+      grid.appendChild(panel);
+    });
+
+    /* No shared legend row: every panel is one series, direct-labelled by the
+       swatch + codename in its own <h3>.  A second three-chip strip below would
+       restate that and invite the reader to hunt for three series in one panel.
+       Charts A and B, the genuine overlays, keep their legends. */
+    var chartBox = el("div");
+    chartBox.appendChild(grid);
+
+    var columns = [{ label: "data packets" }];
+    order.forEach(function (k) {
+      columns.push({ label: labelFor(k, cn) + " share %" });
+      columns.push({ label: labelFor(k, cn) + " trials" });
+    });
+    var tableRows = counts.map(function (count) {
+      var cells2 = [fmt.int(count)];
+      order.forEach(function (k) {
+        var trials = byConfig[k][String(count)] || 0;
+        cells2.push(fmt.num(100 * trials / totals[k], 1));
+        cells2.push(fmt.int(trials));
+      });
+      return { cells: cells2 };
+    });
+    mountTwins(body, "c", chartBox, buildTable(columns, tableRows));
+  }
+
+  /* ======================================================================
+     13. Top-level render.
+     ====================================================================== */
+  var LIVE_SECTIONS = ["hero", "legend", "emulation", "filters", "chart-a", "chart-b", "chart-c", "feed"];
+
+  function showEmpty(state) {
+    var box = $("empty-state");
+    var server = (state && state.server) || {};
+    if (!box) { return; }
+    clear(box);
+    /* Branch on whether a snapshot was received at all: without one the page
+       knows nothing about the database, and reusing the missing-database
+       sentence would tell a reader whose monitor died that the sweep simply has
+       not begun.  "waiting for sweep to start" stays for db_state "missing" and
+       for an ok snapshot that carries no run yet (its server.message still
+       renders below it). */
+    var hasServer = !!(state && state.server);
+    var dbState = typeof server.db_state === "string" ? server.db_state : "ok";
+    var detail = typeof server.message === "string" && server.message ? server.message : null;
+    var headline;
+    if (ui.unreachable) {
+      headline = "✗ cannot reach the pqbench watch server";
+      detail = "the page keeps retrying; the sweep itself is unaffected";
+    } else if (!hasServer) { headline = "connecting to the pqbench watch server…"; }
+    else if (dbState === "busy") { headline = "⚠ database busy"; }
+    else if (dbState === "error") { headline = "✗ error reading the database"; }
+    else { headline = "waiting for sweep to start"; }
+    box.appendChild(el("div", "big", headline));
+    if (detail) { box.appendChild(el("div", "small", detail)); }
+    box.hidden = false;
+    LIVE_SECTIONS.forEach(function (id) {
+      var node = $(id);
+      if (node) { node.hidden = true; }
+    });
+    var row = document.querySelector(".chart-row");
+    if (row) { row.hidden = true; }
+  }
+
+  function hideEmpty() {
+    var box = $("empty-state");
+    if (box) { box.hidden = true; clear(box); }
+    LIVE_SECTIONS.forEach(function (id) {
+      var node = $(id);
+      if (node) { node.hidden = false; }
+    });
+    var row = document.querySelector(".chart-row");
+    if (row) { row.hidden = false; }
+  }
+
+  function render(state) {
+    ui.last = state;
+    ui.dark = isDark();
+    renderHeader(state);
+    renderFooter(state);
+    if (!state || !state.run) {
+      showEmpty(state);
+      return;
+    }
+    hideEmpty();
+    renderHero(state);
+    renderLegend(state);
+    renderEmulation(state);
+    renderFilters(state);
+    renderChartA(state);
+    renderChartB(state);
+    renderChartC(state);
+    renderFeed(state);
+  }
+
+  function rerender() {
+    if (ui.last) { render(ui.last); }
+  }
+
+  /* Re-render on a light/dark switch.  The dark media query string is kept
+     unique to the stylesheet, so this listener watches the light side - it
+     fires on any switch between the two. */
+  try {
+    var lightQuery = window.matchMedia("(prefers-color-scheme: light)");
+    var onSchemeChange = function () { ui.dark = isDark(); rerender(); };
+    if (lightQuery.addEventListener) { lightQuery.addEventListener("change", onSchemeChange); }
+    else if (lightQuery.addListener) { lightQuery.addListener(onSchemeChange); }
+  } catch (err) { /* matchMedia missing: the CSS still themes itself */ }
+
+  var resizeTimer = null;
+  window.addEventListener("resize", function () {
+    window.clearTimeout(resizeTimer);
+    resizeTimer = window.setTimeout(function () { tip.hide(); rerender(); }, 150);
+  });
+
+  /* Diagnostics: the poll loop swallows its own exceptions so one bad snapshot
+     cannot stop the page, but the failure must still reach the browser console -
+     the first place QA looks.  Guarded, because window.console can be absent or
+     throw in embedded contexts and diagnostics may never kill the loop. */
+  function logError(label, err) {
+    try {
+      if (window.console && typeof window.console.error === "function") {
+        window.console.error("[pqbench] " + label, err);
+      }
+    } catch (ignored) { /* no console: the header still carries the state */ }
+  }
+
+  /* ======================================================================
+     14. Poller - /api/state every server.refresh_seconds, backing off on error.
+     ====================================================================== */
+  var Poller = {
+    intervalMs: 2000,
+    failures: 0,
+    lastStamp: null,
+    timer: null,
+    inflight: false,
+    countdown: null,
+    schedule: function (ms) {
+      window.clearTimeout(Poller.timer);
+      Poller.timer = window.setTimeout(function () { Poller.tick(); }, Math.max(200, ms));
+    },
+    fetchState: function () {
+      var controller = null;
+      var signal;
+      try {
+        controller = new AbortController();
+        signal = controller.signal;
+      } catch (err) { controller = null; }
+      var killer = controller ? window.setTimeout(function () { controller.abort(); }, 15000) : null;
+      return window.fetch("/api/state", { cache: "no-store", signal: signal }).then(function (response) {
+        if (killer !== null) { window.clearTimeout(killer); }
+        if (!response.ok) { throw new Error("HTTP " + response.status); }
+        return response.json();
+      }, function (err) {
+        if (killer !== null) { window.clearTimeout(killer); }
+        throw err;
+      });
+    },
+    tick: function () {
+      if (Poller.inflight) { return; }
+      if (document.hidden) { Poller.schedule(1000); return; }
+      Poller.inflight = true;
+      var pending;
+      try {
+        pending = Poller.fetchState();
+      } catch (err) {
+        Poller.inflight = false;
+        Poller.failures += 1;
+        ui.unreachable = true;
+        logError("state fetch failed", err);
+        /* Repaint only when nothing good is on screen: a page already showing a
+           run keeps its last snapshot.  render() never touches #last-refresh, so
+           the countdown stamp written next survives. */
+        if (!ui.last || !ui.last.run) { render(ui.last); }
+        Poller.startCountdown(5000);
+        Poller.schedule(5000);
+        return;
+      }
+      pending.then(function (state) {
+        Poller.inflight = false;
+        Poller.failures = 0;
+        ui.unreachable = false;
+        Poller.stopCountdown();
+        var rendered = true;
+        var renderFailure = null;
+        try {
+          render(state);
+        } catch (renderError) {
+          rendered = false;
+          renderFailure = (renderError && renderError.message) || String(renderError);
+          logError("render failed", renderError);
+        }
+        var server = (state && state.server) || {};
+        var refresh = numOrNull(server.refresh_seconds);
+        Poller.intervalMs = refresh === null ? 2000 : Math.min(60000, Math.max(500, refresh * 1000));
+        var stamp = $("last-refresh");
+        if (rendered) {
+          setRefresh(refreshLabel(server), refreshTone(server));
+          if (stamp) { stamp.removeAttribute("title"); }
+        } else {
+          setRefresh("✗ render error — snapshot received", "error");
+          /* The detail also rides on the header, so it survives a cleared
+             console and is readable without devtools. */
+          if (stamp) { stamp.title = "render failed: " + renderFailure; }
+        }
+        Poller.schedule(Poller.intervalMs);
+      }, function (err) {
+        Poller.inflight = false;
+        Poller.failures += 1;
+        ui.unreachable = true;
+        logError("state fetch failed", err);
+        if (!ui.last || !ui.last.run) { render(ui.last); }
+        var backoff = Math.min(30000, 2000 * Math.pow(2, Poller.failures - 1));
+        Poller.startCountdown(backoff);
+        Poller.schedule(backoff);
+      });
+    },
+    startCountdown: function (backoff) {
+      Poller.stopCountdown();
+      var left = Math.round(backoff / 1000);
+      var paint = function () {
+        var prefix = Poller.lastStamp ? Poller.lastStamp + " " + MIDDOT + " " : "";
+        setRefresh(prefix + "reconnecting — retrying in " + Math.max(0, left) + " s", "retrying");
+        left -= 1;
+      };
+      paint();
+      Poller.countdown = window.setInterval(paint, 1000);
+    },
+    stopCountdown: function () {
+      if (Poller.countdown !== null) { window.clearInterval(Poller.countdown); Poller.countdown = null; }
+    }
+  };
+
+  /* The database state rides in the header beside the refresh stamp, always as
+     an icon plus a word - never colour alone. */
+  function refreshLabel(server) {
+    var dbState = typeof server.db_state === "string" ? server.db_state : "ok";
+    /* The snapshot's own generated_at, so the header and the footer agree; the
+       clock stays first in every state, because it is the only evidence on the
+       page that polling is still alive. */
+    var iso = typeof server.generated_at === "string" && server.generated_at
+      ? server.generated_at : new Date().toISOString();
+    var stamp = fmt.clock(iso);
+    Poller.lastStamp = stamp;
+    if (dbState === "busy") { return stamp + " " + MIDDOT + " ⚠ database busy — holding last snapshot"; }
+    if (dbState === "error") { return stamp + " " + MIDDOT + " ✗ database error — holding last snapshot"; }
+    if (dbState === "missing") { return stamp + " " + MIDDOT + " … waiting for sweep to start"; }
+    return "updated " + stamp;
+  }
+  function refreshTone(server) {
+    var dbState = typeof server.db_state === "string" ? server.db_state : "ok";
+    if (dbState === "busy") { return "retrying"; }
+    if (dbState === "error") { return "error"; }
+    return null;
+  }
+
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) { Poller.schedule(0); }
+  });
+
+  /* ======================================================================
+     15. Self-test state (?demo=1): the §4.3 schema, rendered without a server.
+     ====================================================================== */
+  function demoState() {
+    var codenames = {
+      classical: {
+        label: "Sparrow", group: "X25519", codepoint: 29, codepoint_hex: "0x001d", slot: 1,
+        color_light: "#2a78d6", color_dark: "#3987e5",
+        description: "X25519 (0x001d): the small pre-quantum baseline; the whole ClientHello fits in one packet.",
+        in_grid: true
+      },
+      hybrid: {
+        label: "Osprey", group: "X25519MLKEM768", codepoint: 4588, codepoint_hex: "0x11ec", slot: 2,
+        color_light: "#eb6834", color_dark: "#d95926",
+        description: "X25519MLKEM768 (0x11ec): the hybrid browsers ship today, carrying both a classical and an ML-KEM key share.",
+        in_grid: true
+      },
+      pq_only: {
+        label: "Falcon", group: "MLKEM768", codepoint: 513, codepoint_hex: "0x0201", slot: 3,
+        color_light: "#1baf7a", color_dark: "#199e70",
+        description: "MLKEM768 (0x0201): pure post-quantum key exchange; this codename is unrelated to the FN-DSA/Falcon signature scheme.",
+        in_grid: true
+      }
+    };
+    var latencies = [0, 20, 50, 100, 200];
+    var losses = [0, 1];
+    var certs = ["ecdsa_p256", "mldsa44"];
+    var configs = ["classical", "hybrid", "pq_only"];
+    var flight = {
+      "classical|ecdsa_p256": [300, 756], "classical|mldsa44": [300, 6701],
+      "hybrid|ecdsa_p256": [1484, 1842], "hybrid|mldsa44": [1484, 7789],
+      "pq_only|ecdsa_p256": [1452, 1811], "pq_only|mldsa44": [1452, 7757]
+    };
+    var crypto = { classical: 0.42, hybrid: 0.52, pq_only: 0.46 };
+    var seed = 7;
+    function rnd() { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; }
+
+    var cells = [];
+    latencies.forEach(function (rtt) {
+      losses.forEach(function (loss) {
+        certs.forEach(function (cert) {
+          configs.forEach(function (config) {
+            var pair = flight[config + "|" + cert];
+            var extraRtts = Math.max(0, Math.ceil(pair[1] / 14480) - 1);
+            var p50 = rtt * 1.6 + rtt * extraRtts + crypto[config] * (1 + 0.1 * rnd()) + loss * rtt * 0.08;
+            var dataC2s = Math.ceil(pair[0] / 1448) + 1;
+            var dataS2c = Math.ceil(pair[1] / 1448);
+            var packets = dataC2s + dataS2c;
+            var n = 96 - Math.round(rnd() * 4);
+            var tail = Math.max(1, Math.round(n * (loss > 0 ? 0.08 : 0.02)));
+            cells.push({
+              latency_ms: rtt, loss_pct: loss, jitter_ms: 0,
+              kex: config, codename: codenames[config].label,
+              cert_profile: cert, chain_depth: 1, n: n,
+              handshake_ms: {
+                p25: round3(p50 * 0.97), p50: round3(p50),
+                p75: round3(p50 * 1.05), p95: round3(p50 * 1.4 + rtt * 0.6)
+              },
+              bytes_c2s_p50: pair[0], bytes_s2c_p50: pair[1],
+              wire_bytes_p50: pair[0] + pair[1] + 66 * (packets + 5),
+              data_packets_p50: packets, n_captured: n,
+              packet_hist: [
+                { count: packets, trials: n - tail },
+                { count: packets + 1, trials: tail }
+              ]
+            });
+          });
+        });
+      });
+    });
+
+    var bytesRows = [];
+    configs.forEach(function (config) {
+      certs.forEach(function (cert) {
+        var pair = flight[config + "|" + cert];
+        var packets = Math.ceil(pair[0] / 1448) + 1 + Math.ceil(pair[1] / 1448);
+        bytesRows.push({
+          kex: config, codename: codenames[config].label, cert_profile: cert, chain_depth: 1,
+          n: 940, bytes_c2s_p50: pair[0], bytes_s2c_p50: pair[1],
+          bytes_total_p50: pair[0] + pair[1],
+          wire_bytes_p50: pair[0] + pair[1] + 66 * (packets + 5), n_captured: 936
+        });
+      });
+    });
+
+    var emulation = [];
+    latencies.forEach(function (rtt, i) {
+      losses.forEach(function (loss, j) {
+        var index = i * losses.length + j;
+        var tolerance = Math.max(2, 0.1 * rtt);
+        var verdict = index === 4 ? "fail" : index === 9 ? "pending" : "pass";
+        var measured = verdict === "fail" ? rtt + tolerance + 1.5 : rtt + 0.18;
+        emulation.push({
+          profile_id: "demo" + pad2(index), latency_ms: rtt, loss_pct: loss, jitter_ms: 0,
+          configured_rtt_ms: rtt,
+          measured_rtt_ms: verdict === "pending" ? null : round3(measured),
+          rtt_quantum_ms: verdict === "pending" ? null : (rtt >= 100 ? 1 : rtt >= 10 ? 0.1 : 0.001),
+          delta_ms: verdict === "pending" ? null : round3(measured - rtt),
+          tolerance_ms: verdict === "pending" ? null : tolerance,
+          verdict: verdict,
+          reason: verdict === "pass" ? "within tolerance"
+            : verdict === "fail" ? "median RTT off by 6.5 ms (tolerance 5.0 ms)" : null,
+          verified_at: verdict === "pending" ? null : "2026-09-20T13:02:0" + (index % 10) + "Z",
+          ping_loss_pct: loss === 0 ? 0 : 1.9,
+          loss_probe_loss_pct: loss === 0 ? 0 : 1.95,
+          expected_e2e_loss_pct: loss === 0 ? 0 : 1.99,
+          trials_done: verdict === "pending" ? 0 : 120 - index * 3,
+          capture_ok_pct: verdict === "pending" ? null : (index === 2 ? 99.2 : 100),
+          netem_drops: loss === 0 ? 0 : 3 + index
+        });
+      });
+    });
+
+    var feed = [];
+    for (var f = 0; f < 14; f += 1) {
+      var config2 = configs[f % 3];
+      var cert2 = certs[f % 2];
+      var pair2 = flight[config2 + "|" + cert2];
+      var failedRow = f === 3;
+      feed.push({
+        trial_id: 4210 - f,
+        ts: "2026-09-20T13:20:" + pad2(40 - f) + "Z",
+        latency_ms: 50, loss_pct: 1, jitter_ms: 0,
+        kex: config2, codename: codenames[config2].label,
+        cert_profile: cert2, chain_depth: 1, repetition_index: 17 - f,
+        is_warmup: f > 11, success: !failedRow,
+        handshake_ms: failedRow ? null : round3(81.2 + f * 0.4),
+        bytes_total: failedRow ? null : pair2[0] + pair2[1],
+        packets: failedRow ? null : Math.ceil(pair2[0] / 1448) + 1 + Math.ceil(pair2[1] / 1448),
+        capture_ok: true,
+        error_kind: failedRow ? "timeout" : null,
+        error_message: failedRow ? "client: handshake did not complete within 20 s" : null
+      });
+    }
+
+    return {
+      run: {
+        id: 7, status: "running", started_at: "2026-09-20T13:00:00Z", finished_at: null,
+        notes: "default grid", plan_seed: 20260920,
+        config: {
+          latencies_ms: latencies.slice(), losses_pct: losses.slice(), jitter_ms: [0],
+          kex_configs: configs.slice(), cert_profiles: certs.slice(), chain_depths: [1],
+          repetitions: 100, warmup: 10, pcap: true, capture_packets: false,
+          dropped_kex: [], dropped_certs: []
+        },
+        codenames: codenames
+      },
+      progress: {
+        planned_total: 6000, done: 1234, warmup_done: 130, measured_done: 1090, failed: 14,
+        percent: 20.6, rate_per_min: 61.5, eta_seconds: 4650, elapsed_seconds: 1210,
+        current_block: {
+          profile_id: "demo04", latency_ms: 50, loss_pct: 1, jitter_ms: 0, done: 34, total: 600
+        }
+      },
+      emulation: emulation,
+      cells: cells,
+      bytes: bytesRows,
+      feed: feed,
+      server: {
+        generated_at: "2026-09-20T13:20:12Z", refresh_seconds: 2,
+        db_path: "/home/pqbench/results.db", db_state: "ok", message: null, requested_run_id: null
+      }
+    };
+  }
+  function round3(v) { return Math.round(v * 1000) / 1000; }
+
+  /* ======================================================================
+     16. Boot.
+     ====================================================================== */
+  wireFilters();
+  if (SELFTEST) {
+    render(demoState());
+    setRefresh("sample state (no server)", null);
+  } else {
+    render(null);
+    setRefresh("connecting…", null);
+    Poller.tick();
+  }
+})();
+</script>
+</body>
+</html>
