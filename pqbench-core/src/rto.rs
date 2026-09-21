@@ -47,6 +47,20 @@ use std::os::fd::RawFd;
 /// ```
 pub const TCP_RTO_MIN_US: libc::c_int = 45;
 
+/// Whether this platform has `TCP_RTO_MIN_US` at all, i.e. whether the `rto_low` arm can run here
+/// (DESIGN.md §13.32).
+///
+/// The option number 45 is Linux's. On any other kernel it is either unassigned or means something
+/// else entirely — Darwin's `IPPROTO_TCP` namespace has no `rto_min` knob of any kind — so off
+/// Linux this module refuses to touch a socket rather than write 45 and hope. [`read_rto_min_us`]
+/// then reports `None` and [`set_rto_min_us`] an `Unsupported` error, which [`apply`] turns into
+/// `RecoveryInfo::error` and the handshake into a hard configuration failure (exit 2): an `rto_low`
+/// trial that quietly ran at the kernel default would poison the comparison.
+///
+/// The `base` arm — the control, and the arm every published measurement uses — is unaffected: it
+/// performs no `setsockopt`, and simply records `default_us: null` off Linux.
+pub const RTO_MIN_US_SUPPORTED: bool = cfg!(target_os = "linux");
+
 /// Default floor for [`RecoveryArm::RtoLow`], in microseconds (8 ms).
 ///
 /// Why 8 ms:
@@ -152,7 +166,7 @@ impl RecoveryInfo {
 /// `getsockopt(fd, IPPROTO_TCP, TCP_RTO_MIN_US)` in microseconds. `None` (never `Err`) on any
 /// failure, so a kernel without the option can never panic a trial.
 pub fn read_rto_min_us(fd: RawFd) -> Option<u32> {
-    if fd < 0 {
+    if fd < 0 || !RTO_MIN_US_SUPPORTED {
         return None;
     }
     let mut value: libc::c_int = 0;
@@ -180,6 +194,13 @@ pub fn read_rto_min_us(fd: RawFd) -> Option<u32> {
 /// `CONFIG_HZ=250`) or exceeds `net.ipv4.tcp_rto_min_us` — i.e. the option can only ever
 /// *lower* the floor. Use [`read_rto_min_us`] afterwards for the value that took effect.
 pub fn set_rto_min_us(fd: RawFd, us: u32) -> std::io::Result<()> {
+    if !RTO_MIN_US_SUPPORTED {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "TCP_RTO_MIN_US is a Linux-only socket option (6.11+); the rto_low arm cannot run on \
+             this platform",
+        ));
+    }
     let value = libc::c_int::try_from(us)
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     // SAFETY: `value` is a valid, initialised c_int and the length passed is exactly its size.
@@ -284,20 +305,26 @@ pub fn connect_with_floor(
         std::net::SocketAddr::V4(_) => libc::AF_INET,
         std::net::SocketAddr::V6(_) => libc::AF_INET6,
     };
+    // `SOCK_CLOEXEC` / `SOCK_NONBLOCK` are Linux (and *BSD) extensions to socket(2)'s type
+    // argument; Darwin has neither name, so there the same two properties are set with `fcntl`
+    // immediately after the socket exists (DESIGN.md §13.32). Linux keeps the atomic form.
+    #[cfg(target_os = "linux")]
+    let sock_type = libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+    #[cfg(not(target_os = "linux"))]
+    let sock_type = libc::SOCK_STREAM;
     // SAFETY: a plain socket(2) with constant arguments.
-    let fd = unsafe {
-        libc::socket(
-            domain,
-            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-            libc::IPPROTO_TCP,
-        )
-    };
+    let fd = unsafe { libc::socket(domain, sock_type, libc::IPPROTO_TCP) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `fd` is a fresh, exclusively owned socket; the stream owns it from here, so every
     // return below closes it exactly once.
     let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+    #[cfg(not(target_os = "linux"))]
+    {
+        set_cloexec(fd)?;
+        set_nonblocking(fd, true)?;
+    }
 
     let info = apply(fd, RecoveryArm::RtoLow, rto_min_us);
     if info.failed() {
@@ -330,6 +357,11 @@ fn sockaddr_of(addr: &std::net::SocketAddr) -> (libc::sockaddr_storage, libc::so
     match addr {
         std::net::SocketAddr::V4(v4) => {
             let sin = libc::sockaddr_in {
+                // The BSD socket structs carry their own length byte; Linux's do not have the
+                // field at all (DESIGN.md §13.32). `connect(2)` is given the length explicitly
+                // either way, so this is only about satisfying the struct's own definition.
+                #[cfg(not(target_os = "linux"))]
+                sin_len: std::mem::size_of::<libc::sockaddr_in>() as u8,
                 sin_family: libc::AF_INET as libc::sa_family_t,
                 sin_port: v4.port().to_be(),
                 // `octets()` is already network order, so reading them as native bytes gives the
@@ -348,6 +380,8 @@ fn sockaddr_of(addr: &std::net::SocketAddr) -> (libc::sockaddr_storage, libc::so
         }
         std::net::SocketAddr::V6(v6) => {
             let sin6 = libc::sockaddr_in6 {
+                #[cfg(not(target_os = "linux"))]
+                sin6_len: std::mem::size_of::<libc::sockaddr_in6>() as u8,
                 sin6_family: libc::AF_INET6 as libc::sa_family_t,
                 sin6_port: v6.port().to_be(),
                 sin6_flowinfo: v6.flowinfo(),
@@ -420,6 +454,23 @@ fn socket_error(fd: RawFd) -> Option<libc::c_int> {
     (value != 0).then_some(value)
 }
 
+/// `fcntl(F_SETFD, FD_CLOEXEC)` — the non-atomic stand-in for `SOCK_CLOEXEC` on platforms whose
+/// `socket(2)` does not take it (Darwin). Only reachable off Linux; `#[cfg]`-gated so the Linux
+/// build is byte-for-byte the code that ran before this module was made portable.
+#[cfg(not(target_os = "linux"))]
+fn set_cloexec(fd: RawFd) -> std::io::Result<()> {
+    // SAFETY: F_GETFD / F_SETFD on an owned fd.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: as above.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn set_nonblocking(fd: RawFd, on: bool) -> std::io::Result<()> {
     // SAFETY: F_GETFL / F_SETFL on an owned fd.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -471,6 +522,8 @@ mod tests {
     /// The runtime proof that `TCP_RTO_MIN_US` exists on this kernel: the default reads back as
     /// the documented `TCP_RTO_MIN = HZ/5` = 200 ms, a lower floor is accepted, and
     /// `getsockopt` confirms the socket took it.
+    /// Linux only: the values asserted here ARE Linux's kernel behaviour (DESIGN.md §13.32).
+    #[cfg(target_os = "linux")]
     #[test]
     fn rto_min_us_round_trips_on_a_connected_socket() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -502,6 +555,8 @@ mod tests {
         }
     }
 
+    /// Linux only: the values asserted here ARE Linux's kernel behaviour (DESIGN.md §13.32).
+    #[cfg(target_os = "linux")]
     #[test]
     fn apply_and_restore_record_the_readback() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -545,6 +600,8 @@ mod tests {
 
     /// A floor the kernel refuses must surface as an error, never as a silently unchanged
     /// socket: `failed()` is what the handshake turns into a hard trial failure.
+    /// Linux only: the values asserted here ARE Linux's kernel behaviour (DESIGN.md §13.32).
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_rejected_floor_is_reported_not_swallowed() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -567,10 +624,15 @@ mod tests {
     /// BEFORE the SYN exchange moves the effective RTO immediately, one installed after it does
     /// not (Linux seeds `rttvar` from the SYN/SYN-ACK sample and only decays it a quarter per RTT
     /// window). This test is the regression guard on the whole design.
+    /// Linux only: the values asserted here ARE Linux's kernel behaviour (DESIGN.md §13.32).
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_floor_only_moves_the_rto_when_installed_before_the_syn_exchange() {
         fn rto_us(fd: RawFd) -> u32 {
-            crate::tcpinfo::read_tcp_info(fd).expect("tcp_info").rto_us
+            crate::tcpinfo::read_tcp_info(fd)
+                .expect("tcp_info")
+                .rto_us
+                .expect("tcpi_rto")
         }
         fn exchange(a: &mut TcpStream, b: &mut TcpStream, rounds: usize) {
             use std::io::{Read, Write};
@@ -655,13 +717,20 @@ mod tests {
     /// a refused connection is an `Err`, and a budget that runs out is `TimedOut`.
     #[test]
     fn connect_with_floor_reports_connect_failures() {
-        // a port nobody is listening on: connection refused on loopback
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        let err = connect_with_floor(&addr, std::time::Duration::from_secs(2), DEFAULT_RTO_MIN_US)
-            .expect_err("a refused connect must be an Err");
-        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused, "{err}");
+        // A port nobody is listening on: connection refused on loopback. Linux only, because off
+        // Linux the floor itself is unusable (DESIGN.md §13.32), so `connect_with_floor` returns
+        // the failed `RecoveryInfo` before it ever reaches `connect()` -- which is the behaviour
+        // the second half of this test asserts, on every platform.
+        #[cfg(target_os = "linux")]
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener);
+            let err =
+                connect_with_floor(&addr, std::time::Duration::from_secs(2), DEFAULT_RTO_MIN_US)
+                    .expect_err("a refused connect must be an Err");
+            assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused, "{err}");
+        }
         // an unusable floor never reaches connect(): it comes back in the info, not as an Err
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (stream, info) = connect_with_floor(
@@ -684,6 +753,8 @@ mod tests {
 
     /// `confirm` on the control arm is a pure read; on `rto_low` it installs the floor when it is
     /// not already there and says so through `late_set`.
+    /// Linux only: the values asserted here ARE Linux's kernel behaviour (DESIGN.md §13.32).
+    #[cfg(target_os = "linux")]
     #[test]
     fn confirm_records_the_socket_it_is_given() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

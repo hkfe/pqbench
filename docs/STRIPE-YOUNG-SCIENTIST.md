@@ -9,7 +9,32 @@ able to read it end to end, understand what was measured, see exactly where the 
 claimed and where it is not, and know which numbers to attack. The engineering is in
 `docs/DESIGN.md` and `docs/IMPLEMENTATION-NOTES.md`; the raw verdicts are in
 `docs/RESULTS-RUN-1.md` and `docs/RESULTS-CLIFF.md`; the prior-art survey is in
-`docs/RESEARCH-DIRECTION.md` and `docs/MLKEM768-BOTTLENECKS.md`.
+`docs/RESEARCH-DIRECTION.md` and `docs/MLKEM768-BOTTLENECKS.md`. The §4 worked example's own
+verdicts are in `docs/RESULTS-ARMS.md`, which is an **appendix** to those two results documents,
+not a peer of them.
+
+> ### What is the contribution, and what is not. Read this before anything else.
+>
+> **What this project has established, and what this document argues, is the BASELINE:** the
+> harness, and the finding that post-quantum key exchange has a **threshold rather than a slope** —
+> a step located at one network segment on the client's first flight, inside the MTU range of
+> ordinary VPN, tunnel and mobile paths. §1–§3 are that argument and that evidence, and they stand
+> on their own.
+>
+> **§4 is NOT the contribution. It is a worked example.** A retransmission-timeout intervention was
+> built and evaluated against a concurrent, interleaved control with a pre-registration and a
+> zero-count safety kill switch. Its purpose in this document is to demonstrate one property of the
+> baseline: **that the harness can take an intervention and return a defensible verdict on it** —
+> including catching two errors in its own pre-registration. Its result is stated in §4.5 and
+> written up in full in `docs/RESULTS-ARMS.md`. It is scaffolding and proof-of-capability, and it is
+> deliberately not what this entry is built on.
+>
+> **The optimisation this competition requires is still to be designed and built by the author.** It
+> does not exist yet; it is not §4; and no part of this document should be read as offering §4 in its
+> place. What the baseline hands that future work is precise: the cost is not bytes and not CPU but a
+> **224–304 ms retransmission timeout on the one flight in TLS 1.3 that cannot use fast retransmit**,
+> and an instrument that can adjudicate a candidate intervention, safety cells and all, in about two
+> hours of wall clock. §7.1 states the constraints any such candidate has to meet.
 
 **Where each claim is re-derived.** Every `cliff.db` number in §3.3–§3.5 is re-derived from the
 database, with its query, in **`docs/RESULTS-CLIFF.md`** (seven verdicts, five threats to validity,
@@ -104,9 +129,14 @@ regime — it is the regime a large fraction of mobile and corporate traffic alr
 **The one-paragraph version.** Post-quantum key exchange costs nothing in compute and nothing in
 the median. It costs one extra network segment on the ClientHello, but only below a specific path
 MTU; and because the ClientHello is the one flight in TLS that cannot use fast retransmit, the
-price of that extra segment is not bytes but a 224–304 ms retransmission timeout. So the fix is
-not to make the message smaller — it is to make the recovery faster, for the duration of the
-handshake only.
+price of that extra segment is not bytes but a 224–304 ms retransmission timeout.
+
+**What that licenses, and what it does not.** It licenses one conclusion about *where* an
+optimisation must act: an intervention that shrinks the message is aimed at a term worth microseconds,
+while the term worth hundreds of milliseconds is **recovery time on a flight with nothing behind it**.
+It does not name the optimisation. Designing that is the author's own work, and this document does not
+pretend it is done — §4 only demonstrates that the rig can score such a candidate honestly, and §7.1
+sets out what a candidate has to beat.
 
 ---
 
@@ -118,7 +148,7 @@ handshake only.
 |---|---|---|---|---|
 | `results.db` (run 1) | 15,000 (13,500 measured, 1,500 warm-ups) | 3 h 02 m | 0 | **PRE-FIX. See §3.6 before citing.** Full grid: latency {0,20,50,100,200} ms × per-direction loss {0,0.5,1,2,5}% × 3 kex × 2 certs × depth 1 × 100 reps. 25/25 emulation blocks verified. |
 | `cliff.db` | 4,500 (3,750 measured, 750 warm-ups) | 56 m 58 s | 1 — a **warm-up**, `server_timeout`, at MTU 1360 / 20 ms / 5% / `pq_only` (*not* the grid's hardest cell) | **POST-FIX, segmentation guard read back `verified:true` in all 50 blocks.** MTU {1500,1450,1400,1360,1280} × latency {20,100} × loss {0,0.5,1,2,5} × 3 kex, **certificate held constant** at ECDSA P-256 depth 1. This is the project's strongest result. Full write-up: `docs/RESULTS-CLIFF.md`. |
-| `results-arms.db` | 10,000 planned (+1,000 warm-ups); **still running as this was written** | ~1.9 h | 0 so far | **THE OPTIMISATION EXPERIMENT, IN FLIGHT.** No results reported here; see §4. |
+| `results-arms.db` | 10,000 (9,000 measured, 1,000 warm-ups) | 2 h 01 m | 0 | **NOT PART OF THE BASELINE — this is the §4 worked example.** Complete. Latency/loss grid × hybrid only × 2 certs × depth 1 × **2 interleaved arms** (`base`, `rto_low`) × 100 reps. It demonstrates that the harness can evaluate an intervention against a control; it is **not** offered as this project's optimisation (§4.5, §5.2). Full write-up: `docs/RESULTS-ARMS.md`. |
 
 ### 3.1 Link 1 — compute (local microbenchmarks + `results.db`)
 
@@ -163,7 +193,10 @@ same trials.
 
 ML-KEM-768's total contribution across the whole grid is 0.717 s of 1,269.697 s = **0.0565%**,
 and 8.60% of the 0.65% non-network floor. That ratio — a three-orders-of-magnitude gap between
-compute and recovery — is why this project optimises recovery.
+compute and recovery — is the baseline's single most useful hand-off to anyone designing an
+optimisation here: **there is nothing to win in the arithmetic, and 20% of the grid's time sitting in
+loss recovery.** §4's worked example spends that hint one way; it is not the only way to spend it,
+and choosing how is the author's work (§7.1).
 
 ### 3.2 Links 2 and 4 — sizes, exactly, from the wire (`results.db`, MTU 1500)
 
@@ -261,7 +294,8 @@ underpowered, and the placebo rules out the obvious confound.
 
 `cliff.db` is the only **finished** database with the RTO columns populated (they are NULL on every
 row of `results.db` — both run 1 and the aborted run 2 — because those rows predate the schema-v3
-instrumentation; `results-arms.db` has them and is in flight).
+instrumentation; `results-arms.db` has them, and it is the §4 worked example's dataset rather than a
+baseline one).
 
 **The mechanism is measured, not asserted.** Of the 164 trials whose *handshake* was delayed by a
 loss, split by which direction netem dropped in: `dup_ack_count > 0` in **0 of 69** client→server
@@ -297,13 +331,15 @@ alone is **3.50% of trials and 13.98% of the time, at a median 305 ms each.**
 phase consumed 320,290 ms — more than the 232,697 ms the handshakes took — and the 133 SYN-loss
 trials paid **139,634 ms = 43.60% of all connect time** in the 1 s initial SYN RTO, a timer armed
 before any RTT sample exists. `handshake_ns` excludes it; a user's time-to-first-byte does not. This
-is not tested here and no claim is made on it, but it is the same placement problem §4.2 solves, and
-§4's intervention is positioned to hit it. `docs/RESULTS-CLIFF.md` §3.10.
+is not tested here and no claim is made on it, but it is the same placement problem §4.2's worked
+example solves, and any handshake-scoped timer intervention is positioned to hit it. `docs/RESULTS-CLIFF.md` §3.10.
 
 **Zero-loss control, needing no statistics:** at 0% loss all 2,700 measured run-1 trials produce
 **exactly zero** of everything — `client_tcpi_total_retrans + server_tcpi_total_retrans = 0`,
 `retransmit_count = 0`, `netem_drops = 0`, `hello_retry_request = 0`. A count of zero is the most
-valuable single asset in this project, and §4 uses it as a safety kill switch.
+valuable single asset in this project: it turns any safety question about an intervention into a
+counting exercise that needs no statistics, which is exactly how §4's worked example uses it — and
+how the author's own optimisation should be gated too.
 
 ### 3.6 Run 1's certificate result, and the defect that qualifies it
 
@@ -348,12 +384,26 @@ measurement. A sceptic should be told exactly that.
 
 ---
 
-## 4. The optimisation
+## 4. A worked example — showing that the harness can measure an intervention
 
-The evidence says the penalty is a **timer**, not bandwidth. So the intervention targets the
-timer.
+> **This section is a demonstration, not the project's contribution.** It exists to answer one
+> question about the baseline: *given a candidate intervention, can this rig return a verdict a
+> sceptic would accept?* To answer it, the most obvious intervention the evidence suggests was built
+> and evaluated — lowering TCP's retransmission-timeout floor for the duration of the handshake — with
+> a concurrent control, a pre-registration written before the run, and a zero-count safety kill
+> switch. **The answer is yes**, including the uncomfortable part: the run refuted two of its own
+> pre-registered claims (§4.5).
+>
+> **The project's optimisation is still to be designed and built by the author.** It is not this. Read
+> this section as evidence about the *instrument*, and §5.2 for the narrow, separable thing the
+> implementation of it does contribute (§4.2, which is a fact about Linux that anyone building a
+> handshake-scoped timer will otherwise get wrong).
 
-### 4.1 What is being changed
+The evidence in §3 says the penalty is a **timer**, not bandwidth. The worked example therefore
+targets the timer, because that is the intervention the baseline most obviously implies — which is
+exactly what makes it a fair test of the instrument rather than a contribution in its own right.
+
+### 4.1 What the worked example changes
 
 For the duration of the handshake only, lower TCP's retransmission-timeout floor from Linux's
 default **200 ms** to **8 ms** (`setsockopt(TCP_RTO_MIN_US)`; 8 ms is the smallest value this
@@ -368,7 +418,7 @@ queue of application data behind it to be throttled, the receiver discards dupli
 TCP layer, and a missed recovery costs 200–600 ms while a spurious one costs a single packet. That
 argument does not hold for general TCP, and the implementation does not apply it to general TCP.
 
-### 4.2 Why the naive version does not work — the part that makes this more than a settings change
+### 4.2 Why the naive version does not work — the one part of this section that is more than a settings change
 
 **Setting the floor on the accepted or connected socket does almost nothing**, and the reason is
 that Linux does not floor the RTO directly. It floors the RTT **variance** term:
@@ -402,12 +452,14 @@ installed before the SYN, `tcpi_rto` is **8,000–12,000 µs from the first samp
 verified: effective RTO moves from **204 ms to 12 ms on both peers**.
 
 That mechanism — *where in the connection's life the option has to be set, and why* — is the
-non-obvious content. It is also the reason a per-socket option is used rather than a sysctl or an
+non-obvious content, and it is the one part of this section that would survive outside it: anyone who
+builds a handshake-scoped timer intervention, including the author's own, has to install it before
+the SYN or measure a no-op. It is also the reason a per-socket option is used rather than a sysctl or an
 `ip route` setting: `setsockopt` is per-trial by construction, so the arm can be interleaved inside
 every netem block instead of being a run-level setting that a reviewer could attack as
 time-confounded.
 
-### 4.3 How it is measured against a control
+### 4.3 How the worked example is measured against a control
 
 `results-arms.db`: **25 profiles × hybrid only × 2 certificates × depth 1 × 2 arms × 100
 repetitions = 10,000 trials**, ~1.9 h.
@@ -424,7 +476,7 @@ repetitions = 10,000 trials**, ~1.9 h.
   unresolved key-exchange null, and the trial budget that frees pays for the second arm. Per-cell
   power is identical to run 1 (100 reps, 90 measured after warm-up).
 
-### 4.4 What would count as success, and what would count as failure
+### 4.4 What was pre-registered as success, and what as failure
 
 Pre-registered, so that a null is a result rather than an embarrassment:
 
@@ -443,23 +495,50 @@ wrong.
 keeps a 0%-loss cell at every RTT (20 cells in total). **Any non-zero `tcpi_dsack_dups` or
 `tcpi_total_rto` in a zero-loss cell means the lower floor is causing harm** — a spurious
 retransmission — and needs no statistical argument at all, because the baseline count is zero.
-**That number has not been read yet.**
+**It has since been read, and it is zero on every counter in both arms** (§4.5).
 
-### 4.5 Status: the experiment was still running when this was written
+### 4.5 What the worked example returned — and what it is, and is not, evidence for
 
-**`results-arms.db` is in flight.** At the time of writing it holds **7,904 of ~11,000 executions**
-(10,000 measured + 1,000 warm-ups) — 3,947 `base` and 3,957 `rto_low`, 20 emulation blocks verified
-`ok`, **0 failures** — roughly 72% complete. **No result from it is reported in this document**, and
-the early partial figures that exist are not evidence — they are a sanity check that the instrument
-is behaving as the theory predicts (at 26% completion: the 90th percentile at 20 ms latency moved
-50.6 ms → 40.9 ms, retransmission rates unchanged between arms, no difference at 100/200 ms).
+The sweep finished: **10,000 executions, 9,000 measured, 0 failures, 2 h 01 m.** Full write-up, with
+every number re-derived from the database and its query printed: **`docs/RESULTS-ARMS.md`**.
 
-**Where its results will appear:** **`docs/RESULTS-ARMS.md`**, written after the sweep finishes, in
-the same structure and with the same provenance-tag discipline as `docs/RESULTS-RUN-1.md` and
-`docs/RESULTS-CLIFF.md`, with the §4.4 safety cells read **first** and reported whatever they say.
-This document will then be updated with the outcome — including if the outcome is that the
-intervention does not work. (*`docs/RESULTS-RUN-2.md` is a different, not-yet-written document: the
-post-fix re-run of run 1's full grid. Do not conflate the two.*)
+**Safety first, because it was pre-registered first.** Across 900 measured clean-link handshakes per
+arm at five round-trip times: **zero** spurious retransmissions, **zero** retransmissions of any kind,
+**zero** timeouts, **zero** duplicate-ACKed bytes — in **both** arms. The kill switch passed on every
+counter, and it needed no statistics to do so, because the baseline count was zero.
+
+**The primary contrast.** On 3,600 measured lossy trials per arm, mean excess handshake time falls
+**27.59 ms → 16.99 ms, −10.60 ms, a 38.4% reduction, bootstrap 95% CI [5.2, 16.0] ms** (analytic
+Welch agrees to three decimals). Medians do not move — **0.0187 → 0.0175 ms** — and that is correct
+rather than disappointing: the intervention acts only on the tail, and only on handshakes that
+actually lost a packet. Retransmission *rates* are unchanged (13.47% vs 13.50%, z = +0.03), which was
+the pre-registered validity condition: the change buys recovery speed, not less loss.
+
+**The run refuted two of its own pre-registered claims, and that is the most useful thing it did.**
+The floor does **not** bind above 100 ms RTT — measured `tcpi_rto` is 304,000 µs in *both* arms at
+100 ms and 604,000 in *both* at 200 ms, because Linux sets `rttvar = max(mdev, rto_min)` with
+`mdev = 2·RTT` on the first sample, so the crossover is exactly 100 ms — and the gain that does appear
+at high latency therefore comes from the **tail-loss-probe** timeout, where `rto_min` enters
+*additively* and its delta is smallest at exactly 100 ms. Both errors belong to the pre-registration,
+both are recorded rather than quietly dropped, and a rig that surfaces them is the point of this
+section. `docs/RESULTS-ARMS.md` §7 and §10.4.
+
+> **What this is evidence for: the instrument.** A candidate intervention was specified in advance,
+> implemented, run against a concurrent control interleaved inside every netem block, gated on a
+> zero-count safety check, scored against six pre-registered criteria, and reported with two of those
+> criteria going against the pre-registration. That loop — not its outcome — is what §4 is here to
+> show.
+>
+> **What this is not: the project's optimisation.** Lowering an RTO floor per socket is prior art
+> (TCP-BPF, §5.1), the floor value 8 ms was never swept so it is this kernel's minimum rather than a
+> tuned optimum, the effect is unproven at 20 and 100 ms individually, and nothing here observes what
+> an aggressive timer does to application data after the handshake — the harness closes the connection
+> at handshake completion and structurally cannot see it (§6, limitation 7). **The optimisation this
+> entry will be judged on is still to be designed and built by the author**; §7.1 lists what it has to
+> beat and what the rig will demand of it.
+
+(*`docs/RESULTS-RUN-2.md` is a different, not-yet-written document: the post-fix re-run of run 1's full
+grid, which is a **baseline** item — §7 row 2. Do not conflate the two.*)
 
 ---
 
@@ -483,7 +562,9 @@ art comes first, in full, and the claim comes after it — narrowed to what surv
 
 ### 5.2 What this project adds that those do not
 
-Stated narrowly, in descending order of confidence.
+Stated narrowly, in descending order of confidence. **Items 1–3 and 5 are the baseline and are what
+this entry rests on. Item 4 is about the instrument and about one fact concerning Linux — it is
+explicitly not a claim to an optimisation.**
 
 1. **The crossing point, measured on the wire.** ClientHello sizes of 220 / 1,372 / 1,404 B against
    an effective MSS of MTU − 52, with split thresholds at **MTU 1456 (hybrid)** and **1424 (pure
@@ -503,14 +584,24 @@ Stated narrowly, in descending order of confidence.
    the 200 ms floor that is usually quoted. Cloudflare and Google hypothesised this loss mechanism
    in 2019 and wrote that *"a repeat of this experiment that includes collection of fine-grained TCP
    telemetry could confirm this hypothesis."* This is that telemetry.
-4. **The optimisation, and specifically the implementation insight in §4.2.** Lowering the RTO
-   floor is not novel (TCP-BPF owns per-connection RTO). What is contributed is: that the floor is
-   **phase-scoped to the handshake and restored**, justified by the flight being the entire
-   transfer; that installing it on the accepted or connected socket **fails**, because Linux floors
-   the RTT-variance term and the first variance sample is the SYN exchange, with the measured decay
-   table to prove it; and an evaluation against a concurrent, interleaved, byte-for-byte-unchanged
-   control with a zero-count safety kill switch.
+4. **An instrument that can adjudicate an intervention, demonstrated once — plus one transferable
+   fact about Linux.** Lowering an RTO floor per socket is **not novel**: TCP-BPF owns per-connection
+   RTO and is deployed at Google (§5.1). What §4 contributes is not the idea but (a) the demonstration
+   that this rig can score a candidate against a concurrent, interleaved, byte-for-byte-unchanged
+   control with a zero-count safety kill switch, and surface its own pre-registration's errors while
+   doing it; and (b) the measured fact that installing such a floor on the **accepted or connected**
+   socket is a **no-op**, because Linux floors the RTT-*variance* term and a connection's first
+   variance sample is the SYN exchange — with the decay table (204,000 → 56,000 µs, never reaching
+   8,000) to prove it, and 204 ms → 12 ms once installed before the SYN on both peers. Anyone
+   building a handshake-scoped timer, including the author's own future optimisation, gets that wrong
+   by default and measures "no effect" convincingly.
 5. **A set of corrections to widely repeated claims**, each with a control (see §5.3).
+
+**What is deliberately not claimed here: an optimisation.** The competition asks for a novel or
+substantial improvement, and this document does **not** put §4's timer arm forward as it. That arm is
+a worked example against known prior art. The improvement is the author's to design, on top of a
+baseline that has already located the bottleneck, priced it, and proved it can referee a candidate
+(§7.1).
 
 ### 5.3 What this project has already falsified, including its own plan
 
@@ -551,8 +642,15 @@ review is in `docs/RESEARCH-DIRECTION.md` and is not hidden here. The measuremen
 project is best described as **replication with the standardised algorithms** (ML-KEM and ML-DSA
 rather than the Round-3 candidates in earlier work), and saying so first is what buys credibility
 for the parts that are new: the crossing point, the threshold shape with its placebo, the
-fast-retransmit mechanism with measured timer values, and the phase-scoped timer intervention with
-its non-obvious implementation requirement.
+fast-retransmit mechanism with measured timer values, and the corrections in §5.3.
+
+**And the honest statement about the optimisation, since the brief turns on it.** §4's timer arm is
+**not** claimed as the substantial improvement the competition asks for: its mechanism is prior art,
+its floor value is this kernel's minimum rather than a tuned optimum, and its safety argument stops at
+the handshake's last byte. It is in this document because the rig's ability to referee an intervention
+is itself part of the baseline's value. **The improvement is unbuilt and is the author's own work.**
+A judge should read §1–§3 as the finished part, §4 as the instrument working, and §7.1 as the
+statement of what remains — not as a gap being papered over.
 
 ---
 
@@ -597,11 +695,14 @@ Stated here so that nobody has to find them.
    iid grid is optimistic by an unmeasured factor. There is no bottleneck queue, no cross traffic,
    no middleboxes and no real routers. The substrate is a WSL2 kernel over a veth pair; a reviewer
    should be expected to attack the substrate itself.
-7. **The safety claim about the optimisation is an argument, not yet a measurement.** The harness
-   closes the connection at handshake completion, so it **structurally cannot** observe the one
-   real cost of an aggressive timer: congestion-state damage to the application data that follows.
-   The zero-loss cells prove the intervention does not *create* retransmissions; they cannot prove
-   it does not slow a subsequent download.
+7. **The worked example's safety evidence stops at the handshake's last byte.** The clean-link half
+   is now **measured**, not argued: zero spurious retransmissions, zero retransmissions, zero
+   timeouts and zero duplicate-ACKed bytes across 900 measured clean-link handshakes per arm
+   (§4.5). What remains unmeasurable on this harness is the cost that matters most for deployment:
+   the harness closes the connection at handshake completion, so it **structurally cannot** observe
+   congestion-state damage to application data that follows. The zero-loss cells prove the
+   intervention does not *create* retransmissions; they cannot prove it does not slow a subsequent
+   download. Any optimisation the author designs will hit the same wall until §7 row 4 is built.
 8. **Two regimes are entirely untested.** The server flight never reaches the initial congestion
    window (largest measured flight 7,789 B = 53.8% of 14,480 B), and TCP Fast Open is not enabled
    at all — so Meta's reported TFO breakage is neither reproduced nor refuted here.
@@ -622,23 +723,68 @@ Stated here so that nobody has to find them.
 
 ---
 
-## 7. What would strengthen it most, ranked
+## 7. What would strengthen the baseline most, ranked
+
+This is the **baseline's** to-do list. The author's own optimisation is §7.1 and is deliberately kept
+out of this ranking, because it is a different kind of work: this table is about making the existing
+claims true and general, not about adding a new one.
 
 | # | Work | Why it matters most | Effort |
 |---|---|---|---|
 | 1 | **A padded browser-size ClientHello arm** (~1,700–2,100 B) across the same MTU sweep | Closes limitation 3, the biggest gap. It converts "the mechanism should apply to Chrome" into "the mechanism was measured at Chrome's ClientHello size", and it is what connects this project's numbers to Google's 4%. | ~1 day to implement a padding extension arm + ~1 h of sweep |
-| 2 | **Read the in-flight arms experiment's safety cells first, then its primary contrast** | The optimisation is unevaluated until this is done, and the zero-loss cells can kill it outright with no statistics needed. | Already running; ~50 min remaining + ~half a day of analysis |
-| 3 | **Re-run `check-env --full` with its output captured to a file, then re-run run 1's grid post-fix** | Turns the key-exchange result from NOT RESOLVED into resolved either way, and gives the passing gate (limitation 2) the artefact a reviewer will ask for. | ~1 h for the gate (needs interactive sudo) + ~3 h of sweep |
-| 3a | **Make the pcap directory unique per database, and refuse to sweep into a non-empty one** | Closes limitation 10. Until it is done, the *next* sweep destroys the previous one's captures — it has already happened once, to `cliff.db`. | ~1 h |
-| 4 | **The post-handshake safety arm**: an optional transfer (e.g. 64 kB server → client) after the handshake, reporting time-to-last-byte for `base` vs `rto_low` | Converts the safety claim from an argument into a measurement, and connects the work to the time-to-last-byte literature. | ~2 days of core work + a sweep |
-| 5 | **Quantify Meta's TCP Fast Open regression** — enable `TCP_FASTOPEN` / `TCP_FASTOPEN_CONNECT`, add a PSK/resumption arm, sweep the same MTU × RTT grid | The highest novelty-to-effort ratio available: a full extra RTT, reported by Meta in prose with **zero numbers**, reproduced by nobody. The existing instrumentation (`syn_to_synack_ns`, `tcp_connect_ns`, per-direction packet counts, pcaps) is already exactly what is needed. | ~2–3 days + a sweep |
+| 2 | **Re-run `check-env --full` with its output captured to a file, then re-run run 1's grid post-fix** into `docs/RESULTS-RUN-2.md` | Turns the key-exchange result from NOT RESOLVED into resolved either way, and gives the passing gate (limitation 2) the artefact a reviewer will ask for. | ~1 h for the gate (needs interactive sudo) + ~3 h of sweep |
+| 2a | **Make the pcap directory unique per database, and refuse to sweep into a non-empty one** | Closes limitation 10. Until it is done, the *next* sweep destroys the previous one's captures — it has already happened once, to `cliff.db`. | ~1 h |
+| 3 | **Render the figures, including a boundary figure, and keep publishing the databases** | The project's strongest result currently has **no figure at all**: `BoundaryQueries` is implemented and tested but has no renderer, and no real run's five standard figures have ever been rendered. All three datasets already ship compressed under `data/`; reproducibility is cheap credibility. | ~half a day |
+| 4 | **A post-handshake arm**: an optional transfer (e.g. 64 kB server → client) after the handshake, reporting time-to-last-byte | Converts limitation 7 from an argument into a measurement. **Any** timer-side optimisation — §4's worked example and whatever the author builds — is un-deployable until this exists, because this is where an aggressive timer's real cost would show. | ~2 days of core work + a sweep |
+| 5 | **Quantify Meta's TCP Fast Open regression** — enable `TCP_FASTOPEN` / `TCP_FASTOPEN_CONNECT`, add a PSK/resumption arm, sweep the same MTU × RTT grid | The highest novelty-to-effort ratio available in the *measurement* layer: a full extra RTT, reported by Meta in prose with **zero numbers**, reproduced by nobody. The existing instrumentation (`syn_to_synack_ns`, `tcp_connect_ns`, per-direction packet counts, pcaps) is already exactly what is needed. | ~2–3 days + a sweep |
 | 6 | **Reach the initial congestion window**: `chain_depths: [1] → [1,3]` | One YAML line reaches a ~15,849 B depth-3 ML-DSA flight = 109% of the initial window — the **first** configuration in this project that overflows it, and the only place a *median* effect should appear. It also lets the KEM-vs-signature attribution be a measured decomposition rather than an argument. | one line + ~2 h of sweep |
 | 7 | **A bursty-loss arm** (a bottleneck queue with a short limit, e.g. `tbf`, alongside netem loss) | Directly addresses limitation 6. Bursty tail-biased loss is the regime where a first-flight mechanism is most exposed, and an iid grid flatters it. | ~1 day + a sweep |
-| 8 | **Render run 1's figures and publish the compressed database** | `data/run1-results.db.gz` already ships the whole run-1 dataset; run 1's figures have never been rendered. Reproducibility is cheap credibility. | ~2 h |
 
 **The ordering principle:** items 1–3 are about whether the existing claims are *true and
-transferable*; items 4–7 are about whether they are *general*. Do the first three before making
-any claim to a judge.
+transferable*; items 4–7 are about whether they are *general*. Do the first three before making any
+claim to a judge.
+
+### 7.1 The author's own optimisation — what the baseline demands of it
+
+**Status: not designed, not built, not claimed.** This is the part of the entry the author intends to
+do personally, and the honest position today is that the baseline exists and the optimisation does
+not. What the baseline has already bought is a specification for it, and a referee for it. **The
+operational recipe — how to add an intervention to this codebase, what to pre-register, what to gate on,
+and which mistakes here produced wrong answers — is `docs/ADDING-AN-OPTIMISATION.md`.** The seven
+constraints:
+
+1. **It has to act on recovery, not on bytes and not on compute.** The measured budget over 13,500
+   trials is 78.87% network RTT, 20.53% loss recovery, **0.65%** everything local — of which ML-KEM is
+   8.60% (§3.1). A candidate that shaves the message or the arithmetic is optimising a term worth
+   microseconds against one worth hundreds of milliseconds.
+2. **It has to survive §5.1's prior art explicitly, in writing, before it is built.** Per-connection
+   RTO tuning is TCP-BPF's (deployed at Google). Tail-loss probing is RFC 8985's and Flach et al.'s,
+   and the ack-eliciting primitive is patented. Certificate size is Merkle Tree Certificates' ground.
+   HelloRetryRequest is key-share prediction's, solved twice. FEC over one TCP stream is physically
+   unable to repair earlier than TCP does. A candidate that lands in any of those needs a sentence
+   saying exactly which sliver is left.
+3. **If it touches a timer, it has to be installed before the SYN exchange** — on the listening socket
+   before `accept`, and on a socket created before `connect` — and read back per trial, or it will
+   measure as a no-op for the reason in §4.2. This is the single most expensive thing in this document
+   to rediscover.
+4. **It has to be pre-registered before the sweep runs**, in `sweep-*.yaml`'s header: the success
+   criteria, the failure criteria that would refute the mechanism, and a **zero-count safety cell at
+   every RTT**. §4 is the template, and §4.5 is the reason the template matters — two of its six
+   criteria failed, and they only counted as findings because they were written down first.
+5. **It has to be evaluated against a concurrent control interleaved inside every netem block**, never
+   against a historical run, so machine drift cannot land on one arm. `recovery_arms` already does
+   this shape; a new intervention should reuse it rather than invent a run-level flag.
+6. **It must state which datasets it may be compared against.** Never pool pre-fix with post-fix
+   (`segmentation_guard=one_segment_per_skb/v1` in `runs.notes` is the machine-checkable marker), and
+   never compare across MTU rungs without the classical placebo that makes §3.4 a threshold result
+   rather than a slope.
+7. **§4's arm is available to it as a baseline to beat or as an ablation** — that is its proper use —
+   **and not as the contribution.** If the author's optimisation ends up adjacent to it, the honest
+   framing is "against a known static-floor ablation, the new mechanism does X".
+
+**Cost of one verdict, for planning:** ~2 h of wall clock for a 10,000-trial two-arm sweep on the
+reference machine, plus the analysis. That is the budget the baseline hands forward: a candidate
+intervention can be specified in the morning and refereed the same day.
 
 ---
 
@@ -646,26 +792,31 @@ any claim to a judge.
 
 Every number above comes from one of: `results.db` (run 1, pre-fix, 15,000 trials),
 `cliff.db` (post-fix, 4,500 trials, MTU sweep), local microbenchmarks on an i9-13900F through
-aws-lc-rs 1.18.1, or the cited external source. `results-arms.db` is **in flight** and contributes
-no results to this document.
+aws-lc-rs 1.18.1, or the cited external source. **`results-arms.db` (10,000 trials, complete)
+contributes to §4 only** — the worked example — and to no baseline claim anywhere in §1–§3.
 
 Databases are opened read-only for analysis:
 `sqlite3.connect('file:cliff.db?mode=ro', uri=True)`.
 
-Supporting documents: `docs/RESULTS-CLIFF.md` (**every `cliff.db` number in §3.3–§3.5 re-derived
-with its query**; seven verdicts, five threats to validity, the pcap provenance defect, a
+Supporting documents, baseline first: `docs/RESULTS-CLIFF.md` (**every `cliff.db` number in
+§3.3–§3.5 re-derived with its query**; seven verdicts, five threats to validity, the pcap provenance defect, a
 twelve-block query appendix) · `docs/RESULTS-RUN-1.md` (every run-1 number re-derived with a
 provenance tag; §5 is the validity threat in full) · `docs/MLKEM768-BOTTLENECKS.md` (the bottleneck taxonomy with
 REAL / CONDITIONAL / FOLKLORE / CONFLATED-WITH-ML-DSA verdicts, and §3's cross-reference against
 this project's own data) · `docs/RESEARCH-DIRECTION.md` (prior art, the adversarial review, the
 switch trigger) · `docs/DESIGN.md` §13 (31 numbered decisions) ·
 `docs/IMPLEMENTATION-NOTES.md` (every bug found and fixed, with evidence) · `docs/HANDOFF.md`
-(state and traps) · `pqbench-core/src/rto.rs` (the intervention, with the decay table in its module
-docs) · `sweep-arms.yaml` (the arms grid, heavily commented) · `pqbench/codenames.py` (the
-single source of truth for display labels).
+(state, traps, and the handover checklist) · `docs/ADDING-AN-OPTIMISATION.md` (the recipe for the
+author's own intervention) · `docs/SETUP-WSL.md`, `docs/MOVING-TO-MAC.md` and `docs/SETUP-MACOS.md`
+(standing up or moving a machine) · `pqbench/codenames.py` (the single source of truth for display labels). **For §4's worked
+example only:** `docs/RESULTS-ARMS.md` (its verdicts, re-derived with queries — an appendix to the two
+results documents above) · `pqbench-core/src/rto.rs` (the intervention, with the decay table in its
+module docs) · `sweep-arms.yaml` (the arms grid and its pre-registration, heavily commented).
 
-Test state: **878 Python tests and 58 Rust tests** — the last recorded passing counts, taken before
-the arms sweep started. They were not re-run for this document, because running a test suite
-alongside a latency benchmark contaminates it. Confirmed *statically* instead: 742 Python test
-functions across 20 files (`pytest.mark.parametrize` expands them to the 878) and exactly 58
-`#[test]` attributes in `pqbench-core` (46 in `src/`, 12 in `tests/loopback.rs`).
+Test state: **878 Python tests and 58 Rust tests passing**, `cargo clippy --all-targets -- -D warnings`
+silent and `cargo fmt --check` clean — **re-run and confirmed on 2026-09-21** with no sweep in flight
+(the suites are never run alongside a sweep, because a test suite contaminates a latency benchmark).
+The Rust 58 is 46 unit tests plus 12 in `tests/loopback.rs`; statically there are 59 `#[test]`
+attributes in `pqbench-core`, of which 58 compile on Linux and 52 on macOS, where the measurement path
+does not exist (`docs/MOVING-TO-MAC.md` §1.2). Python: 742 test functions across 20 files, which
+`pytest.mark.parametrize` expands to the 878.

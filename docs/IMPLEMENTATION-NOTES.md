@@ -1141,7 +1141,8 @@ chart, `textContent` only, no external resource, no average anywhere.
   switch between the two.
 - **The dark steps are declared twice** — inside `@media (prefers-color-scheme: dark)` scoped to
   `:root:where(:not([data-theme="light"]))`, and again on `:root[data-theme="dark"]` — as
-  `dataviz/references/palette.md` ("How to use these values") prescribes, so an explicit theme wins
+  the `dataviz` skill's `references/palette.md` ("How to use these values" — an external design
+  reference, not a file in this repository) prescribes, so an explicit theme wins
   in both directions. `?theme=dark` / `?theme=light` stamps `data-theme` on the root element on load
   and is otherwise inert; it is the QA screenshot hook (headless Chrome cannot easily emulate
   `prefers-color-scheme`). Additive to §8, which specifies no toggle and none is offered in the UI.
@@ -1528,7 +1529,7 @@ end labels, the hit-band readout and the tooltip rows from it.
 
 ### The anti-pattern this had to clear
 
-`dataviz/anti-patterns.md`: *"Bad: per-chart filters, or filters inside a chart card. Good: one
+The `dataviz` skill's `anti-patterns.md` (external, not a file in this repository): *"Bad: per-chart filters, or filters inside a chart card. Good: one
 filter row above everything it scopes; all charts re-render against the same slice."* The rule is
 about the **data slice**: a per-card filter desynchronises the cards, so two charts on one screen
 answer about different data. This control changes no slice — the `loss / cert / depth / jitter` row
@@ -1919,3 +1920,144 @@ read-back uses `sysctl -n` and `ip -d -j link show`; a value that did not take (
 retransmissions and hole repairs ignored; too few holes → inconclusive; a rare legal adjacent pair
 still `ok`; ragged/overlap/empty/`mss<=0` handling; and that the gate is wired into
 `check_netns_selftest`. Suite green at 825 (807 + 18).
+
+## macOS: the core did not compile at all, and now does (`tcpinfo.rs`, `rto.rs`)
+
+`pqbench-core/src/tcpinfo.rs` was headed *"Linux-only socket introspection"* and carried **no
+`#[cfg(target_os = …)]` guard**, so `cargo build` failed outright on `aarch64-apple-darwin` and
+`x86_64-apple-darwin`: in the pinned `libc 0.2.189`, `SOL_TCP` exists only under `linux_like`, and
+`TCP_INFO` and `struct tcp_info` do not exist on Apple targets at all. Nothing could be developed
+on a Mac — not `list-groups`, not `gen-certs`, not a loopback handshake. This is the fix, and the
+rule it follows is DESIGN.md §13.32: **build and run anywhere, measure only on Linux, and report
+what the kernel does not tell you as absent rather than inventing it.**
+
+### What Darwin actually offers, and what was mapped
+
+`getsockopt(IPPROTO_TCP, TCP_CONNECTION_INFO = 0x106)` → `struct tcp_connection_info`
+(`libc-0.2.189/src/unix/bsd/apple/mod.rs:1143`, constant at `:2933`). It is not a renamed
+`tcp_info`, so each field was decided separately and **exactly one was mapped**:
+
+| `TcpInfoSummary` | Darwin | decision |
+|---|---|---|
+| `snd_mss` | `tcpi_maxseg` | **MAPPED** — both are the send MSS in bytes |
+| `total_retrans`, `retrans`, `lost` | — | `null`. No retransmitted-*segment* counter exists. `tcpi_txretransmitbytes` is BYTES; `tcpi_rxretransmitpackets` is what the peer retransmitted to *us*. Bytes ÷ MSS would fabricate the project's most load-bearing number (§13.4) |
+| `snd_cwnd` | `tcpi_snd_cwnd` | `null`. Same name, different quantity: Linux counts segments, Darwin bytes |
+| `rtt_us`, `rttvar_us`, `rto_us` | `tcpi_srtt`, `tcpi_rttvar`, `tcpi_rto` | `null`. xnu's `netinet/tcp.h` documents these as **milliseconds**; that header cannot be read from the Linux build host, and a probably-right unit is a silent 1000× error in a latency field |
+| `dsack_dups`, `total_rto`, `total_rto_time_ms`, `total_rto_recoveries` | — | `null`. Linux `tcp_info` extensions (4.18, 6.9), no counterpart |
+
+So on a Mac the JSON `tcp_info` block is **present and honest**: `snd_mss` is a number, everything
+else is `null`, and a row from a Mac is recognisable by `total_retrans: null`.
+
+### Keeping Linux byte-identical
+
+Making the eight previously-mandatory fields `Option<u32>` is what lets absence be expressed at
+all. On Linux every one of them is `Some`, and `serde` writes `Some(0)` as `0`, so the emitted line
+does not change — no key added, renamed, removed or reordered, and `SCHEMA_VERSION` stays 2. That
+was checked by running a real handshake, not by reading the code:
+
+```text
+tcp_info = {"total_retrans": 0, "lost": 0, "retrans": 0, "snd_mss": 38400, "snd_cwnd": 10,
+            "rtt_us": 76, "rttvar_us": 44, "rto_us": 204000, "dsack_dups": 0, "total_rto": 0,
+            "total_rto_time_ms": 0, "total_rto_recoveries": 0}      # nulls: []
+```
+
+A platform marker field inside `tcp_info` was deliberately **not** added: it would have changed the
+Linux JSON for no measurement benefit (the sweep layer needs netns + netem, so no macOS row can
+ever reach a database anyway). The Python side needed no change at all — `runner._opt_int` already
+drops nulls and every `trials.client_tcpi_*` column is nullable.
+
+### The worked example's arm refuses to run off Linux
+
+`TCP_RTO_MIN_US` is option **45** in Linux's `IPPROTO_TCP` namespace (Linux 6.11+) and nothing in
+Darwin's, so `rto.rs` gained:
+
+```rust
+pub const RTO_MIN_US_SUPPORTED: bool = cfg!(target_os = "linux");
+```
+
+`read_rto_min_us` → `None`, `set_rto_min_us` → `ErrorKind::Unsupported` with a message naming the
+platform. That flows through the existing `RecoveryInfo::error` → `failed()` → exit-2 configuration
+failure, so `--recovery-arm rto_low` on a Mac **fails loudly** instead of quietly running at the
+kernel default: an `rto_low` row that actually ran at 200 ms would poison the comparison the worked
+example exists to demonstrate. The `base` control arm is untouched and records `default_us: null`.
+
+### Two more blockers, found only by actually cross-checking
+
+The earlier survey concluded "nothing else in the crate is Linux-specific". Type-checking against
+the real Darwin `libc` disproved that twice, both in `rto.rs::connect_with_floor`:
+
+```text
+error[E0063]: missing field `sin_len` in initializer of `sockaddr_in`   rto.rs:359
+error[E0063]: missing field `sin6_len` in initializer of `sockaddr_in6` rto.rs:377
+```
+
+1. `SOCK_CLOEXEC` / `SOCK_NONBLOCK` as `socket(2)` *type* flags are a Linux/\*BSD extension; Apple
+   defines neither (`libc` has them for freebsdlike, netbsd and openbsd only). Darwin therefore
+   gets `fcntl(F_SETFD, FD_CLOEXEC)` + `fcntl(F_SETFL, O_NONBLOCK)` immediately after `socket(2)`;
+   non-atomic, but the fd has not been handed to anything yet. Linux keeps the atomic single call.
+2. BSD's `sockaddr_in` / `sockaddr_in6` begin with a length byte. Added as `#[cfg]`-gated fields
+   *inside* the existing struct literals, so the Linux initialiser is byte-for-byte what it was;
+   `connect(2)` is given the length explicitly either way, so this only satisfies the struct's own
+   definition.
+
+### How this was verified without a Mac
+
+`cargo check --target …-apple-darwin` on the crate itself is impossible here: `aws-lc-sys 0.45.0`
+compiles its own assembly, and the host `cc` rejects `-arch arm64 -mmacosx-version-min=11.0`
+(no Apple SDK). So the two files that touch `libc` were type-checked **as they are**, by absolute
+path, in a scratch crate carrying only their dependencies (`libc`, `serde`, `serde_json`, `clap`,
+pinned to the same versions):
+
+```rust
+#[path = "/…/pqbench-core/src/tcpinfo.rs"] pub mod tcpinfo;
+#[path = "/…/pqbench-core/src/rto.rs"]     pub mod rto;
+```
+
+```bash
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+cargo check  --target aarch64-apple-darwin --all-targets        # clean
+cargo check  --target x86_64-apple-darwin  --all-targets        # clean
+cargo clippy --target aarch64-apple-darwin --all-targets -- -D warnings   # clean
+cargo clippy --target x86_64-apple-darwin  --all-targets -- -D warnings   # clean
+# and the third `platform` arm (neither Linux nor Apple), so it cannot rot unnoticed:
+rustup target add x86_64-unknown-freebsd && cargo check --target x86_64-unknown-freebsd --all-targets
+```
+
+`--all-targets` compiles the `#[cfg(test)]` modules too, so the non-Linux *test* code is
+type-checked as well. Every Darwin symbol used was additionally confirmed to exist in the vendored
+`libc 0.2.189` source: `TCP_CONNECTION_INFO` (`apple/mod.rs:2933`), `tcp_connection_info`
+(`:1143`), `F_GETFD`/`F_SETFD` (`:2424`, `:2425`), `FD_CLOEXEC` (`unix/mod.rs:259`), `IPPROTO_TCP`
+(`unix/mod.rs:338`), `POLLIN`/`POLLERR`/`POLLNVAL`/`POLLOUT` and `O_NONBLOCK` (`unix/bsd/mod.rs`).
+
+**Still unverified, and stated as such in DESIGN.md §13.32:** the whole-crate link on real
+hardware, and whether `TCP_CONNECTION_INFO` succeeds on a loopback socket at run time. If it does
+not, `read_tcp_info` returns `None`, the block is `null`, and the tests accept that.
+
+### Tests
+
+`src/tcpinfo.rs`: `tcp_info_on_connected_socket` is now `#[cfg(target_os = "linux")]` and asserts
+every field is `Some` (a `None` there would mean the recovery-arm safety instrumentation had gone
+missing silently); the new `#[cfg(not(target_os = "linux"))] tcp_info_off_linux_is_absent_not_invented`
+asserts the honesty contract — on Apple the block is present and `snd_mss` mapped, and on every
+non-Linux platform each of the eleven unmappable fields is `None`. `tcp_info_bad_fd_is_none` and
+`wait_readable_times_out_and_wakes` are POSIX and stay shared.
+
+`src/rto.rs`: the five tests that assert *Linux kernel* behaviour (the 200 ms default, the
+two-jiffy `EINVAL` granularity, the `rttvar`-seeding experiment, `confirm`'s readback) are
+`#[cfg(target_os = "linux")]`. `base_arm_changes_nothing`, `connect_with_floor_reports_connect_failures`,
+`bad_fd_never_panics` and `arm_names_are_the_cli_spelling` pass on both platforms unchanged — the
+first three because "the option is unavailable" produces the same observable outcomes they already
+assert.
+
+`tests/loopback.rs`: `assert_success_pair` asserts the `tcp_info` key is **present** on every
+platform, plus (Linux) a full object with `snd_mss > 0`, and (non-Linux) that `total_retrans` is
+null — the absence is tested rather than assumed. The `recovery.applied_us == 200_000` assertion is
+Linux-gated the same way. `both_recovery_arms_handshake_over_loopback` is Linux-only (there is no
+`rto_low` arm elsewhere); `an_impossible_rto_floor_fails_the_trial` deliberately is **not** gated,
+because off Linux *every* floor is impossible and the trial must fail identically. The two RTO
+constants get `#[cfg_attr(not(target_os = "linux"), allow(dead_code))]`.
+
+Linux, unchanged: **46 unit + 12 loopback = 58 passing**, `clippy --all-targets -- -D warnings` and
+`cargo fmt --check` clean, and the Python suite still **878 passed**. On macOS the cfg gates leave
+**41 unit + 11 loopback = 52** tests compiled (6 Linux-only tests out, 1 non-Linux test in); that
+arithmetic follows from the gates, but it has not been run on a Mac.

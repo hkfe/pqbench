@@ -19,11 +19,13 @@ found and closed, and the guard's own read-back is in the database (§1.6).
 longer exist** — see §5.1. Nothing in this document depends on re-reading them, and §5.1 says
 exactly which claim is therefore `[BRIEF]` rather than `[DB]`.
 
-**This is the measurement half of the project's contribution.** The optimisation half —
-`results-arms.db`, the `base` vs `rto_low` recovery-arm experiment — was **still running while this
-document was written** and is not reported here. §7 states what this dataset licenses and what it
-hands to that run. Its own write-up goes in **`docs/RESULTS-ARMS.md`** (not yet written), in this
-document's structure, with the zero-loss safety cells read first.
+**This dataset is the project's headline result.** The baseline — this run, run #1 and the harness — is
+what the project claims; see `docs/STRIPE-YOUNG-SCIENTIST.md`'s framing box. The `base` vs `rto_low`
+recovery-arm run in `results-arms.db` is **a worked example** showing that the harness can evaluate an
+intervention against a control, written up in **`docs/RESULTS-ARMS.md`** (complete, in this document's
+structure, zero-loss safety cells read first). **It is not this project's optimisation** — that is
+still to be designed by the author — and nothing in this document depends on it. §7 states what this
+dataset licenses and what it hands forward.
 
 ## How to read the provenance tags
 
@@ -796,7 +798,8 @@ a post-quantum certificate, a chain deeper than 1, or a bandwidth-limited link.
   40 % CPU figure reported elsewhere is hybrid running both algorithms, not ML-KEM being slow.
 - **Anything about recovery-arm interventions.** `recovery_arm = base` on every row, and
   `rto_min_us` read back at the kernel default 200,000 µs on every socket. The `rto_low` comparison
-  lives in `results-arms.db` and was in flight when this was written.
+  lives in `results-arms.db`, the worked example, and is reported in `docs/RESULTS-ARMS.md` — not
+  here, and not as a baseline claim.
 - **Anything about burst loss, reordering, or congestion.** netem was configured `loss random` with
   no correlation, no reorder, no rate limit, and `limit 1000` — so the queue never filled and no
   drop in this dataset is a congestion drop.
@@ -818,7 +821,7 @@ have therefore claimed the same 4,500 filenames:
 |---|---|---|
 | `results.db` `run_id = 1` (15,000 trials) | 2026-09-20, 18:51 – 21:53 | `runs/1/pcaps` holds 15,000 files; `trial-014999.pcap` mtime 2026-09-20 22:53 |
 | `cliff.db` `run_id = 1` (this run, 4,500) | 2026-09-21, 13:47 – 14:43 | this run's own timestamps |
-| `results-arms.db` `run_id = 1` (in flight) | 2026-09-21, from 16:46 | `trial-000000.pcap` mtime **2026-09-21 17:46:53**, `trial-006400.pcap` mtime **19:03:11** |
+| `results-arms.db` `run_id = 1` (the worked example; it was in flight when this table was written, and has since finished at 10,000 trials) | 2026-09-21, from 16:46 | `trial-000000.pcap` mtime **2026-09-21 17:46:53**, `trial-006400.pcap` mtime **19:03:11** |
 
 `trial-000000.pcap` and `trial-004499.pcap` both carry mtimes **after this run finished at 14:43:47**
 (17:46:53 and 18:45:31), which is the arms run overwriting them. **Every capture this run produced is
@@ -1000,17 +1003,18 @@ mechanism, a threshold, a price and a control — and, per `docs/RESEARCH-DIRECT
 `docs/MLKEM768-BOTTLENECKS.md` `[BRIEF]`, neither the MTU crossing point nor the fast-retransmit
 failure on the first flight has been published by anyone.
 
-**What it hands forward.** A measurement study does not qualify for the brief this project is aimed
-at; the optimisation does. This dataset specifies the optimisation's target precisely: the cost is
-not bytes, not CPU, and not the median — it is a **224 – 304 ms timer on a flight that cannot use
-fast recovery**, paid by ~4 % of handshakes on a 1 %-loss link and by more as loss rises.
-`results-arms.db` tests whether lowering that timer's floor for the duration of the handshake
-removes the cost without causing spurious retransmissions; it was **still running when this document
-was written and none of its results are reported here**. §3.10 adds a second, larger target the arms
-run is positioned to hit and that this run found by accident: **43.60 % of all connect time on lossy
-links goes to the 1 s initial SYN RTO**, a timer armed before any RTT sample exists — which is
-exactly the placement problem (floor the listening socket before `accept`, not the accepted socket
-after) that the arms implementation already solves.
+**What it hands forward.** This dataset specifies an optimisation's target precisely, without naming
+the optimisation: the cost is not bytes, not CPU, and not the median — it is a **224 – 304 ms timer on a
+flight that cannot use fast recovery**, paid by ~4 % of handshakes on a 1 %-loss link and by more as
+loss rises. **Designing the intervention that exploits that is the author's own work** and is not done;
+`docs/STRIPE-YOUNG-SCIENTIST.md` §7.1 states the constraints it will have to meet. What *has* been done
+is a **worked example** — `results-arms.db` lowers that timer's floor for the duration of the handshake
+and is written up in `docs/RESULTS-ARMS.md` — whose purpose is to show the rig can referee such a
+candidate, safety cells and all, rather than to be the candidate. §3.10 adds a second, larger target
+this run found by accident: **43.60 % of all connect time on lossy links goes to the 1 s initial SYN
+RTO**, a timer armed before any RTT sample exists — which is exactly the placement problem (floor the
+listening socket before `accept`, not the accepted socket after) that §1.8 of `docs/RESULTS-ARMS.md`
+documents, and which the arms implementation already solves.
 
 ---
 

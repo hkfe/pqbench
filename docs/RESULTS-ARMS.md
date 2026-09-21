@@ -1,30 +1,56 @@
-# pqbench run #2 — the recovery arms: `base` vs `rto_low`, results and verdicts
+# Worked example — the recovery arms (`base` vs `rto_low`): results and verdicts
+
+> ### Read this framing before any number below.
+>
+> **This document is an appendix to the baseline, not a peer of it, and its result is not this
+> project's contribution.** The project's headline is the **baseline**: the harness, and the finding
+> that post-quantum key exchange has a **threshold rather than a slope**, located at one network
+> segment on the client's first flight — `docs/RESULTS-CLIFF.md` and `docs/RESULTS-RUN-1.md`, argued in
+> `docs/STRIPE-YOUNG-SCIENTIST.md` §1–§3.
+>
+> **What this run is for:** it demonstrates that the harness can take an intervention the baseline
+> suggests, run it against a concurrent interleaved control with a pre-registration and a zero-count
+> safety kill switch, and return a verdict a sceptic can re-derive — including refuting two of its own
+> pre-registered claims (§7, §10.4). That loop, not its outcome, is why the run exists. The intervention
+> is also prior art in mechanism (per-socket RTO tuning: TCP-BPF, `docs/STRIPE-YOUNG-SCIENTIST.md`
+> §5.1), its floor value was never swept (§8.5), and its safety evidence stops at the handshake's last
+> byte (§8.6).
+>
+> **The optimisation the competition asks for is still to be designed and built by the author.** It is
+> not this arm. Nothing here should be quoted as "the project's optimisation" or as its achievement;
+> quote it as *the rig evaluating an intervention*. The one part of it that transfers on its own is
+> §1.8 (and §11, item 7) — the Linux fact that a floor installed after `accept` or `connect` is a
+> no-op.
+>
+> **Nothing below this box has been changed.** Every number, query, verdict and threat to validity is
+> as originally derived from `results-arms.db`.
 
 **What this is:** the findings-and-verdicts document for the **arms** run — the controlled experiment
 that measures what happens when TCP's retransmission-timeout floor is lowered from Linux's 200 ms
-default to 8 ms **for the duration of a TLS handshake only**. This is the *optimisation* half of the
-project; `docs/RESULTS-RUN-1.md` and `docs/RESULTS-CLIFF.md` are the measurement half that specified
-its target. Every headline number here is re-derived from the database, with the queries, and the
-threats to validity are stated in full.
+default to 8 ms **for the duration of a TLS handshake only**. It is the *worked example* half of the
+documentation set; `docs/RESULTS-RUN-1.md` and `docs/RESULTS-CLIFF.md` are the baseline that specified
+its target and that carries the project's claims. Every headline number here is re-derived from the
+database, with the queries, and the threats to validity are stated in full.
 
-**Who it is for:** anyone about to cite, review, re-derive or build on the arms result. Read
-`docs/HANDOFF.md` first if you are picking the project up cold, `docs/RESULTS-CLIFF.md` for the
-mechanism this run intervenes on, and **`docs/STRIPE-YOUNG-SCIENTIST.md` §4** for the
-pre-registration this run is scored against. Where that document and this one disagree about a
-**number**, this one wins — it holds the query; where they disagree about what is being **claimed**,
-that one wins — it is the competition entry.
+**Who it is for:** anyone about to cite, review, re-derive or build on this run — including the author,
+when §4's arm is used as an **ablation or a baseline to beat** for an optimisation of their own, which
+is its proper use. Read `docs/HANDOFF.md` first if you are picking the project up cold,
+`docs/RESULTS-CLIFF.md` for the mechanism this run intervenes on, and
+**`docs/STRIPE-YOUNG-SCIENTIST.md` §4** for the pre-registration this run is scored against. Where that
+document and this one disagree about a **number**, this one wins — it holds the query; where they
+disagree about what is being **claimed**, that one wins — it is the competition entry.
 
 **Dataset:** `run_id = 1` in `results-arms.db` (42 MB, 10,000 executions). **Written:** 2026-09-21.
 **Status of the dataset:** complete, **zero failed trials**, post-fix (collected on the harness that
 carries the `one_segment_per_skb/v1` segmentation guard, §1.7).
 
-> **Filename note, read this before citing the file.** Three documents, in four places —
+> **Filename note.** Four forward references in three documents —
 > `docs/STRIPE-YOUNG-SCIENTIST.md` §4.5, `docs/RESULTS-CLIFF.md` (intro) and `docs/HANDOFF.md`
-> (§2, §2.1, §7 actions 4 and 10) — forward-reference this write-up as **`docs/RESULTS-ARMS.md`**.
-> This file is `docs/RESULTS-ARMS.md`. **Those four forward references are therefore dangling
-> and must be repointed at this filename** (or this file renamed) before the documentation set is
-> published. Note also that `docs/RESULTS-RUN-2.md` — the post-fix re-run of run 1's full grid — is
-> a *different* document that still does not exist. Do not conflate the three names.
+> (§2, §2.1, §3.3) — name this write-up as **`docs/RESULTS-ARMS.md`**, and this file is
+> `docs/RESULTS-ARMS.md`, so **they resolve**. (They were written before it existed; the documentation
+> pass of 2026-09-21 checked every one of them.) Note that `docs/RESULTS-RUN-2.md` — the post-fix
+> re-run of run 1's full grid, a **baseline** item — is a *different* document that still does not
+> exist. Do not conflate the three names.
 
 ---
 
@@ -118,7 +144,7 @@ bootstrap reproduces — so nothing in the headline depends on the resampling sc
 > ML-KEM-768 bottleneck survey, and the recovery-arm optimisation", 2026-09-21 19:39, 48 files,
 > +6,977 / −548) now contains. The `-dirty` suffix is the only hint in the database that the tree
 > differed from the hash. **This is a real reproducibility defect** — it is recorded here because
-> `docs/HANDOFF.md` §7 action 10 asks for exactly that, and it is repeated in §9.1. `[BRIEF]` for
+> `docs/HANDOFF.md` §9 convention 8 ("every deviation gets written down") asks for exactly that, and it is repeated in §9.1 below. `[BRIEF]` for
 > the identification of `de57e00` as the correct commit; `[DB]` for what the database says.
 
 ### 1.2 The grid `[DB]` (`runs.sweep_config_json`, verbatim)
@@ -147,11 +173,21 @@ and the two arms are shuffled together *inside* each netem profile block, so the
 see the same machine, the same qdisc, the same minute, and the same loss process. This is a
 **concurrent** control, not a historical comparison against run #1.
 
-**What was cut, and why `[BRIEF]`.** `sweep-arms.yaml`'s header states it: run #1 found the key
-exchange did not measurably change the loss cost (+0.56 pp, z = 0.81), so the kex is fixed to
-`hybrid` — what browsers ship — and the two thirds of budget that frees pays for the second arm.
-Per-cell power is therefore identical to run #1 (100 repetitions, 90 measured), and the RTT × loss
-grid and both certificate profiles are kept at run #1's full resolution.
+**What was cut, and why `[BRIEF]`.** `sweep-arms.yaml`'s header states it: run #1 did not resolve a
+key-exchange effect on the loss cost (+0.56 pp, z = 0.81), so the kex is fixed to `hybrid` — what
+browsers ship — and the two thirds of budget that frees pays for the second arm. Per-cell power is
+therefore identical to run #1 (100 repetitions, 90 measured), and the RTT × loss grid and both
+certificate profiles are kept at run #1's full resolution.
+
+> **That premise must be quoted with run #1's caveat, and it does not weaken this design.** Run #1 is
+> **pre-fix** data (`tcp_min_tso_segs = 2`, 1.625 MSS removed per drop), so its key-exchange comparison
+> is **NOT RESOLVED**, never "no effect" — `docs/RESULTS-RUN-1.md` §5, `docs/HANDOFF.md` §3.1. Only run
+> #1's **certificate** verdict stands unqualified. Post-fix, `cliff.db` shows the key exchange does
+> change the loss cost once its ClientHello splits (+3.43 pp, `docs/RESULTS-CLIFF.md`). Fixing the kex
+> to `hybrid` here is still sound — this run holds MTU at 1500, where all three ClientHellos fit one
+> segment, and asks a question about the **timer**, not about the key exchange — but it means this run
+> says nothing about an intervention's behaviour *below* the MTU threshold, which is where the baseline
+> located the cost. Any successor arm should sweep MTU as well; see `docs/ADDING-AN-OPTIMISATION.md` §5.
 
 ### 1.3 Counts, and the negative checks `[DB]`
 
@@ -288,7 +324,7 @@ most likely chance, but it is not negligible, and **it inflates the `rto_low` ad
 `netem_limit = 1000`, `reorder_guard = null`. This is the post-fix harness; netem drops one segment
 per drop, not two. `[DB]`
 
-### 1.8 The implementation detail that is the actual contribution
+### 1.8 The implementation detail — the one part of this run that transfers on its own
 
 This section is the mechanism of the *implementation*, not of the result. It is `[BRIEF]` for the
 diagnostic measurement and `[DB]` for the confirmation, and it is the reason a naive version of this
@@ -348,6 +384,9 @@ kill switch would invalidate everything below it**:
 > `tcpi_total_rto` in a zero-loss cell means the lower floor is causing harm** — a spurious
 > retransmission — and needs no statistical argument at all, because the baseline count is zero.
 > **That number has not been read yet.**
+
+*(Quoted as the pre-registration stood **before** the run. §4.4 of that document now records the
+answer alongside it; the wording there changed, the criterion did not.)*
 
 It has now been read. Over the **900 measured trials per arm** in the 0 %-loss cells (20 cells, 10
 per arm, 90 trials each):
@@ -1313,7 +1352,8 @@ digit; see the estimator note for why that still does not make the interval uniq
    incidence moves the *wrong way* between arms, for a reason unrelated to the intervention (§3.3,
    §6.4).
 9. **The filename.** Four forward references in three documents name `docs/RESULTS-ARMS.md`; this
-   file is `docs/RESULTS-ARMS.md` (intro note).
+   file is `docs/RESULTS-ARMS.md`, so they resolve — checked in the 2026-09-21 documentation pass
+   (intro note).
 
 ---
 
@@ -1350,7 +1390,8 @@ digit; see the estimator note for why that still does not make the interval uniq
    ΔRTO = 0 there by arithmetic, ΔPTO is the grid's minimum at 92 ms, and two SYN-loss trials in deep
    backoff absorb a quarter of the treatment arm's excess at that rung. Symmetric trimming of two
    trials from each arm moves it from −4.1 % to −21.9 %. `[DB]`
-7. **The implementation detail is the transferable contribution.** Installing the floor on the
+7. **The implementation detail is the part that transfers** (and the only part of this run offered as
+   more than a demonstration — it is a fact about Linux, not an optimisation). Installing the floor on the
    listening socket before `accept` and on a socket created before `connect` is not an optimisation of
    the naive version — it is the difference between an intervention and a no-op, because Linux floors
    the RTT *variance* and the first variance sample is the SYN exchange. A naive implementation
@@ -1366,7 +1407,11 @@ other than this one (§8.3). And two of six pre-registered criteria went against
 prediction is violated at 200 ms because the pre-registration's model of the floor was incomplete.
 **Both errors are the pre-registration's, and both are recorded here rather than quietly dropped.**
 
-**Where it sits in the project.** `RESULTS-RUN-1.md` established that post-quantum certificates raise
+**Where it sits in the project — the same sentence as the opening box.** This run is a **worked
+example**: it demonstrates that the harness can referee an intervention, and it is **not** the project's
+contribution. The baseline is what the project claims (`RESULTS-CLIFF.md`, `RESULTS-RUN-1.md`), and **the optimisation the
+competition asks for is still to be designed by the author** (`STRIPE-YOUNG-SCIENTIST.md` §7.1,
+`ADDING-AN-OPTIMISATION.md`). With that said: `RESULTS-RUN-1.md` established that post-quantum certificates raise
 the retransmission rate; `RESULTS-CLIFF.md` established why (a first flight cannot fast-retransmit)
 and priced it (a 224 – 304 ms timer paid by ~4 % of handshakes on a 1 %-loss link). This run tests
 the obvious consequence — lower the timer for the handshake only — and finds that **it works, it is

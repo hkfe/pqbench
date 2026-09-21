@@ -1,18 +1,41 @@
 # pqbench — context handoff
 
 **What this is:** the single orientation document for `pqbench` — state, datasets, verdicts, the
-competition situation, the ordered next actions and the traps.
+competition situation, the ordered next actions, the traps, and (§10) the checklist for moving the whole
+thing to a Mac. §11 is a one-screen summary to re-read before writing anything.
+**Companions:** **`docs/MOVING-TO-MAC.md`** — the day-one route on a Mac, including remote access to
+this measurement box — and **`docs/ADDING-AN-OPTIMISATION.md`** — the recipe for the author's own
+intervention, which is the project's actual contribution.
 **For:** a person or a fresh AI session picking this project up cold.
-**Written:** 2026-09-21 evening, with the recovery-arms sweep still running.
+**Written:** 2026-09-21 evening. **All three sweeps are finished; no sweep is running.**
 **Read this file first, then §2.1's reading order.**
 
-> **LIVE RIGHT NOW (as of writing): a sweep is in progress.** `results-arms.db`, `run_id 1`,
-> status `running`, started 16:46 UTC, **7,904 of ~11,000 executions** done at the time of writing
-> (20 blocks verified `ok`, 0 failures).
-> **It is a latency benchmark.** Do not `cargo build`, `cargo test`, `cargo clippy`, `pytest`, or start any load
-> generator on this machine until it finishes — a previous agent contaminated a run by rebuilding
-> the binary alongside it. Reading files and small read-only SQLite queries are fine. Check with
-> `.venv/bin/python -m pqbench list-runs --db results-arms.db`.
+> ### The one distinction that governs every document here: BASELINE vs WORKED EXAMPLE
+>
+> **BASELINE — this is the project, and it is done.** The harness, run 1 (`results.db`, 15,000
+> trials, pre-fix) and the cliff experiment (`cliff.db`, 4,500 trials, post-fix) establish that
+> post-quantum key exchange has a **threshold, not a slope**: it costs nothing until its ClientHello
+> crosses one segment boundary, and then it costs **+3.43 pp** of retransmitting handshakes while a
+> classical control over the identical MTU range stays flat. The mechanism is that the ClientHello is
+> the only flight that cannot fast-retransmit, so every loss of it pays a **224–304 ms timer**.
+> → §3.1, §3.2, `docs/RESULTS-CLIFF.md`, `docs/RESULTS-RUN-1.md`.
+>
+> **WORKED EXAMPLE — scaffolding, not the contribution.** `results-arms.db` (10,000 trials) lowers
+> TCP's retransmission-timeout floor to 8 ms for the duration of the handshake and measures it against
+> a concurrent control. It works (−38.4 % of excess handshake time, kill switch clean) and it is
+> **deliberately not presented as the project's optimisation**: its mechanism is prior art, and it
+> exists to prove the rig can referee an intervention. → §3.3, `docs/RESULTS-ARMS.md`.
+>
+> **THE AUTHOR'S OPTIMISATION — not designed, not built, and the actual entry.** The competition
+> requires a novel or substantial improvement, and **the author is designing that themselves.** Do not
+> fill that hole with the worked example, in any document, in any summary, in any commit message.
+> The constraints it has to meet are in `docs/STRIPE-YOUNG-SCIENTIST.md` §7.1.
+
+> **The machine is free, and that is new.** No sweep is running, so `cargo build`, `cargo test`,
+> `cargo clippy`, `pytest` and the figure renderers are all allowed again. Confirm before anything
+> CPU-heavy: `.venv/bin/python -m pqbench list-runs --db results-arms.db` (and the same for
+> `cliff.db`, `results.db`) must show **no** run with `status = running`. While a sweep *is* running it
+> is a latency benchmark — a previous agent contaminated a run by rebuilding the binary alongside it.
 
 ---
 
@@ -32,10 +55,18 @@ latency, jitter and per-direction loss, verifies each emulation block with `ping
 trial with `tcpdump`, and stores everything in SQLite.
 
 **Why it exists:** the student is entering the **Stripe Young Scientist** competition, whose brief
-requires a **new algorithm or a substantial, novel improvement** to an existing one. A measurement
-study does not qualify, and the measurement result is already published by three other groups
-(§6). Everything here exists to (a) locate a real bottleneck in post-quantum TLS and (b) optimise
-it substantially. The measurement work is the evidence base for the optimisation, not the entry.
+requires a **new algorithm or a substantial, novel improvement** to an existing one. The measurement
+layer is partly replication (§6) and is honest about that. The project is therefore split three ways,
+and the split is the most important thing in this file:
+
+1. **The baseline is finished and is the foundation:** a bottleneck located, priced, and demonstrated
+   to be a threshold rather than a slope, with a placebo (§5).
+2. **One intervention has been built and measured as a worked example** — evidence that the rig can
+   evaluate a candidate honestly, not an answer to the brief (§3.3).
+3. **The optimisation that answers the brief is the author's own, and is still to be designed.**
+   Everything in the baseline exists to make that design tractable: it says where the cost lives, how
+   to install a timer-side change so it is not a no-op, and how to referee the result in ~2 h of
+   sweep. Nothing here should be written up as though step 3 were done.
 
 **The three things that have changed most recently, if you last read this file before 2026-09-21:**
 
@@ -43,13 +74,17 @@ it substantially. The measurement work is the evidence base for the optimisation
    as never-run, and `README.md` and `docs/STRIPE-YOUNG-SCIENTIST.md` have both been corrected).
    Drop granularity is verified at **1 MSS in both directions** — but the gate wrote no log and the
    captures it measured are gone (§3.2), so the pass is *recorded*, not re-derivable. Re-run it with
-   its output captured: §7 action 7.
+   its output captured: §7 action 4.
 2. **`cliff.db` exists and carries the project's strongest result** — the MTU/packet-boundary
    experiment (§3.2), now written up in full in **`docs/RESULTS-CLIFF.md`** with every number
    re-derived from the database and its query printed. This, not run 1, is the result to lead with.
-3. **`results-arms.db` is the optimisation experiment and it is mid-flight** (§3.3).
-4. **`docs/STRIPE-YOUNG-SCIENTIST.md` exists** — the competition-facing argument. It is the document
-   a judge reads; this file is the document an engineer reads.
+3. **`results-arms.db` has FINISHED (10,000 trials, 0 failures) and `docs/RESULTS-ARMS.md` is
+   written** — and the whole documentation set has since been **re-framed**: that run is a **worked
+   example**, not the project's optimisation (§3.3). The kill switch was read and **passed**.
+4. **`docs/STRIPE-YOUNG-SCIENTIST.md` exists** — the competition-facing argument, now organised around
+   the **baseline** with the intervention confined to its §4 and the author's own optimisation named as
+   future work in its §7.1. It is the document a judge reads; this file is the document an engineer
+   reads.
 5. **There is a real provenance defect: `cliff.db`'s 4,500 pcaps have been overwritten** by the arms
    run, because `pcap_path` is derived from `run_id` and `run_id` restarts at 1 in every database
    (§3.2, §8). Pcap-*derived columns* are unaffected. Fix it before the next sweep.
@@ -60,34 +95,41 @@ it substantially. The measurement work is the evidence base for the optimisation
 
 Everything lives at `/home/heliosfr/pqbench` on the **WSL2 filesystem** (Ubuntu, kernel
 6.18.33.2-microsoft-standard-WSL2, Python 3.14.4 in `.venv`). Verified against the tree on
-2026-09-21. **Two commits, both on `main`:** `7f2e4e2` "pqbench: post-quantum TLS handshake benchmark
-harness" (the first phase) and **`de57e00`** "MTU cliff experiment, ML-KEM-768 bottleneck survey, and
+2026-09-21. **Three commits, all on `main`:** `7f2e4e2` "pqbench: post-quantum TLS handshake benchmark
+harness" (the first phase); **`de57e00`** "MTU cliff experiment, ML-KEM-768 bottleneck survey, and
 the recovery-arm optimisation" (2026-09-21 19:39, 48 files, +6,977 / −548 — the second phase:
-recovery arms, MTU axis, schema v3, `rto.rs`, the bottleneck survey and this documentation set).
+recovery arms, MTU axis, schema v3, `rto.rs`, the bottleneck survey and this documentation set);
+`3bb51e8` (documentation consistency pass); and **`f054831`** (the arms write-up plus
+`data/arms-results.db.gz`). **Two commit messages predate the baseline/worked-example re-framing and
+read as though the intervention were the project's result — `f054831`'s subject line especially. Git
+history cannot be rewritten after a push; the documents are authoritative on framing.**
 Remote: `h1kv/pqbench`, private.
 
-> **Reproducibility caveat on the in-flight run.** `runs.git_commit` on `results-arms.db` records
+> **Reproducibility caveat on the arms run.** `runs.git_commit` on `results-arms.db` records
 > **`7f2e4e2`**, which does **not** contain `rto.rs` — the sweep was started before the second phase
-> was committed. The code it is actually running is what `de57e00` now contains, but the dataset does
-> not say so. Note it in `docs/RESULTS-ARMS.md` when writing the run up; do not let a reader resolve
-> `runs.git_commit` and conclude the intervention does not exist.
+> was committed. The code it actually ran is what `de57e00` contains, but the dataset does not say so.
+> This is recorded in `docs/RESULTS-ARMS.md` §9.1; do not let a reader resolve `runs.git_commit` and
+> conclude the intervention does not exist.
 
 ### 2.1 Reading order
 
 | # | File | Lines | Why |
 |---|---|---|---|
 | 1 | `docs/HANDOFF.md` | (this) | state, datasets, next actions |
-| 2 | `docs/STRIPE-YOUNG-SCIENTIST.md` | 671 | **the competition entry's argument**: the seven-link chain, what is claimed as novel, against which prior art, and ten stated limitations. **Where that document and this one disagree about what is being claimed, it wins — it is the entry** |
-| 3 | `docs/RESULTS-CLIFF.md` | 1289 | **the strongest result, re-derived with its queries**: the MTU/ClientHello-boundary run. Seven verdicts, the fast-retransmit measurement, the recovery decomposition, five threats to validity including the pcap provenance defect, a twelve-block query appendix |
-| 4 | `README.md` | 570 | operator's guide: setup, build, sweep, the sudo model, every measured column, troubleshooting |
-| 5 | `docs/RESULTS-RUN-1.md` | 943 | run 1's verdicts, every number re-derived from the DB with a provenance tag, §5 = the validity threat in full |
-| 6 | `docs/MLKEM768-BOTTLENECKS.md` | 395 | the bottleneck survey: which popular ML-KEM performance claims are true, which are ML-DSA's, which are unsourced. **Read before repeating any number about PQ cost.** Its §3.2 holds the authoritative run-1 time budget |
-| 7 | `docs/RESEARCH-DIRECTION.md` | 550 | prior art, why a measurement study is not a contribution, HS-RTO and FLARE-minimal. **Its §1 and §4 are partly superseded** — read its own banner and §4 "Known-broken" below before quoting a number from it |
+| 2 | `docs/STRIPE-YOUNG-SCIENTIST.md` | 822 | **the competition entry's argument, BASELINE-first**: the framing box (what is the contribution and what is not), the seven-link chain, what is claimed as novel against which prior art, ten limitations, §4 = the worked example confined to one bounded section, §7.1 = what the author's own optimisation must satisfy. **Where that document and this one disagree about what is being claimed, it wins — it is the entry** |
+| 3 | `docs/RESULTS-CLIFF.md` | 1293 | **THE BASELINE'S STRONGEST RESULT, re-derived with its queries**: the MTU/ClientHello-boundary run. Seven verdicts, the fast-retransmit measurement, the recovery decomposition, five threats to validity including the pcap provenance defect, a twelve-block query appendix |
+| 4 | `README.md` | 604 | operator's guide: setup, build, sweep, the sudo model, every measured column, troubleshooting |
+| 5 | `docs/RESULTS-RUN-1.md` | 975 | run 1's verdicts, every number re-derived from the DB with a provenance tag, §5 = the validity threat in full. **Baseline** |
+| 5a | `docs/RESULTS-ARMS.md` | 1671 | **the WORKED EXAMPLE's write-up — an appendix to rows 3 and 5, not a peer of them.** `base` vs `rto_low`, safety cells first, the headline (−38.4 % excess), the two pre-registration errors it exposed, §1.8 = the Linux placement fact that makes a handshake-scoped timer work at all. **Read it as evidence about the instrument, and never quote it as the project's optimisation** |
+| 6 | `docs/MLKEM768-BOTTLENECKS.md` | 398 | the bottleneck survey: which popular ML-KEM performance claims are true, which are ML-DSA's, which are unsourced. **Read before repeating any number about PQ cost.** Its §3.2 holds the authoritative run-1 time budget |
+| 7 | `docs/RESEARCH-DIRECTION.md` | 598 | prior art, why a measurement study is not a contribution, HS-RTO and FLARE-minimal. **Its §1, §2, §4 and §6 are partly superseded** — §1/§4 on the numbers, and §2/§6 on what the contribution is: they recommend and pitch HS-RTO, of which only the minimal form was built, as the **worked example**. Read its own banner and §4 "Known-broken" below before quoting anything from it |
 | 8 | `docs/SPEC.md` | 403 | what was originally asked for |
-| 9 | `docs/DESIGN.md` | 1995 | **the contracts.** Every interface, CLI shape, DB column, and §13's decisions log |
-| 10 | `docs/IMPLEMENTATION-NOTES.md` | 1921 | every deviation from the design and every bug found and fixed, with evidence |
+| 9 | `docs/DESIGN.md` | 2057 | **the contracts.** Every interface, CLI shape, DB column, and §13's decisions log |
+| 10 | `docs/IMPLEMENTATION-NOTES.md` | 2062 | every deviation from the design and every bug found and fixed, with evidence |
 | — | `docs/research/*.md` | 1047 / 782 / 720 | pre-build research: netns+netem mechanics, pcap analysis, rustls API |
-| — | `docs/SETUP-WSL.md` / `docs/SETUP-MACOS.md` | 1448 / 667 | only if standing up a machine; and what a Mac cannot do |
+| 5b | `docs/MOVING-TO-MAC.md` | 966 | **the Mac route document**: day-one order of operations, reaching this WSL2 box from a Mac over Tailscale, the macOS build's per-field refusals, and the alternatives ranked. Pairs with §10 of this file |
+| 5c | `docs/ADDING-AN-OPTIMISATION.md` | 932 | **the recipe for the author's own intervention**: how to add one to this codebase, what to pre-register, what to gate on, and which mistakes here produced wrong answers. Read it before designing anything |
+| — | `docs/SETUP-WSL.md` / `docs/SETUP-MACOS.md` | 1470 / 793 | standing up a machine: the reference WSL2 environment, and exactly what a Mac can and cannot do. **Read both plus §10 of this file before moving to a Mac** |
 
 **§13 of `DESIGN.md` holds the decisions log.** Entries you cannot work here without: **§13.1**
 (`latency_ms` is the *round-trip* target, split half per direction), **§13.2** (warm-up = first N
@@ -105,16 +147,16 @@ one-segment-per-skb guard). When code and design disagree, the design wins (§9)
 | `README.md`, `Makefile`, `pyproject.toml` | operator's guide; targets `venv build-core test-core certs test check-env check-env-full smoke sweep sweep-dry-run analyse list-runs watch watch-lan watch-demo clean`; the package + console script |
 | `sweep.yaml` | the 15,000-trial default grid (latency {0,20,50,100,200} × loss {0,0.5,1,2,5} × 3 kex × 2 certs × depth 1 × 100 reps, `mtu: 1500`) |
 | `sweep-cliff.yaml` | the MTU-boundary grid: `mtus: [1500,1450,1400,1360,1280]` × latency {20,100} × loss {0,0.5,1,2,5} × 3 kex × **`cert_profiles: [ecdsa_p256]`** × 30 reps |
-| `sweep-arms.yaml` | the optimisation grid: `recovery_arms: [base, rto_low]`, `rto_min_us: 8000`, full latency/loss grid × **`kex_configs: [hybrid]`** × 2 certs × 100 reps |
+| `sweep-arms.yaml` | the **worked example's** grid, and its pre-registration in the header: `recovery_arms: [base, rto_low]`, `rto_min_us: 8000`, full latency/loss grid × **`kex_configs: [hybrid]`** × 2 certs × 100 reps. Copy this file's *shape* for any new intervention — interleaved arms, criteria written before the run |
 | `sweep-smoke.yaml` | 30-trial end-to-end smoke grid (~25 s) |
 | `results.db` | **77 MB. TWO runs — see §3.1. `run_id 1` = pre-fix, `run_id 2` = post-fix and aborted. Always filter by `run_id`** |
 | `results.db.bak` | the pre-migration (schema v2) copy of the above. Gitignored |
 | `cliff.db` | 19 MB, the MTU-boundary dataset (§3.2) |
-| `results-arms.db` | 23 MB and growing — **the sweep in flight** (§3.3) |
+| `results-arms.db` | 42 MB, **finished** — the worked example's dataset (§3.3). **Never write a second arm into `results.db`** (§4: its `UNIQUE` key lacks `recovery_arm`) |
 | `smoke.db` + `*.calibration.json` | the smoke run and the duration-model calibration. **`smoke.db` is still schema v2 and current code will refuse to open it** (§8) |
 | `runs/1/pcaps` (143 MB), `runs/2/pcaps` (37 MB) | one nanosecond-precision pcap per trial. **`runs/1/pcaps` is shared by every database's `run_id 1`** and currently holds the *arms* run's captures, having overwritten `cliff.db`'s (§3.2). Safe to delete once analysed — every number is already in the DB — but check which run's files you are looking at |
-| `figures/smoke/` | the five figures for the *smoke* run only. **No real run has had its figures rendered** |
-| `data/` | the shipped artefacts (the only outputs not gitignored): `run1-results.db.gz` (4.8 MB), `cliff-results.db.gz` (1.5 MB), `smoke-figures/*.csv`, `README.md` |
+| `figures/smoke/` | the five figures for the *smoke* run only. **No real run has had its figures rendered** (§7) |
+| `data/` | the shipped artefacts (the only outputs not gitignored): `run1-results.db.gz` (4.8 MB), `cliff-results.db.gz` (1.5 MB), **`arms-results.db.gz` (2.9 MB)**, `smoke-figures/*.csv`, `README.md`. **All three datasets ship, so a Mac can do every analysis without ever running a sweep** (§10) |
 | `fixtures/certs/{ecdsa_p256,mldsa44}/depth{1,2,3}/` + `manifest.json` | generated chains. Runtime-generated, gitignored |
 | `scripts/wsl-expose.ps1` | Windows-side, elevated: netsh portproxy + firewall rule so another device can reach `pqbench watch` |
 | `tests/` | 20 files, **742 test functions → 878 tests** after parametrize |
@@ -122,18 +164,20 @@ one-segment-per-skb guard). When code and design disagree, the design wins (§9)
 
 ### 2.3 `docs/`
 
-`RESULTS-RUN-1.md`, `RESULTS-CLIFF.md`, `RESEARCH-DIRECTION.md`, `MLKEM768-BOTTLENECKS.md`,
+`RESULTS-RUN-1.md`, `RESULTS-CLIFF.md`, `RESULTS-ARMS.md`, `ADDING-AN-OPTIMISATION.md`,
+`MOVING-TO-MAC.md`, `RESEARCH-DIRECTION.md`, `MLKEM768-BOTTLENECKS.md`,
 `STRIPE-YOUNG-SCIENTIST.md`, `SPEC.md`, `DESIGN.md`,
 `IMPLEMENTATION-NOTES.md`, `SETUP-WSL.md`, `SETUP-MACOS.md`, `DASHBOARD-DESIGN.md` (970),
 `DEPENDENCIES.md` (56), `LIST-GROUPS.json` (a captured `pqbench-core list-groups`),
 `research/{netns-netem,pcap-analysis,rust-api}.md` + `research/pcap_analysis_prototype.py`
-(throwaway, superseded by `pqbench/capture.py`), and `qa/` — **27** dashboard QA screenshots.
+(throwaway, superseded by `pqbench/capture.py`), and `qa/` — **30** dashboard QA screenshots.
 
 > `docs/STRIPE-YOUNG-SCIENTIST.md`, `docs/RESULTS-CLIFF.md` and this file were written in the same
-> documentation pass (2026-09-21 evening) and reconciled against each other and against the
-> databases afterwards. **`docs/RESULTS-ARMS.md` does not exist yet** — it is where the in-flight
-> arms run's results go (§7 action 4). `docs/RESULTS-RUN-2.md` is a *different* document that also
-> does not exist: the post-fix re-run of run 1's full grid (§7 action 9). Do not conflate them.
+> documentation pass (2026-09-21 evening), reconciled against each other and against the databases, and
+> then re-framed in a second pass around the **baseline vs worked example** split. **`docs/RESULTS-ARMS.md`
+> now exists** (≈1,650 lines) and is the worked example's write-up. `docs/RESULTS-RUN-2.md` is a
+> *different* document that still does **not** exist: the post-fix re-run of run 1's full grid, a
+> **baseline** item (§7). Do not conflate them.
 
 ### 2.4 `pqbench/` (the orchestrator)
 
@@ -160,8 +204,9 @@ one-segment-per-skb guard). When code and design disagree, the design wins (§9)
 retransmission counter), **`rto.rs` (new — the recovery arm; read its module doc, it contains the
 whole non-obvious mechanism)**, `result.rs`, `error.rs`, `certs.rs` (rcgen, including ML-DSA-44),
 `handshake/{mod,client,server}.rs`. **58 Rust tests** (46 unit + 12 loopback). The release binary
-was last built 2026-09-21 14:25 — the arms sweep is running against **that** binary, so do not
-rebuild it until the sweep ends.
+was last built 2026-09-21 14:25, which is the binary the arms run used; no sweep is running now, so
+rebuilding is safe — but a rebuild invalidates `--resume` on any older run without
+`--allow-env-drift` (§8).
 
 ---
 
@@ -274,41 +319,74 @@ the first flight, the RTO-cost decomposition.
 **Cannot support:** anything about certificates (held constant), anything at 0 or 50 or 200 ms
 RTT (not swept), Condor/ML-KEM-1024 (excluded).
 
-### 3.3 `results-arms.db` — THE OPTIMISATION EXPERIMENT. **In flight. Do not report its results.**
+### 3.3 `results-arms.db` — THE WORKED EXAMPLE. **Finished. Report it as a demonstration, never as the project's optimisation.**
 
-`run_id 1`, status `running`, started 16:46 UTC, **7,904 of ~11,000 executions** (10,000 measured
-+ 1,000 warm-ups; 3,947 `base` / 3,957 `rto_low`), 20 blocks verified `ok` so far, 0 failures.
-Design: 25 profiles × **hybrid only** × 2 certs × depth 1 × **2 arms** × 100 reps.
+> **Framing, before the numbers.** This run exists to show that the harness can evaluate an
+> intervention against a control. **It is not the contribution** — its mechanism (per-socket RTO
+> tuning) is prior art, its floor value is this kernel's minimum rather than a tuned optimum, and the
+> author is designing the project's own optimisation separately. Write it up, cite it, reuse its arm as
+> an **ablation or a baseline to beat** — and do not let any summary, slide or commit message say the
+> project's achievement is −38 % of loss-recovery latency. Full write-up: **`docs/RESULTS-ARMS.md`**;
+> the entry's bounded section on it is `docs/STRIPE-YOUNG-SCIENTIST.md` §4.
 
-* **`base`** — today's behaviour, byte-for-byte unchanged: **no `setsockopt` at all**.
+`run_id 1`, status **`finished`**, 2026-09-21 16:46 → 18:47 (2 h 01 m), **10,000 executions, 9,000
+measured, 1,000 warm-ups, 0 failures**, 25/25 blocks verified `ok`, post-fix
+(`segmentation_guard=one_segment_per_skb/v1`). Design: 25 profiles × **hybrid only** × 2 certs ×
+depth 1 × **2 arms** × 100 reps, the arms **interleaved and shuffled inside every netem block** so
+machine drift cannot land on one arm.
+
+* **`base`** — today's behaviour, byte-for-byte unchanged: **no `setsockopt` at all** (one read-only
+  `getsockopt`, so each control trial's floor is still recorded).
 * **`rto_low`** — lowers TCP's retransmission-timeout floor from 200 ms to **8 ms**
   (`TCP_RTO_MIN_US` = 45; 8 ms is the smallest this kernel can express at `CONFIG_HZ=250`, and
   ≤ 4000 µs is `EINVAL`) **for the duration of the handshake only**, restoring the default before
-  close.
+  close, with the value **read back per trial** (`client_rto_min_us`, `server_rto_min_us`) so the
+  dataset proves the floor instead of asserting it.
 
-**The non-obvious part, which is the actual contribution.** Setting the floor on the accepted or
-connected socket does **almost nothing**. Linux does not floor the RTO directly — it floors the
-RTT-**variance** term (`tcp_rtt_estimator`: on the first sample `rttvar = max(mdev, rto_min)`,
-then a quarter-per-window decay), and a connection's first variance sample comes from the
-SYN/SYN-ACK exchange, which has already happened by the time `connect()` returns or `accept()`
-hands over a socket. Measured with the floor set after `accept`, `tcpi_rto` over successive round
-trips: **204000, 156000, 120000, 92000, 72000, 56000 µs — never reaching 8000.** The working
-implementation installs the floor **on the LISTENING socket before `accept`** (accepted sockets
+**SAFETY / KILL SWITCH: READ, AND IT PASSED.** Across **900 measured clean-link handshakes per arm**
+at five RTTs: zero spurious retransmissions, zero retransmissions of any kind, zero timeouts, zero
+duplicate-ACKed bytes — in **both** arms. Run 1's zero-retransmissions-at-0 %-loss baseline is what
+made that a counting exercise rather than a statistical one. `RESULTS-ARMS.md` §2.
+
+**Result (a demonstration that the instrument works, not a project claim).** On 3,600 measured lossy
+trials per arm, mean excess handshake time falls **27.59 → 16.99 ms, −10.60 ms, −38.4 %, bootstrap
+95 % CI [5.2, 16.0] ms** (analytic Welch agrees). **Medians do not move** (0.0187 → 0.0175 ms) — it is
+a **tail** result and must always be quoted as one. Retransmission **rates are unchanged** (13.47 %
+vs 13.50 %, z = +0.03), which was the pre-registered validity condition: the change buys recovery
+speed, not less loss. `P(excess > 150 ms)` falls 6.22 % → 3.64 % (z = −5.06).
+
+**It refuted two of its own pre-registered claims, and that is the most useful thing it did.**
+(1) The floor does **not** bind above 100 ms RTT — measured `tcpi_rto` is 304,000 µs in *both* arms at
+100 ms and 604,000 in *both* at 200 ms, because `rttvar = max(mdev, rto_min)` with `mdev = 2·RTT` on
+the first sample, so the crossover is exactly 100 ms. (2) The high-latency gain therefore comes from
+the **tail-loss-probe** timeout, where `rto_min` enters *additively* and its delta is smallest at
+exactly 100 ms. Also established: the **1 s initial SYN timeout is not floored by `rto_min` and is
+untouched**, and the connect phase costs more than the handshakes that follow it. `RESULTS-ARMS.md`
+§6, §7, §10.4.
+
+**The non-obvious implementation fact — the one part of this run that transfers on its own.** Setting
+the floor on the accepted or connected socket does **almost nothing**. Linux does not floor the RTO
+directly — it floors the RTT-**variance** term (`tcp_rtt_estimator`: on the first sample
+`rttvar = max(mdev, rto_min)`, then a quarter-per-window decay), and a connection's first variance
+sample comes from the SYN/SYN-ACK exchange, which has already happened by the time `connect()` returns
+or `accept()` hands over a socket. Measured with the floor set after `accept`, `tcpi_rto` over
+successive round trips: **204000, 156000, 120000, 92000, 72000, 56000 µs — never reaching 8000.** The
+working implementation installs the floor **on the LISTENING socket before `accept`** (accepted sockets
 inherit it) and on a socket created **before `connect`**, then confirms the read-back. Verified:
-effective RTO moves from **204 ms to 12 ms on both peers**. Full derivation: the module doc of
-`pqbench-core/src/rto.rs`.
+effective RTO **204 ms → 12 ms on both peers**. Full derivation: the module doc of
+`pqbench-core/src/rto.rs`; §1.8 of `RESULTS-ARMS.md`. **Anyone building a timer-side optimisation —
+including the author's own — gets this wrong by default and measures a convincing "no effect".**
 
-**What it will answer:** whether recovery-speed tuning scoped to the handshake removes a
-measurable share of post-quantum loss cost, and at which RTTs. Early partial data at 26 % showed
-the 90th percentile at 20 ms latency dropping **50.6 ms → 40.9 ms**, retransmission **rates
-unchanged** between arms (the intervention changes recovery *speed*, not loss incidence), and **no
-difference at 100/200 ms** where the round-trip term dominates the floor — all as theory predicts.
-
-**SAFETY / KILL SWITCH — not yet read.** Run 1 saw **zero** retransmissions at 0 % loss, so any
-spurious retransmission in the zero-loss cells means the lower floor is causing harm. The signal
-is `*_tcpi_dsack_dups`. **This has not been checked yet.** It is next action #1 (§7).
-
-**Can support:** nothing yet. Say "in flight" and describe what it will answer.
+**Can support:** that the harness can evaluate an intervention against a concurrent control with a
+pre-registration and a zero-count safety gate; that a handshake-scoped 8 ms floor is harmless on clean
+links **on this rig**; that it removes 38.4 % of this grid's excess handshake time; the two-timer
+mechanism; the placement fact above.
+**Cannot support:** that this is the project's novel optimisation (it is prior art in mechanism, and
+the author's own is unbuilt); that 8 ms is the right floor (never swept, `RESULTS-ARMS.md` §8.5); the
+effect at 20 or 100 ms individually (both CIs span zero, `RESULTS-ARMS.md` §8.1); anything about the **two-segment
+ClientHello** (hybrid at MTU 1500 only — the arms grid never crosses the boundary the baseline found);
+anything about application data after the handshake, or time-to-first-byte (the 1 s SYN timeout is
+untouched — `RESULTS-ARMS.md` §6.6).
 
 ### 3.4 Codenames (display labels only)
 
@@ -337,12 +415,14 @@ grid without saying so would invalidate the boundary result.
 ### Built and verified
 
 - [x] **Rust core** — one handshake per process, nanosecond timings, wire-byte counters,
-      `TCP_INFO`, and the recovery arm (`rto.rs`). 58 Rust tests + clippy `-D warnings` + fmt were
-      clean before the sweep started.
+      `TCP_INFO`, and the worked example's recovery arm (`rto.rs`). **58 Rust tests + clippy
+      `-D warnings` + `cargo fmt --check` clean** (last recorded before the arms sweep started; no
+      sweep is running now, so re-running them is allowed and is the cheapest way to confirm the tree).
 - [x] **Python orchestrator** — namespaces, veth, **MTU (1280–1500)**, netem, ping verification,
       per-trial capture, SQLite, resume, root re-exec.
-- [x] **878 Python tests passing** as of the last run before the sweep started.
-      **Do not re-run them now** — the sweep is a latency benchmark.
+- [x] **878 Python tests passing** as of the last run before the arms sweep started. **They may be
+      re-run now** (`.venv/bin/pytest -q`) — nothing is measuring. Re-run them before trusting any
+      edit, and *never* while a sweep is running.
 - [x] **THE SEGMENTATION VALIDITY GATE HAS BEEN EXECUTED AND PASSED.** `check-env --full`'s
       `_selftest_drop_granularity()` drove 1 MiB each way through a 5 %-per-direction link and
       measured first-pass sequence holes: **s2c 20 of 21 gaps single-segment, c2s 27 of 27**.
@@ -352,7 +432,7 @@ grid without saying so would invalidate the boundary result.
       been overwritten** (§3.2), so the 20/21 and 27/27 figures are now recorded rather than
       re-derivable. What *is* re-derivable from `cliff.db` is the guard read-back in all 50 blocks,
       zero oversized frames at every MTU, and a one-sided netem-counter residual. Re-run the gate with
-      its output redirected to a file — §7 action 7. **But do not write anywhere that the gate has
+      its output redirected to a file — §7 action 4. **But do not write anywhere that the gate has
       never been run: that was true of an earlier state of this project and is false now.**
 - [x] **ML-DSA-44 certificates** end to end (rcgen → rustls → webpki), depths 1–3, both profiles.
       Needs `rcgen` with `default-features=false, features=["aws_lc_rs","pem"]` — the default
@@ -362,13 +442,14 @@ grid without saying so would invalidate the boundary result.
       `PRAGMA user_version = 3`.
 - [x] **Smoke path** and the **live dashboard** (`pqbench watch`, read-only, `--demo`), QA'd across
       light/dark/narrow — `docs/qa/` (27 screenshots).
-- [x] **Four real bugs found and fixed**, all with evidence in `docs/IMPLEMENTATION-NOTES.md` (§8).
+- [x] **Four real bugs found and fixed**, all with evidence in `docs/IMPLEMENTATION-NOTES.md`, and summarised in §8 of this file.
 
 ### Built but UNVERIFIED
 
-- [ ] **The whole `rto_low` arm at scale** — verified on loopback and by per-trial read-back, but
-      the sweep that tests it is still running and its **safety check (`*_tcpi_dsack_dups` in the
-      0 %-loss cells) has never been read**. Until it is, `rto_low` is not known to be harmless.
+- [x] **The `rto_low` arm at scale (the worked example)** — 10,000 trials, 0 failures, floor proved by
+      per-trial read-back, and the **safety check has been read: zero on every counter in both arms**
+      across 900 measured clean-link handshakes per arm (§3.3). It is verified *as a demonstration*; it
+      is **not** the project's optimisation, and its floor value was never swept.
 - [ ] **`results.db`'s hand-migration.** It was migrated in place to schema v3 (backup:
       `results.db.bak`, still v2) and its columns match, but **its `UNIQUE` key was not migrated**:
       it still reads `(run_id, profile_id, kex_group, cert_profile, chain_depth, repetition_index)`
@@ -409,6 +490,11 @@ grid without saying so would invalidate the boundary result.
 
 ### Not built
 
+- **THE AUTHOR'S OWN OPTIMISATION — not designed, not built.** This is the competition's required
+  novelty and it is the author's work, deliberately not filled in by the `rto_low` arm. The
+  constraints it must meet are `docs/STRIPE-YOUNG-SCIENTIST.md` §7.1; the arm in `rto.rs` is
+  available to it as an **ablation / baseline to beat**, and `sweep-arms.yaml` as the template for a
+  pre-registered two-arm grid.
 - No HS-RTO policy proper (only the static `rto_low` ablation arm), no `probe1`/FLARE arm, no
   instrumentation-only phase.
 - No chain-depth sweep (`chain_depths: [1]` everywhere; `[1,2,3]` = 45,000 trials).
@@ -416,8 +502,8 @@ grid without saying so would invalidate the boundary result.
 - No Condor in any dataset (deliberate, §3.4). No 0/50/200 ms MTU cells. No CI, no release
   packaging. *(The second phase **is** now committed — `de57e00`, §2.)*
 - **No per-database pcap directory.** `runs/<run_id>/pcaps/` collides across databases and has already
-  destroyed one dataset's captures (§3.2). §7 action 3.
-- **No boundary figure**, and no figures at all for any real run (§7 actions 5–6).
+  destroyed one dataset's captures (§3.2). §7 action 2.
+- **No boundary figure**, and no figures at all for any real run (§7 action 3).
 
 ---
 
@@ -442,7 +528,7 @@ first flight grows from 2 to 6 wire data frames. **The key-exchange arm of run 1
 (+0.56 pp z=0.81 hybrid, +0.67 pp z=0.97 pure): directionally consistent with theory but inside a
 harness whose s2c sensitivity was halved. Median handshake time is identical across all three key
 exchanges at every latency and loss (max spread 0.099 ms), and there are **zero** retransmissions
-at 0 % loss anywhere. → `docs/RESULTS-RUN-1.md` (929 lines, every number re-derived with a
+at 0 % loss anywhere. → `docs/RESULTS-RUN-1.md` (943 lines, every number re-derived with a
 provenance tag; its §6.4 lists the six places the original brief disagreed with the database — the
 database won all six).
 
@@ -457,9 +543,31 @@ from FPGA-accelerator literature. The high-concurrency claim measures at **~2.3 
 **Most of the frightening popular numbers about congestion windows and throughput belong to ML-DSA
 (FIPS 204, the signature), not ML-KEM (FIPS 203).**
 
+**The worked example (`results-arms.db`) — a fact about the instrument, not a finding about
+post-quantum TLS** (→ `docs/RESULTS-ARMS.md`, §3.3 above). Lowering the retransmission-timeout floor to
+8 ms for the duration of the handshake removes **38.4 %** of this grid's excess handshake time
+(27.59 → 16.99 ms, CI [5.2, 16.0]), changes no median, changes no retransmission rate, and produces
+**zero** spurious retransmissions on clean links in either arm. It also refuted two of its own
+pre-registered claims (the floor stops binding on the RTO at exactly 100 ms; the high-latency gain is
+the tail-loss probe's). **Quote this as "the harness can referee an intervention", never as the
+project's optimisation** — the mechanism is prior art and the author's own optimisation is still to be
+designed (§6).
+
 ---
 
 ## 6. The competition framing, and where the argument lives
+
+> ### The split, stated once more because every write-up has to respect it
+>
+> | | What it is | Where it lives | May it be called the contribution? |
+> |---|---|---|---|
+> | **Baseline** | the harness + run 1 + the cliff experiment: a threshold rather than a slope, one segment on the client's first flight, a 224–304 ms timer, a classical placebo | `docs/RESULTS-CLIFF.md`, `docs/RESULTS-RUN-1.md`, argued in `docs/STRIPE-YOUNG-SCIENTIST.md` §1–§3 | **Yes — this is the foundation and the headline**, with the honest note that the measurement layer is partly replication |
+> | **Worked example** | the `base` vs `rto_low` arms run | `docs/RESULTS-ARMS.md`, bounded to §4 of the entry | **No.** It is proof the rig can referee an intervention. Prior art in mechanism |
+> | **The author's optimisation** | not designed, not built | constraints in `docs/STRIPE-YOUNG-SCIENTIST.md` §7.1 | **It will be — and it is the author's own design work.** Do not pre-empt it |
+>
+> The user's instruction on this project is explicit: **the baseline stands alone as the foundation,
+> and the optimisation is theirs to design.** A document that blurs the three rows is wrong even if
+> every number in it is right.
 
 **The brief requires a new algorithm or a substantial, novel improvement. A measurement study does
 not qualify — and the measurement result is already published.** Paquin, Stebila & Tamvada
@@ -507,26 +615,29 @@ proposal, §2.3 prior art, §3 the backup and its switch trigger, §5.2 the take
 ## 7. NEXT ACTIONS, in order
 
 Every command runs from `/home/heliosfr/pqbench`. `sudo` needs an **interactive TTY** (§8). Open
-every database read-only unless you are the sweep.
+every database read-only unless you are the sweep. **No sweep is running**, so the CPU-heavy steps are
+allowed — check `list-runs` first anyway.
+
+**Actions 1–2 of the previous revision of this file are DONE:** the arms kill switch was read (zero on
+every counter, both arms) and the run finished at 10,000 trials with `docs/RESULTS-ARMS.md` written.
 
 | # | Do this | Unblocks |
 |---|---|---|
-| **1** | **Read the arms kill switch, as soon as the sweep has 0 %-loss cells.** `.venv/bin/python -c "import sqlite3;c=sqlite3.connect('file:results-arms.db?mode=ro',uri=True);print(c.execute(\"select recovery_arm,count(*),sum(coalesce(client_tcpi_dsack_dups,0)+coalesce(server_tcpi_dsack_dups,0)),sum(client_tcpi_total_retrans+server_tcpi_total_retrans) from trials where run_id=1 and is_warmup=0 and loss_pct=0 group by 1\").fetchall())"` | **The experiment's safety verdict.** Run 1 saw zero retransmissions at 0 % loss; any DSACK/retransmission in `rto_low`'s zero-loss cells means the 8 ms floor is causing harm and the arm must be reported as unsafe. Nothing below matters if this fails. |
-| **2** | Wait for the sweep, then `.venv/bin/python -m pqbench list-runs --db results-arms.db` and confirm `status=finished`, 10,000 measured trials, all 25 blocks `ok`, and `segmentation_guard=one_segment_per_skb/v1` in `runs.notes` | The optimisation result becomes citable. Do not analyse a `running` run as if it were complete. |
-| **3** | **Before any further sweep: make the pcap directory unique per database** (`--pcap-dir` exists; better, derive it from the DB stem in `sweep.py`) **and refuse to start a sweep into a non-empty capture directory** | Stops the next sweep destroying the arms run's captures the way the arms run destroyed `cliff.db`'s (§3.2). This is the one *code* fix that is urgent, and it is small. |
-| **4** | `.venv/bin/python -m pqbench analyse --run-id 1 --db results-arms.db --out figures/arms/ --arms`, then write **`docs/RESULTS-ARMS.md`** in the structure of `docs/RESULTS-CLIFF.md` (safety cells first, whatever they say) | `fig6_recovery_arms` + tidy CSVs: the base-vs-`rto_low` comparison, which is the entry's headline figure. `docs/STRIPE-YOUNG-SCIENTIST.md` §4.5 forward-references that exact filename. |
-| **5** | `.venv/bin/python -m pqbench analyse --run-id 1 --db cliff.db --out figures/cliff/` and `--run-id 1 --db results.db --out figures/run1/` | **No real run has ever had its figures rendered.** The five standard figures for the boundary dataset and for run 1. |
-| **6** | Add a boundary figure to `plots.py` from `BoundaryQueries` (the split-state step plot and the per-arm MTU walk) | The write-up landed (`docs/RESULTS-CLIFF.md`) but the strongest, least-claimed result still has **no figure at all**. |
-| **7** | `sudo .venv/bin/python -m pqbench check-env --full 2>&1 \| tee docs/qa/check-env-full.log` | The gate passed but left no artefact, and the captures it measured are gone (§3.2). A reviewer will ask; "we ran it and it printed 20/21 and 27/27" is weaker than a log. |
-| **8** | `.venv/bin/python -m pqbench sweep --config sweep.yaml --db results-run2.db` (≈3 h, needs a TTY for sudo), **or** resume the aborted post-fix run: `.venv/bin/python -m pqbench sweep --config sweep.yaml --db results.db --resume 2 --allow-env-drift` | **The post-fix full grid.** This is the only thing that can settle run 1's unresolved key-exchange arm at 1-MSS resolution. Prefer a **new DB file** — `results.db` carries the v2 `UNIQUE` key (§4) and should stay frozen as the pre-fix baseline. The resume needs `--allow-env-drift`: the binary was rebuilt at 14:25, after run 2 started at 12:13. |
-| 8a | in a second shell, as your normal user: `.venv/bin/python -m pqbench watch --db results-run2.db` → `http://127.0.0.1:8787` | watch a 3 h run without tailing 15,000 log lines |
-| **9** | Re-derive §5's headline numbers on post-fix data; add **`docs/RESULTS-RUN-2.md`** (a *different* document from `RESULTS-ARMS.md`) | Closes the one open scientific question in the measurement work. |
-| ~~10~~ | ~~Commit the staged second phase~~ — **DONE**, as `de57e00` (48 files, +6,977/−548), 2026-09-21 19:39. What remains is the caveat in §2: `runs.git_commit` on the arms run still records `7f2e4e2`, which predates `rto.rs`. Record that in `docs/RESULTS-ARMS.md` | reproducibility |
-| 11 | Optional: `rm -rf runs/2/pcaps` (37 MB) once analysed. **`runs/1/pcaps` is now the arms run's captures, not run 1's or cliff's** (§3.2) — check what you are deleting | disk; every number is already in the DB |
+| **1** | **DONE 2026-09-21, after the macOS platform split.** `export PATH="$HOME/.cargo/bin:$PATH"; cd pqbench-core && cargo build --release && cargo test --release && cargo clippy --all-targets -- -D warnings && cargo fmt --check`, then `.venv/bin/pytest -o addopts="" -q -p no:cacheprovider tests/`. Measured: **46 + 12 = 58 Rust tests passed, 0 failed** (`pqbench_core` unit 46, `tests/loopback.rs` 12), **878 Python passed in 57.50 s**, clippy silent, `cargo fmt --check` exit 0. Re-run it after any change | Confirmed rather than remembered — and confirmed *after* `tcpinfo.rs`/`rto.rs` were `cfg`-split for Darwin, which is when it mattered most. |
+| **2** | **Before any further sweep: make the pcap directory unique per database** (`--pcap-dir` exists; better, derive it from the DB stem in `sweep.py`) **and refuse to start a sweep into a non-empty capture directory** | Stops the next sweep destroying the arms run's captures the way the arms run destroyed `cliff.db`'s (§3.2). The arms captures are archived at `~/pqbench-archive/run-arms-pcaps.tar.gz` and are the only way to settle `RESULTS-ARMS.md` §8.7. This is the one *code* fix that is urgent, and it is small. |
+| **3** | **Render the figures that do not exist.** `.venv/bin/python -m pqbench analyse --run-id 1 --db cliff.db --out figures/cliff/`; `--db results.db --out figures/run1/`; `--db results-arms.db --out figures/arms/ --arms`; then add a **boundary figure** to `plots.py` from `BoundaryQueries` (the split-state step plot and the per-arm MTU walk) | **The baseline's strongest result currently has no figure at all**, and no real run has had its five standard figures rendered. This is the cheapest credibility left on the table. |
+| **4** | `sudo .venv/bin/python -m pqbench check-env --full 2>&1 \| tee docs/qa/check-env-full.log` | The segmentation gate passed but left no artefact, and the captures it measured are gone (§3.2). A reviewer will ask; "we ran it and it printed 20/21 and 27/27" is weaker than a log. |
+| **5** | **The post-fix full grid.** `.venv/bin/python -m pqbench sweep --config sweep.yaml --db results-run2.db` (≈3 h, needs a TTY for sudo), then re-derive §5's headline numbers and write **`docs/RESULTS-RUN-2.md`** | The only thing that can turn run 1's key-exchange result from **NOT RESOLVED** into resolved either way. Prefer a **new DB file**: `results.db` carries the v2 `UNIQUE` key (§4) and should stay frozen as the pre-fix baseline. (Alternative: resume the aborted `run_id 2` with `--resume 2 --allow-env-drift`.) |
+| 5a | in a second shell, as your normal user: `.venv/bin/python -m pqbench watch --db results-run2.db` → `http://127.0.0.1:8787` | watch a 3 h run without tailing 15,000 log lines |
+| **6** | **A padded browser-size ClientHello arm** (~1,700–2,100 B) over the same MTU sweep | The baseline's biggest transferability gap: this rig's ClientHellos (220/1372/1404 B) never split at MTU 1500 while Chrome's population does. It converts "the mechanism should apply to Chrome" into a measurement, and it is what connects this project to Google's 4 %. `STRIPE-YOUNG-SCIENTIST.md` §6 limitation 3, §7 row 1. |
+| **7** | **THE AUTHOR'S OPTIMISATION — design it.** Start with **`docs/ADDING-AN-OPTIMISATION.md`** (the operational recipe: plumbing, pre-registration, kill switch, the traps that produced wrong answers here), then `docs/STRIPE-YOUNG-SCIENTIST.md` §7.1 (the constraints), §5.1 (the prior art it must survive), `RESULTS-CLIFF.md` §7 (what the baseline hands forward). Then: write the pre-registration into a `sweep-*.yaml` header **before** running anything, copy `sweep-arms.yaml`'s interleaved two-arm shape, keep a zero-loss safety cell at every RTT, and install anything timer-side **before the SYN** (§3.3) | **This is the competition entry's required novelty, and it is the author's own work.** The rig can referee a candidate in ~2 h of sweep plus analysis. Do not substitute the `rto_low` arm for it — use that arm as an ablation or a baseline to beat. |
+| **8** | Optional, and needed by *any* timer-side optimisation: **a post-handshake arm** (e.g. 64 kB server → client after the handshake, reporting time-to-last-byte per arm) | Converts the one safety claim that is still an argument into a measurement. The harness closes the connection at handshake completion, so it structurally cannot see congestion-state damage to application data. |
+| 9 | Optional housekeeping: `rm -rf runs/2/pcaps` (37 MB) once analysed. **`runs/1/pcaps` now holds the *arms* run's captures** (§3.2) and they are the only copy outside `~/pqbench-archive/` — check what you are deleting | disk; every number is already in the DB |
 
 On a fresh machine, before any of the above: `README.md` §1 (apt packages, rustup **inside** WSL2,
-the venv), §1.1 (the netem kernel gate — **if it fails, nothing in this project works**), then
-`make build-core && make certs && pqbench check-env`, then `pqbench smoke`.
+the venv) or `docs/SETUP-WSL.md`, §1.1 (the netem kernel gate — **if it fails, nothing in this project
+works**), then `make build-core && make certs && pqbench check-env`, then `pqbench smoke`. **On a Mac:
+§10 of this file, then `docs/SETUP-MACOS.md`.**
 
 ---
 
@@ -558,7 +669,7 @@ the venv), §1.1 (the netem kernel gate — **if it fails, nothing in this proje
 | **`wsl --shutdown` wipes `/run/netns`** | Setup is idempotent (stale `ns_client`/`ns_server` and veths are deleted first). After a hard kill: `sudo ip netns del ns_client; sudo ip netns del ns_server`. It also changes the WSL2 IP, so re-run `scripts/wsl-expose.ps1`. | README §5, §9 |
 | **Root-owned outputs** | Normal exits `chown` everything back. After a hard kill: `sudo chown $USER:$USER results.db`. `journal_mode=DELETE`, so no root-owned `-wal`/`-shm` linger. | README §5 |
 | **`--resume` re-validates the environment** | A `make build-core`, a WSL update or a different checkout makes resume refuse with exit 2. `--allow-env-drift` continues and records the difference in `runs.notes`. **Relevant now:** the binary was rebuilt at 14:25, so resuming `run_id 2` (started 12:13) will need that flag. | DESIGN §13.12, README §3.1 |
-| **Linux-only, and the core does not compile on macOS** | `tcpinfo.rs` is headed "Linux-only" but carries **no `#[cfg(target_os)]` guard** and uses `libc::tcp_info` / `SOL_TCP` / `TCP_INFO`, none of which exist on Apple targets in the pinned `libc 0.2.189`. Darwin's `tcp_connection_info` has no `tcpi_total_retrans` either, so the authoritative counter is unobtainable there in principle. | SETUP-MACOS §1 |
+| **The core builds on macOS, but macOS can never produce a dataset row** | `tcpinfo.rs` is now `cfg`-gated per platform and every field is an `Option`; on Apple only `snd_mss` is mapped, and `rto_low` refuses to run off Linux. Darwin has **no retransmitted-segment counter**, so `tcpi_total_retrans` — this project's authoritative loss measurement — is unobtainable there in principle. A Mac row is recognisable by `total_retrans: null`, and two of the 58 Rust tests cannot pass there (56 of 58 expected). | `MOVING-TO-MAC.md` §1.1, `SETUP-MACOS.md` §1, DESIGN §13.4 |
 | **This Ubuntu's `python3` has no `ensurepip`** | The venv was made with `--without-pip` and pip bootstrapped from `get-pip.py`. | DEPENDENCIES.md |
 
 ---
@@ -586,21 +697,185 @@ the venv), §1.1 (the netem kernel gate — **if it fails, nothing in this proje
 
 ---
 
+## 10. Moving this to a Mac — the handover checklist
+
+> **Three documents, three jobs.** **`docs/MOVING-TO-MAC.md`** is the **route**: day one, in order,
+> including how to reach *this* Linux box from the Mac over Tailscale and the current state of the
+> macOS build. **`docs/SETUP-MACOS.md`** is the **platform reference**: what runs natively, the
+> per-option trade-offs, the register of unverified claims. **This section** is the **handover
+> checklist**: what travels in the clone, what you must copy off this machine before you stop using
+> it, and the comparability rule. Where this section and `MOVING-TO-MAC.md` disagree about a
+> *procedure*, that document wins — it was written against the Mac.
+
+**The short version: a Mac is a first-class analysis, documentation and design machine, and a
+zero-class measurement machine.** macOS has no network namespaces, no `veth` and no `netem`.
+Everything downstream of the SQLite database works natively; everything upstream of it needs a Linux
+kernel you control. The core now *builds* on Darwin (§10.4) — which changes what you can develop and
+test, and changes nothing about where a dataset may come from.
+
+### 10.1 What travels in the clone, and what does not
+
+The repository is `h1kv/pqbench` (private), **three commits on `main`, all pushed**. `git clone` gives
+you every source file and every document. It does **not** give you these, because `.gitignore` excludes
+them — know which ones you actually need:
+
+| Not in the clone | Get it by | Do you need it? |
+|---|---|---|
+| `results.db`, `cliff.db`, `results-arms.db` | `gunzip` the shipped archives in `data/` (§10.3) | **Yes** — and they ship, so this is a one-liner each |
+| `runs/*/pcaps/` (packet captures) | not shipped; the arms run's are archived **only on the reference machine** at `~/pqbench-archive/run-arms-pcaps.tar.gz` (94 MB) | Only for packet-level work (`RESULTS-ARMS.md` §8.7). **Copy that tarball off the WSL2 machine before you stop using it** — it is the one irreplaceable artefact outside the databases |
+| `fixtures/certs/` | `pqbench generate-certs` — which needs the built core binary | Only to run trials or the 5 binary-dependent tests |
+| `.venv/`, `target/` | rebuild (§10.2) | Yes |
+| `figures/` | `pqbench analyse` (§7 action 3) | They have never been rendered for a real run anyway |
+| `smoke.db`, `*.calibration.json` | `make smoke` (needs root, so: not on a Mac) | No |
+
+**If you keep this box reachable** — `docs/MOVING-TO-MAC.md` §2 sets it up as a remote measurement
+box over Tailscale, which is the recommended arrangement — then nothing has to be copied at all and you
+keep the only environment that can produce a dataset. **Do the copy anyway**, because the captures are
+the one thing no clone and no re-run can recover.
+
+**Before you stop relying on the WSL2 machine, do these four things:** (1) confirm `git status` is clean and
+`git log origin/main..HEAD` is empty; (2) copy `~/pqbench-archive/run-arms-pcaps.tar.gz` somewhere
+durable; (3) note the reference environment's identity, because no Mac-produced dataset is comparable
+with these (§10.5) — Ubuntu 26.04, kernel `6.18.33.2-microsoft-standard-WSL2`, i9-13900F,
+Python 3.14.4, rustc/cargo 1.98.1, rustls 0.23.45, aws-lc-rs 1.18.1; (4) re-read §8's trap table once,
+because half of it is about this machine's quirks and you will lose the context.
+
+### 10.2 Mac setup, from nothing
+
+**The full route, with the remote-measurement setup, is `docs/MOVING-TO-MAC.md` §2.** The minimum to
+have a working analysis and development machine is:
+
+```bash
+# 1. toolchain (only needed if you intend to try building the Rust core at all -- see 10.4)
+xcode-select --install
+brew install cmake pkg-config
+
+# 2. Rust, via rustup (same as on Linux)
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+
+# 3. the repo and the Python environment. Homebrew prefix is /usr/local on Intel Macs.
+git clone https://github.com/h1kv/pqbench.git ~/pqbench && cd ~/pqbench
+make venv SYS_PYTHON=/opt/homebrew/bin/python3.13
+#   == /opt/homebrew/bin/python3.13 -m venv .venv && .venv/bin/python -m pip install -e '.[test]'
+#   macOS Pythons have a working ensurepip, so the get-pip.py bootstrap that WSL2 needs is not needed.
+
+# 4. what should work immediately
+.venv/bin/pytest -q                      # all but 5 tests; the 5 need the binary + certs
+.venv/bin/python -m pqbench check-env --no-loopback   # useful inventory; EXITS 1 on a Mac, expected
+.venv/bin/python -m pqbench sweep --dry-run --config sweep.yaml   # plans a grid, runs nothing
+.venv/bin/python -m pqbench watch --demo # the dashboard against synthetic data
+```
+
+`requires-python >= 3.11`; the reference machine runs 3.14.4 and `docs/SETUP-MACOS.md` §2 uses
+Homebrew 3.13 — either is fine. `docs/DEPENDENCIES.md` pins every apt/cargo/pip version that was
+verified on the reference machine; the Python and Rust halves are portable, the apt half is not.
+
+### 10.3 The datasets, which is the point of having it on a Mac at all
+
+```bash
+gunzip -k data/run1-results.db.gz  && mv data/run1-results.db  results.db        # baseline, PRE-FIX
+gunzip -k data/cliff-results.db.gz && mv data/cliff-results.db cliff.db         # baseline, post-fix
+gunzip -k data/arms-results.db.gz  && mv data/arms-results.db  results-arms.db  # WORKED EXAMPLE
+.venv/bin/python -m pqbench list-runs --db cliff.db
+.venv/bin/python -m pqbench analyse --run-id 1 --db cliff.db --out figures/cliff
+```
+
+Same rules as everywhere: open read-only (`file:cliff.db?mode=ro`), filter by `run_id`, exclude
+`is_warmup = 1`, and **never pool pre-fix with post-fix** (§3.1, and §9's conventions, item 7). The shipped `results.db`
+archive contains only `run_id 1`; the reference machine's copy also has the aborted `run_id 2`.
+
+### 10.4 What a Mac can and cannot do, stated plainly
+
+1. **The core builds on macOS now — and a Mac still cannot produce a dataset row.** `tcpinfo.rs` was
+   `cfg`-gated into per-platform modules for this handover (Linux `TCP_INFO`; Apple
+   `TCP_CONNECTION_INFO`; nothing elsewhere), every `TcpInfoSummary` field became `Option`, and on
+   Apple **exactly one** field is mapped (`snd_mss`). `rto.rs` gained
+   `RTO_MIN_US_SUPPORTED = cfg!(target_os = "linux")`, so the `rto_low` arm **refuses to run** off
+   Linux instead of silently running at the kernel default. **The authoritative retransmission
+   counter — `tcpi_total_retrans`, which every loss result in this project rests on (DESIGN
+   §13.4) — does not exist on Darwin at all**, so a Mac build is for functional testing and
+   development only, and a row from one is recognisable by `total_retrans: null`. Details and the
+   field-by-field refusals: `docs/MOVING-TO-MAC.md` §1.1, and `docs/SETUP-MACOS.md` §0–§1 for the
+   per-capability table (both were updated for this change; `MOVING-TO-MAC.md` §1.1 is authoritative on
+   build status). Two of the 58 Rust tests concern the Linux RTO floor and cannot pass on Darwin:
+   expect **56 of 58** there.
+2. **No sweep, ever, natively.** `ip netns`, `veth`, `tc netem`, `ethtool -K`, `sysctl net.ipv4.*` and
+   namespaced `tcpdump` have no macOS equivalents; `pf`/`dummynet` is a different mechanism in a
+   different place in the stack with no per-namespace drop counters and no `gso_max_segs` clamp — and
+   that clamp is exactly what the segmentation validity gate depends on (§8, DESIGN §13.31).
+
+**To measure from a Mac, the recommended arrangement is to keep *this* WSL2 box as a remote
+measurement box over Tailscale — `docs/MOVING-TO-MAC.md` §2, which is written step by step — and to fall
+back on the options in `docs/SETUP-MACOS.md` §5 otherwise (a native-arch Ubuntu VM under Lima being the
+lightest local choice, Docker/Podman the weakest). Whichever you choose, run the **SPEC §1.1 netem
+kernel gate first**
+(`pqbench check-env`), because if it fails nothing in this project works, and read §4 of that document
+on timing fidelity under a hypervisor before you trust a number.
+
+### 10.5 The comparability rule, which matters more than the setup
+
+**A dataset produced on a Mac VM is not comparable with anything in `data/`, and a dataset produced
+on a Mac *natively* is not a dataset at all** (§10.4: `total_retrans` is `null` there). Different CPU,
+different kernel, different virtualisation, different clock. `docs/SETUP-MACOS.md` §8 is the full
+argument. Practical consequences: a new sweep elsewhere is a **new baseline**, not an extension of
+run 1; and any arm comparison must be **internal to that run** — which the harness already forces, by
+interleaving arms inside every netem block (§3.3). That design decision is what makes the project
+portable at all: **the control travels with the experiment.**
+
+---
+
+## 11. Final handoff — the one screen to re-read before writing anything
+
+1. **The baseline is the project, and it is finished.** Post-quantum key exchange has a **threshold,
+   not a slope**: nothing until the ClientHello crosses one segment, then **+3.43 pp** of
+   retransmitting handshakes against a flat classical placebo (DiD **+4.18 pp**), because the
+   ClientHello is the only flight that cannot fast-retransmit and therefore pays a **224–304 ms
+   timer**. Crossing points **MTU 1456** (hybrid) and **1424** (pure ML-KEM). → §3.2,
+   `docs/RESULTS-CLIFF.md`.
+2. **The certificate result is run 1's, and run 1 is PRE-FIX.** +3.24 pp, z = 5.75 survives; run 1's
+   **key exchange is NOT RESOLVED, never "no effect"**. → §3.1.
+3. **Compute is not the story** — ML-KEM-768's arithmetic is *cheaper* than X25519's. → §5,
+   `docs/MLKEM768-BOTTLENECKS.md`.
+4. **The arms run is a worked example**: −38.4 % of excess handshake time, kill switch clean, two of
+   its own pre-registered claims refuted. **It is evidence about the instrument, not the project's
+   optimisation.** → §3.3, `docs/RESULTS-ARMS.md`.
+5. **The author's optimisation is unbuilt and is the entry's required novelty.** Nothing may stand in
+   for it. → §6, `docs/ADDING-AN-OPTIMISATION.md`, `docs/STRIPE-YOUNG-SCIENTIST.md` §7.1.
+6. **The honesty load-bearing items:** run 1 is pre-fix (§3.1); the validity gate passed but left no
+   log (§4); `cliff.db`'s captures are gone and `pcap_path` lies across databases (§3.2); the
+   ClientHello here is minimal, not browser-realistic, so the boundary result is a **lower bound**
+   (§8); the measurement layer is partly replication (§6).
+7. **Next three things to do:** confirm the tree is green, make the pcap directory per-database, render
+   the figures. Then the post-fix grid re-run, then the author's optimisation. → §7.
+8. **On a Mac:** §10, then `docs/SETUP-MACOS.md`. Analysis and design: yes. Measurement: no.
+
+---
+
 ## Appendix: what this handoff could not verify
 
-- **The arms sweep's results** are deliberately not reported: it was `running` while this was
-  written (7,904 of ~11,000). Every number in §3.3 is either theory, a loopback measurement, or
-  early partial data at 26 % explicitly labelled as such.
-- **The safety/kill-switch read has not been done** (§7 action 1). `rto_low` is not yet known to be
-  harmless.
+- **The arms run's results are now reported** (§3.3) and re-derived with their queries in
+  `docs/RESULTS-ARMS.md`; the earlier partial figures in previous revisions of this file (the 26 %
+  sanity check) are superseded by the finished numbers. What that document itself cannot verify is the
+  **tail-loss-probe channel**, which is an inference rather than a packet-level measurement
+  (`RESULTS-ARMS.md` §8.7) — settling it needs the archived captures at
+  `~/pqbench-archive/run-arms-pcaps.tar.gz`.
+- **The safety/kill-switch read has been done and it passed**: zero on every counter, both arms, 900
+  measured clean-link handshakes per arm. What it cannot cover is application data after the
+  handshake, which this harness structurally cannot observe (§7 action 8).
+- **The author's own optimisation does not exist**, so nothing in this file verifies anything about it.
+  Every framing statement here is about keeping that hole visible rather than filling it (§6).
 - **The validity gate's console output was not saved, and its captures are gone.** The pass is
   recorded here (s2c 20/21, c2s 27/27) and corroborated in-DB by the guard read-back in all 50
   blocks, zero oversized frames at every MTU, a one-sided netem-counter residual, and the post-fix
   tag in `runs.notes` — but there is no log file and the pcaps it measured have been overwritten
   (§3.2). Action 7 fixes the log; nothing can now recover the captures.
-- **Test counts were not re-run** (the sweep forbids it): 878 Python tests and 58 Rust tests are
-  the last recorded passing counts. Statically there are 742 Python test functions (parametrize
-  expands them) and exactly 58 `#[test]` attributes — consistent.
+- **Test counts HAVE now been re-run** (2026-09-21, on the free machine, after the macOS platform
+  split landed): **58 Rust** (46 unit + 12 loopback) and **878 Python** passing, `cargo clippy
+  --all-targets -- -D warnings` silent, `cargo fmt --check` clean. Statically there are 742 Python test
+  functions (parametrize expands them) and **59** `#[test]` attributes, of which **58** compile on Linux
+  (one is `#[cfg(not(target_os = "linux"))]`) and **52** on macOS (seven are `#[cfg(target_os =
+  "linux")]`) — consistent with both counts. §7 action 1 is
+  closed; nothing else in this appendix is affected.
 - **The `cliff.db` statistics in §3.2 have since been re-derived** — in `docs/RESULTS-CLIFF.md`, from
   the database, with every query printed. The split-state figures (51/600 = 8.500 %, 167/1400 =
   11.929 %, +3.429 pp, CI ±2.796; classical control 17/200 vs 62/800, −0.750 pp; DiD +4.179 pp), the

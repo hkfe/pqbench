@@ -1,11 +1,29 @@
 # SETUP-MACOS.md — working on `pqbench` from a Mac
 
-**What this is:** an honest account of what `pqbench` can and cannot do on macOS — including one
-hard compile blocker in the Rust core — plus four concrete ways to get a real sweep run from a Mac
-and a recommendation between them.
-**Who it is for:** anyone whose main machine is a Mac, and anyone deciding where to run the
-corrected post-fix sweep. (Reference environment: `docs/SETUP-WSL.md`. Project state:
-`docs/HANDOFF.md`.)
+**What this is:** the macOS *reference* — an honest account of what `pqbench` can and cannot do on
+macOS, what the Rust core's platform split costs you there, and five concrete ways to get a real
+sweep run from a Mac with a recommendation between them.
+**Who it is for:** anyone whose main machine is a Mac, and anyone deciding where to run the next
+sweep. (Reference environment: `docs/SETUP-WSL.md`. Project state: `docs/HANDOFF.md` — and
+**`docs/HANDOFF.md` §10 is the migration checklist this document backs up**: what travels in the
+clone, what does not, and what to verify on arrival.)
+
+> ### Where this document sits
+>
+> **Route vs reference. Sitting down at a Mac for the first time? Read `docs/MOVING-TO-MAC.md` first
+> and come back here for detail.** That document is the *route*: day one, in order — the recommended
+> setup with exact commands (the existing Windows/WSL2 box kept as a remote measurement box over
+> Tailscale), a first-day checklist, the edit-on-Mac / run-on-Linux workflow, and what to do first on
+> the measurement box. **This** document is the
+> *reference*: what runs natively, why the measurement path is Linux-only, the per-option trade-offs,
+> and the register of unverified claims. `docs/HANDOFF.md` §10 is the *handover checklist*: what travels
+> in the clone, what must be copied off the old machine, and the comparability rule.
+>
+> **What you are picking up.** The **baseline** — the harness plus the run-1 and cliff datasets — is the
+> finished foundation and the project's headline. The `base` vs `rto_low` arms run is a **worked
+> example** proving the rig can referee an intervention. **The optimisation the competition asks for is
+> still to be designed by the author**, and a Mac is a perfectly good machine for that design work.
+> `docs/HANDOFF.md` §6 has the table; `docs/ADDING-AN-OPTIMISATION.md` is the recipe.
 
 > **The measurement path does not run on macOS, and no amount of setup will change that.**
 > `pqbench` measures packet-level TLS behaviour by putting two Linux network namespaces on
@@ -18,11 +36,13 @@ corrected post-fix sweep. (Reference environment: `docs/SETUP-WSL.md`. Project s
 > A Mac is a perfectly good machine for **developing** `pqbench`, **reading** its results and
 > **driving** a sweep that runs elsewhere. It is not a machine that can produce a dataset.
 
-This document says exactly what works natively, what does not, what would have to change to make
-the native part build at all (one real blocker, in the Rust core), and four concrete ways to get
-the real sweep run from a Mac — with the timing-fidelity consequences of each stated up front.
+This document says exactly what works natively, what does not, what the Rust core's platform split
+does and does not give you on macOS (§1 — including the one field Darwin cannot supply and what that
+forbids), and five concrete ways to get the real sweep run from a Mac, with the timing-fidelity
+consequences of each stated up front.
 
-Companions: `docs/SETUP-WSL.md` (the reference environment, which is what run #1 was produced on),
+Companions: `docs/MOVING-TO-MAC.md` (the route, and the recommended remote-box setup),
+`docs/SETUP-WSL.md` (the reference environment, which is what every dataset was produced on),
 `docs/HANDOFF.md`, `docs/SPEC.md` §1 (the environment mandate), `docs/DESIGN.md`,
 `docs/IMPLEMENTATION-NOTES.md`.
 
@@ -31,11 +51,11 @@ Companions: `docs/SETUP-WSL.md` (the reference environment, which is what run #1
 ## Table of contents
 
 - [0. What works natively / what does not](#0-what-works-natively--what-does-not)
-- [1. The one native blocker: the Rust core does not compile on macOS](#1-the-one-native-blocker-the-rust-core-does-not-compile-on-macos)
+- [1. The Rust core on macOS: it builds, and it cannot count retransmissions](#1-the-rust-core-on-macos-it-builds-and-it-cannot-count-retransmissions)
 - [2. Native macOS setup (analysis, dashboard, tests)](#2-native-macos-setup-analysis-dashboard-tests)
 - [3. Why the measurement path is Linux-only, line by line](#3-why-the-measurement-path-is-linux-only-line-by-line)
 - [4. Timing fidelity under a hypervisor — read before choosing an option](#4-timing-fidelity-under-a-hypervisor--read-before-choosing-an-option)
-- [5. Four ways to run the real sweep from a Mac](#5-four-ways-to-run-the-real-sweep-from-a-mac)
+- [5. Five ways to run the real sweep from a Mac](#5-five-ways-to-run-the-real-sweep-from-a-mac)
 - [6. Recommendation](#6-recommendation)
 - [7. Apple Silicon specifics](#7-apple-silicon-specifics)
 - [8. Comparability with run #1](#8-comparability-with-run-1)
@@ -45,21 +65,21 @@ Companions: `docs/SETUP-WSL.md` (the reference environment, which is what run #1
 
 ## 0. What works natively / what does not
 
-"Natively" means: on macOS, no VM, no container. The middle column assumes the one-file patch of
-§1 has been applied — **without it nothing that needs the Rust binary works at all, because the
-binary does not compile.**
+"Natively" means: on macOS, no VM, no container. The middle column assumes the platform split of §1
+is in place — it landed for this handoff, so unlike earlier versions of this document the Rust core is
+expected to *build* on a Mac. **Verify that by building; §9 row 1 says why.**
 
 | Capability | Natively on macOS | Notes |
 |---|---|---|
 | `git clone`, editing, reading the docs | **Yes** | Nothing in the repo is path-sensitive to Linux. |
-| `cargo build --release` of `pqbench-core` | **No, as shipped** — yes after the §1 patch (untested) | `src/tcpinfo.rs` uses `libc::SOL_TCP`, `libc::TCP_INFO` and `libc::tcp_info`, none of which exist on Apple targets. Hard compile error, not a runtime one. See §1. |
-| `pqbench-core list-groups` | Yes, after §1 | Pure crypto-provider introspection; no sockets, no kernel features. |
-| `pqbench-core gen-certs` / `pqbench generate-certs` | Yes, after §1 | `rcgen` + `aws-lc-rs`; ECDSA P-256 and ML-DSA-44 are provider features, not OS features. |
-| `pqbench-core server` / `client` over `127.0.0.1` | Yes, after §1 | With `read_tcp_info` stubbed out, `TrialResult.tcp_info` is `null`. Two Rust tests assert it is an object — see §1.3. |
-| `cargo test --release` (35 unit + 10 loopback) | Partly, after §1 | `src/tcpinfo.rs`'s own tests and `tests/loopback.rs:172` assert real `TCP_INFO`. Must be `cfg`-gated. |
-| `cargo clippy`, `cargo fmt --check` | Yes, after §1 | `clippy` needs the crate to type-check, so it is blocked by the same issue. |
+| `cargo build --release` of `pqbench-core` | **Yes** — verify by building | `src/tcpinfo.rs` is `cfg`-split into Linux / Apple / fallback `platform` modules; `src/rto.rs` carries `RTO_MIN_US_SUPPORTED = cfg!(target_os = "linux")`. §1. One residual risk is named in §1.4. |
+| `pqbench-core list-groups` | **Yes** | Pure crypto-provider introspection; no sockets, no kernel features. |
+| `pqbench-core gen-certs` / `pqbench generate-certs` | **Yes** | `rcgen` + `aws-lc-rs`; ECDSA P-256 and ML-DSA-44 are provider features, not OS features. |
+| `pqbench-core server` / `client` over `127.0.0.1` | **Yes, functionally** | Real handshake, real byte counts, real `Instant` timings. `tcp_info` is present but **`total_retrans` is `null`** — §1.2. Never a benchmark (SPEC §2 forbids benchmarking over loopback). |
+| `cargo test --release` | **Yes — 52 of 59 run on macOS, and all should pass** | 59 `#[test]`s exist; 7 are `#[cfg(target_os = "linux")]` and 1 is `#[cfg(not(target_os = "linux"))]`, so **Linux runs 58 and macOS runs 52**. The Linux-only ones are *not run* rather than failing. §1.3. |
+| `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check` | **Yes** | Clippy needs the crate to type-check, so it depends on the same platform split. |
 | Python venv + `pip install -e '.[test]'` | **Yes** | Easier than on Ubuntu 26.04: Homebrew/python.org Pythons have a working `ensurepip`, so the `get-pip.py` bootstrap of `SETUP-WSL.md` §5 is not needed. |
-| Python test suite (825 tests) | **Yes — 820 run, 5 skip** | Verified-by-reading, see §2.4. The 5 skips are the tests that need the built binary **and** generated certificates. |
+| Python test suite (**878 tests** as last recorded on Linux) | **Yes — all but 5 run; those 5 skip** | See §2.4. The 5 skips are the tests that need the built binary **and** generated certificates. |
 | `pqbench check-env` | Runs, **exits 1** | Useful report, three expected failures: `tools` (no `ip`/`tc`/`ethtool`), `netem module`, and `kernel config` SKIPs (`/proc/config.gz` does not exist). |
 | `pqbench check-env --full` | **No** | Its whole purpose is the root-only `tc … netem` gate and a namespace self-test. |
 | `pqbench sweep --dry-run` | **Yes** | Plans the grid, prints the estimate. Needs neither root, nor `ip`, nor a built core. |
@@ -68,7 +88,7 @@ binary does not compile.**
 | `pqbench analyse` (five figures, PNG + SVG + CSV) | **Yes** | `pqbench/analysis/` is pure Python (`matplotlib` Agg + `numpy`); it contains no `subprocess` import and no tool lookups. |
 | `pqbench watch` (live dashboard) | **Yes** | Stdlib `http.server` + read-only `sqlite3`. `--open` works better than on WSL2 (macOS has a real browser handler). |
 | `pqbench watch --demo` | **Yes** | `pqbench/dashboard/demo.py` is pure Python; no core binary, no sweep, no root. |
-| Reading run #1's dataset | **Yes** | `data/run1-results.db.gz` (4.8 MB gzipped) is in the repo. §2.5. |
+| Reading **all three** datasets | **Yes** | `data/run1-results.db.gz` (4.8 MB), `data/cliff-results.db.gz` (1.5 MB) and `data/arms-results.db.gz` (2.9 MB) are all in the repo, so nothing has to be re-measured to analyse anything. §2.5. |
 | `scripts/wsl-expose.ps1` | N/A | Windows-only, and unnecessary: macOS reaches a local bind directly. |
 
 **Summary.** A Mac is a first-class *analysis and development* box and a zero-class *measurement*
@@ -77,92 +97,113 @@ a Linux kernel you control.
 
 ---
 
-## 1. The one native blocker: the Rust core does not compile on macOS
+## 1. The Rust core on macOS: it builds, and it cannot count retransmissions
 
-This is the finding that matters most for anyone expecting the "native" column above to just work.
-It is not a warning about degraded behaviour; it is a compile error.
+**This section replaces an earlier one that said the core did not compile on macOS at all.** A
+platform split landed for this handoff. The good news is that `cargo build --release` is now expected
+to succeed on `aarch64-apple-darwin`. The important news is what it still cannot give you, which is
+the one number every loss result in this project rests on.
 
-### 1.1 The evidence
+### 1.1 What the platform split does
 
-`pqbench-core/src/tcpinfo.rs` is headed *"Linux-only socket introspection"* and has **no
-`#[cfg(target_os = …)]` guard anywhere**. Its body references four Linux-only names:
+`pqbench-core/src/tcpinfo.rs` is now divided into three `cfg`-gated `platform` modules behind one
+unchanged public `read_tcp_info(fd)`:
 
-```rust
-let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
-let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
-let rc = unsafe { libc::getsockopt(fd, libc::SOL_TCP, libc::TCP_INFO, …) };
-let needed = std::mem::offset_of!(libc::tcp_info, tcpi_total_retrans) + 4;
-```
+| target | interface | what comes back |
+|---|---|---|
+| Linux | `getsockopt(SOL_TCP, TCP_INFO)` → `struct tcp_info` | every field |
+| Apple (macOS, iOS) | `getsockopt(IPPROTO_TCP, TCP_CONNECTION_INFO)` → `struct tcp_connection_info` | **`snd_mss` only**; every other field `None` |
+| anything else POSIX | — | the whole summary is `None` |
 
-Checked directly against the pinned dependency (`libc 0.2.189`, the version in
-`pqbench-core/Cargo.lock`, as vendored in the local cargo registry):
+Two consequences of the shape, both deliberate:
+
+* **Every field of `TcpInfoSummary` became `Option<u32>`.** `None` means *this kernel did not report
+  it*, and is never a stand-in for zero. On Linux every field is populated, so the emitted JSON is
+  byte-identical to before and `SCHEMA_VERSION` stays **2** — no key was added, renamed or removed.
+* **`src/rto.rs` gained `pub const RTO_MIN_US_SUPPORTED: bool = cfg!(target_os = "linux")`.** The
+  socket option number `TCP_RTO_MIN_US = 45` is Linux's (added in 6.11); Darwin's `IPPROTO_TCP`
+  namespace has no `rto_min` knob of any kind. Off Linux, `read_rto_min_us` returns `None` and
+  `set_rto_min_us` fails, which `apply` turns into a `RecoveryInfo::error` and the handshake into a
+  hard configuration failure (exit 2) — because an `rto_low` trial that quietly ran at the kernel
+  default would poison the comparison. The **`base` arm is unaffected**: it performs no `setsockopt`
+  at all and simply records `default_us: null` off Linux.
+
+This is a contract change, and it is recorded as a decision in `docs/DESIGN.md` §13 (the platform
+split) alongside §13.31, the segmentation guard.
+
+### 1.2 Only one field is mapped on Apple — and why each refusal is right
+
+Darwin's `tcp_connection_info` is not a renamed `tcp_info`. Mapping a field across is only honest
+when both kernels mean the same thing by it, so each was decided separately:
+
+| `TcpInfoSummary` field | On Apple | Why |
+|---|---|---|
+| `snd_mss` | **`tcpi_maxseg`** | The one faithful equivalent: both are the connection's send MSS in bytes. |
+| `total_retrans`, `retrans`, `lost` | `None` | Darwin has **no retransmitted-segment counter**. The nearest field, `tcpi_txretransmitbytes`, counts BYTES (and `tcpi_rxretransmitpackets` counts what the *peer* retransmitted to us). Dividing bytes by an MSS would invent the number. |
+| `snd_cwnd` | `None` | Linux counts the congestion window in **segments**, Darwin in **bytes**. Same name, different quantity — a silent factor-of-MSS error. |
+| `rtt_us`, `rttvar_us`, `rto_us` | `None` | Apple's `netinet/tcp.h` documents `tcpi_srtt`/`tcpi_rttvar`/`tcpi_rto` in **milliseconds**, not the microseconds these fields are named for. A unit that is only *probably* right is a silent 1000× error in a latency field — worse than an absent one. (§9 row 15.) |
+| `dsack_dups`, `total_rto`, `total_rto_time_ms`, `total_rto_recoveries` | `None` | Linux `tcp_info` extensions (4.18 and 6.9). No Darwin counterpart exists. |
+
+The JSON `tcp_info` block is therefore **always present** on Apple, with `null` for everything the
+kernel does not report — so the JSON *shape* does not change per OS. A row produced on a Mac is
+recognisable by `total_retrans: null`.
+
+> **The consequence that governs everything.** `client_tcpi_total_retrans` is **the authoritative
+> retransmission counter for this project**. `docs/DESIGN.md` §13.4 makes it so: the pcap tap sits
+> *after* the client egress qdisc, so a netem-dropped frame never appears in a capture and the pcap
+> retransmission count is explicitly a lower bound. It is the number behind run 1's certificate
+> result (7.87 % vs 11.11 %, z = 5.75) and behind the baseline's MTU-cliff result (8.50 % → 11.93 %).
+> **Darwin cannot supply it, in principle. So no row of any results database may ever come from a
+> Mac.** A macOS build is for development and functional testing only.
+
+Nothing on the Python side needed changing, and nothing does: `trials.client_tcpi_*` are all nullable
+`INTEGER` columns, and `pqbench/runner.py` drops `None` entries out of the `tcp_info` dict rather
+than failing.
+
+### 1.3 The Rust test suite: 58 on Linux, 52 on macOS, all passing
+
+The Linux-only tests are `#[cfg]`-gated **out** on macOS rather than left to fail. Counted from the
+source: **59 `#[test]` attributes**, of which **7** are `#[cfg(target_os = "linux")]` and **1** is
+`#[cfg(not(target_os = "linux"))]`. So **Linux runs 58, macOS runs 52**, and on either platform the
+whole set should pass.
+
+| Gated | Test | Why |
+|---|---|---|
+| Linux-only | `src/rto.rs`: `rto_min_us_round_trips_on_a_connected_socket`, `apply_and_restore_record_the_readback`, `a_rejected_floor_is_reported_not_swallowed`, `the_floor_only_moves_the_rto_when_installed_before_the_syn_exchange`, `confirm_records_the_socket_it_is_given` | All five read or write `TCP_RTO_MIN_US`, which exists only on Linux 6.11+. |
+| Linux-only | `src/tcpinfo.rs`: `tcp_info_on_connected_socket` | Asserts every field is populated, which only Linux does. |
+| Linux-only | `tests/loopback.rs`: `both_recovery_arms_handshake_over_loopback` | The end-to-end proof of the `rto_low` arm; there is no such arm off Linux. |
+| **macOS-only** | `src/tcpinfo.rs`: `tcp_info_off_linux_is_absent_not_invented` | Asserts the *opposite* contract: off Linux a retransmission count must be **absent, not derived**. |
+
+Two deliberate non-gates:
+
+* **`an_impossible_rto_floor_fails_the_trial` runs everywhere.** Off Linux *every* `rto_low` floor is
+  impossible, so the trial must fail the same way — exit 2, `config` — rather than silently degrade to
+  the kernel default. Same test, same contract, both platforms.
+* **`assert_success_pair` is `cfg`-split, not skipped.** On Linux it asserts `tcp_info.snd_mss > 0`;
+  off Linux it asserts `tcp_info["total_retrans"]` is **null** — *"a retransmission count off Linux
+  must be absent, not derived"*. `recovery.applied_us` likewise: the Linux default on Linux, `null`
+  elsewhere.
+
+**Verified on the reference Linux box after the split landed:** `46 passed` + `12 passed` = **58**,
+`cargo clippy --all-targets -- -D warnings` clean, `cargo fmt --check` clean. **The macOS 52 is
+counted from the source, not from an executed run** — §9 rows 1 and 3.
+
+### 1.4 What was checked in `libc`, and what to expect if the build still breaks
+
+The split exists because these names are absent for Apple targets in `libc` 0.2.189 — the version
+pinned in `pqbench-core/Cargo.lock`. Verified by grepping the vendored crate source:
 
 | Name | Linux | Apple targets |
 |---|---|---|
-| `libc::SOL_TCP` | `src/unix/linux_like/mod.rs:639` | **absent** |
-| `libc::TCP_INFO` | present | **absent** (Darwin has `TCP_CONNECTION_INFO = 0x106`, `apple/mod.rs:2933`) |
-| `libc::tcp_info` | present | **absent** (Darwin has `struct tcp_connection_info`, `apple/mod.rs:1143`) |
+| `SOL_TCP` | `unix/linux_like/mod.rs` | **absent** |
+| `TCP_INFO` | present | **absent** — Darwin has `TCP_CONNECTION_INFO = 0x106` (`apple/mod.rs:2933`) |
+| `struct tcp_info` | present | **absent** — Darwin has `struct tcp_connection_info` (`apple/mod.rs:1143`) |
+| `SOCK_CLOEXEC`, `SOCK_NONBLOCK` | `unix/linux_like/mod.rs` (also `freebsdlike`, `openbsd`, `netbsd`, `hurd`, `cygwin`) | **absent** — so `connect_with_floor` uses plain `SOCK_STREAM` plus `fcntl` off Linux |
 
-So `cargo build --release` on either `aarch64-apple-darwin` or `x86_64-apple-darwin` fails with
-unresolved-name errors in `src/tcpinfo.rs`. Nothing else in the crate is Linux-specific: the
-`poll()`-based `wait_readable` in the same file is plain POSIX, `SO_RCVTIMEO`/`SO_SNDTIMEO` in
-`src/counting.rs` are POSIX, and `build.rs` only parses `Cargo.lock`.
-
-### 1.2 There is no faithful Darwin equivalent
-
-Darwin's `tcp_connection_info` is not a renamed `tcp_info`. The fields the harness actually reads
-map badly or not at all:
-
-| `TcpInfoSummary` field | Linux `tcp_info` | Darwin `tcp_connection_info` |
-|---|---|---|
-| `total_retrans` | `tcpi_total_retrans` (segments) | **no equivalent** — only `tcpi_txretransmitbytes` (bytes) |
-| `lost`, `retrans` | `tcpi_lost`, `tcpi_retrans` | **no equivalent** |
-| `snd_mss` | `tcpi_snd_mss` | `tcpi_maxseg` |
-| `snd_cwnd` | `tcpi_snd_cwnd` | `tcpi_snd_cwnd` |
-| `rtt_us`, `rttvar_us`, `rto_us` | µs | `tcpi_srtt`, `tcpi_rttvar`, `tcpi_rto` — **different units**, must be checked against xnu before any mapping |
-
-This matters beyond portability pedantry. `client_tcpi_total_retrans` is **the authoritative
-retransmission counter for the whole project** — it is the number behind both headline results of
-run #1 (key exchange: Sparrow 9.08 % vs Osprey 9.64 % vs Falcon 9.75 %; certificate: ecdsa_p256
-7.87 % vs mldsa44 11.11 %, z = 5.75). The pcap retransmission count is explicitly a lower bound,
-because the tap sits after the client egress qdisc. Darwin cannot supply the authoritative number
-at all. **Another reason a macOS-native measurement is not merely unsupported but meaningless.**
-
-### 1.3 The minimal patch — shape only, NOT APPLIED AND NOT TESTED
-
-If you want `list-groups`, `gen-certs` and the loopback functional tests on a Mac, the smallest
-honest change is to make `read_tcp_info` explicitly Linux-only and return `None` elsewhere:
-
-```rust
-// pqbench-core/src/tcpinfo.rs
-#[cfg(target_os = "linux")]
-pub fn read_tcp_info(fd: RawFd) -> Option<TcpInfoSummary> { /* unchanged body */ }
-
-/// Not available off Linux. Darwin's `TCP_CONNECTION_INFO` has no `tcpi_total_retrans`
-/// (only retransmitted *bytes*), so there is no faithful mapping; a non-Linux build is
-/// for functional testing only and records `tcp_info: null`.
-#[cfg(not(target_os = "linux"))]
-pub fn read_tcp_info(_fd: RawFd) -> Option<TcpInfoSummary> { None }
-```
-
-Two test sites then also need gating, or they fail on macOS:
-
-* `src/tcpinfo.rs`, `mod tests`: `tcp_info_on_connected_socket` does
-  `read_tcp_info(client.as_raw_fd()).expect("tcp_info")` and asserts `snd_mss > 0` — gate it
-  `#[cfg(target_os = "linux")]`. (`tcp_info_bad_fd_is_none` and `wait_readable_times_out_and_wakes`
-  are fine.)
-* `pqbench-core/tests/loopback.rs:172`, inside `assert_success_pair`:
-  `assert!(v["tcp_info"].is_object(), "{role}")`. `assert_success_pair` is called from
-  `full_matrix_over_loopback` (line 335), so that test fails on a stubbed build. Gate the
-  assertion, not the test.
-
-Nothing on the Python side needs changing: `trials.client_tcpi_*` are nullable columns and the
-runner already tolerates a missing `tcp_info` object.
-
-**Status: this patch has not been written, compiled or tested — there was no Mac in the build
-environment.** If it is adopted it is a contract change and belongs in `docs/DESIGN.md` §13 as a
-new decision entry, with the explicit statement that non-Linux builds are functional-test-only
-and must never produce a row in a results database.
+If the first macOS build still breaks, it will be another name of exactly this shape. **The fix is
+another `#[cfg(target_os = "linux")]` branch beside the ones already there — never a value invented
+for Darwin.** That rule is what makes §1.2's `None`s trustworthy, and it is the whole point of
+`docs/DESIGN.md` §13.32.
 
 ---
 
@@ -211,36 +252,45 @@ Unlike Ubuntu 26.04 (`SETUP-WSL.md` §5), macOS Pythons have a working `ensurepi
 `--without-pip` and the `get-pip.py` bootstrap are not needed. On an Intel Mac Homebrew's prefix is
 `/usr/local`, not `/opt/homebrew`.
 
-### 2.4 The test suite: 820 pass, 5 skip
+### 2.4 The test suite: 873 pass, 5 skip on a fresh clone
 
-Baseline on the reference Linux machine, re-verified while writing this document:
-**825 passed, 0 skipped, 52 s** (`.venv/bin/pytest -o addopts="" -q -p no:cacheprovider tests/`).
+Baseline re-verified on the reference Linux machine while writing this: **878 passed, 0 skipped,
+61.41 s** (`.venv/bin/pytest`). Per-module collection, for orientation: `test_netns` 149,
+`test_storage` 106, `test_cli` 98, `test_sweep` 76, `test_analysis` 74, `test_dashboard_page` 69,
+`test_capture` 66, `test_profiles` 49, `test_runner` 37, `test_commands` 37, `test_dashboard_data` 30,
+`test_dashboard_server` 23, `test_codenames` 22, `test_environment` 19, `test_dashboard_demo` 19,
+`test_integration_loopback` 4.
 
 The suite is designed around an injectable `CommandRunner`, so almost nothing touches the real
-system. Everything Linux-shaped is either faked or tolerant:
+system. Everything Linux-shaped is either faked or tolerant — searched `tests/` for platform
+dependence and this is all of it:
 
-* `tests/test_netns.py` (the largest module, 2 000+ lines of `ip`/`tc`/`ethtool`/`sysctl`
+* `tests/test_netns.py` (149 tests, the largest module, 2 000+ lines of `ip`/`tc`/`ethtool`/`sysctl`
   behaviour) drives `FakeRunner` with recorded argv and canned output. **No real `ip` or `tc` is
   ever executed.**
-* `tests/test_capture.py`'s three "real process" tests put a **fake `tcpdump`** Python script on
-  `PATH` and pass `"lo"` as a plain argv string; the interface is never opened. Portable.
-* `tests/test_cli.py` builds a fake `/proc/config.gz` under `tmp_path` and injects it via
+* `tests/test_capture.py` (66 tests) analyses *synthetic* captures built by `tests/pcap_synth.py`;
+  its three "real process" tests put a **fake `tcpdump`** Python script on `PATH` and pass `"lo"` as a
+  plain argv string, so no interface is ever opened. Portable.
+* `tests/test_cli.py` (98 tests) builds a fake `/proc/config.gz` under `tmp_path` and injects it via
   `proc_root=`.
-* `tests/test_commands.py` runs real subprocesses, but only `sys.executable`.
+* `tests/test_commands.py` (37 tests) runs real subprocesses, but only `sys.executable`.
 * `pqbench/analysis/`, `pqbench/dashboard/` and `pqbench/storage/` contain no `subprocess` import
-  and no `shutil.which` call at all, so every test over them is OS-agnostic.
+  and no `shutil.which` call at all (verified by grep), so all 215 tests over them are OS-agnostic.
 
 Exactly **five** tests need the real binary plus generated certificates, via the
-`core_binary_or_skip` / `certs_or_skip` fixtures:
+`core_binary_or_skip` / `certs_or_skip` fixtures in `tests/conftest.py`:
 
-| Test | File |
+| Tests | File |
 |---|---|
-| `full_matrix_over_loopback` equivalent (4 tests) | `tests/test_integration_loopback.py` |
-| `test_real_binary_loopback_trial` | `tests/test_runner.py:644` |
+| 4 (the whole module) | `tests/test_integration_loopback.py` |
+| 1 — `test_real_binary_loopback_trial` | `tests/test_runner.py` |
 
 On a fresh Mac clone both fixtures skip, because `fixtures/certs/` is gitignored (it is generated
-by `pqbench generate-certs`, which needs the core binary). So: **820 run, 5 skip** until §1 is
-resolved; after §1, all 825 should run — see §9 for what is unverified there.
+by `pqbench generate-certs`, which needs the core binary), so expect **873 passed, 5 skipped**, each
+skip naming the missing binary or manifest. After `make build-core && make certs` all **878** should
+run: those five drive real handshakes over `127.0.0.1` with namespaces disabled
+(`LoopbackEnvironment`) and capture off, so they need no root and no Linux feature, and none of them
+asserts on `tcp_info`. See §9 for what is unverified.
 
 Two real-machine tests are worth knowing about because they assert on this host, not on fakes:
 
@@ -255,24 +305,46 @@ Two real-machine tests are worth knowing about because they assert on this host,
   in §9. The `/sys/class/power_supply` branch correctly yields `ac_power == "unknown"` on macOS,
   and `initcwnd` falls back to the default 10 when `ip route show` cannot run.
 
-### 2.5 Working with run #1's dataset, natively
+### 2.5 Working with the shipped datasets, natively
 
-This is the main reason to have the repo on a Mac at all. Nothing here needs Linux.
+This is the main reason to have the repo on a Mac at all. Nothing here needs Linux. **All three
+datasets ship compressed**, so every analysis — including the baseline's strongest result and the
+worked example — can be re-derived on a laptop that can never run a sweep:
 
 ```bash
 cd ~/pqbench
-gunzip -k data/run1-results.db.gz && mv data/run1-results.db results.db
+gunzip -k data/run1-results.db.gz  && mv data/run1-results.db  results.db        # baseline, pre-fix
+gunzip -k data/cliff-results.db.gz && mv data/cliff-results.db cliff.db         # baseline, post-fix
+gunzip -k data/arms-results.db.gz  && mv data/arms-results.db  results-arms.db  # worked example
 
-.venv/bin/python -m pqbench list-runs --db results.db
-.venv/bin/python -m pqbench analyse --run-id 1 --db results.db --out figures/run1
+.venv/bin/python -m pqbench list-runs --db cliff.db
+.venv/bin/python -m pqbench analyse --run-id 1 --db results.db       --out figures/run1
+.venv/bin/python -m pqbench analyse --run-id 1 --db cliff.db         --out figures/cliff
+.venv/bin/python -m pqbench analyse --run-id 1 --db results-arms.db  --out figures/arms --arms
 .venv/bin/python -m pqbench watch --db results.db --port 8787      # http://127.0.0.1:8787
 .venv/bin/python -m pqbench watch --demo                           # synthetic run, no data needed
 ```
 
 `make analyse RUN_ID=1 DB=results.db OUT=figures/run1` and `make watch` do the same. Notes:
 
-* Packet captures are **not** in the repo (~138 MB for run #1); every packet-derived number is
-  already a column in `trials`, so figures and the dashboard are complete without them.
+* **`--arms` adds the sixth figure**, `fig6_recovery_arms`, and is only meaningful for a run with more
+  than one `recovery_arm` — i.e. the worked example, never the baseline. Verified on the reference
+  machine: `cliff.db` renders five figures (fig1 18 rows, fig2 90, fig3 9, fig4 6, fig5 90) and
+  `results-arms.db` renders six (fig6 600 rows), each as PNG + SVG + tidy CSV.
+* **`list-runs` on `cliff.db`** prints exactly one row —
+  `run 1  finished  4500 trials  reps 30  warm 5`, notes beginning
+  `cliff: MTU sweep 1500-1280 with fixed ecdsa_p256/depth1` — which is the quickest confirmation that
+  a gunzipped dataset arrived intact.
+
+* Packet captures are **not** in the repo (~138 MB for run #1, 94 MB for the arms run); every
+  packet-derived number is already a column in `trials`, so figures and the dashboard are complete
+  without them. `pcap_path` is **not** trustworthy across databases — `run_id` restarts at 1 in each
+  one, so three datasets name the same files (`docs/RESULTS-CLIFF.md` §5.1). The arms run's captures
+  exist only on the reference machine, archived outside the repository at
+  `~/pqbench-archive/run-arms-pcaps.tar.gz`; copy them across by hand if you need packet-level work.
+* **Filter by `run_id`** on `results.db`: the reference machine's copy holds a second, aborted run.
+  And never pool a pre-fix dataset with a post-fix one — the marker is
+  `segmentation_guard=one_segment_per_skb/v1` in `runs.notes`.
 * Always open the database read-only when poking at it by hand:
   `sqlite3.connect('file:results.db?mode=ro', uri=True)`.
 * `pqbench watch` **refuses to run as root** (`cli.py`: *"run pqbench watch as your normal user;
@@ -300,7 +372,7 @@ Expected verdicts, from `EnvChecker`:
 | tools | **FAIL** | `REQUIRED_TOOLS = ("ip", "tc", "tcpdump", "ethtool", "ping")` — `tcpdump` and `ping` are present, `ip`, `tc`, `ethtool` are not |
 | build tools | WARN or PASS | `cargo`, `cc`, `git` present after §2.1–§2.2; `cmake`/`pkg-config` only if you installed them |
 | python deps | PASS | scapy, dpkt, matplotlib, numpy, PyYAML |
-| pqbench-core / certificates / loopback handshake | SKIP until §1 | binary not built |
+| pqbench-core / certificates / loopback handshake | SKIP on a fresh clone; **PASS** once the core is built and `generate-certs` has run | `check_core_binary` emits SKIP (not FAIL) when the binary is absent. After §1's build they should pass exactly as on Linux — `list-groups` and the loopback handshakes need no kernel feature. |
 
 **There is no macOS guard in the CLI.** If you ignore this and run `pqbench sweep` anyway, it
 re-execs under `sudo` and then fails inside namespace setup with exit code 127 from a missing `ip`
@@ -393,12 +465,13 @@ smoke run against `data/smoke-figures/` before believing a full run.
 
 ---
 
-## 5. Four ways to run the real sweep from a Mac
+## 5. Five ways to run the real sweep from a Mac
 
-All four give you a Linux kernel. They differ in how much you trust its timers, and how much
-ceremony there is.
+All five give you a Linux kernel. They differ in how much you trust its timers, and how much
+ceremony there is. **(e) is the recommendation** — it is (d) specialised to the machine that produced
+every dataset this project has, and `docs/MOVING-TO-MAC.md` §2 is its step-by-step setup.
 
-In all four: **keep the repository on the Linux side's own filesystem.** `docs/SPEC.md` §1 forbids
+In all five: **keep the repository on the Linux side's own filesystem.** `docs/SPEC.md` §1 forbids
 the repo on a host-translated filesystem in as many words — *"Files on `/mnt/c/` go through a
 translation layer that is dramatically slower and has inconsistent permissions, which will corrupt
 your timing measurements"*. A Lima `virtiofs` home mount, a UTM shared folder and a Docker bind
@@ -556,26 +629,69 @@ at — editing and reading figures. Against: you need the box, and the edit/run 
 `rsync` in it. Mount the box over SSHFS if you prefer, but then run the sweep from a clone on its
 local disk, not from the mount.
 
+### (e) The existing Windows/WSL2 box, reached over Tailscale — **the recommendation**
+
+This is (d) with the box already chosen, already set up, and already the machine that produced run 1,
+`cliff.db` and `results-arms.db`. Full step-by-step setup, with every command and its verification, is
+**`docs/MOVING-TO-MAC.md` §2**. In outline:
+
+1. `apt install openssh-server` and `systemctl enable --now ssh` on the WSL2 side. `systemd` is PID 1
+   there (`/etc/wsl.conf` has `[boot] systemd=true`, verified), so this is the ordinary systemd dance.
+   Nothing currently listens on port 22 and `openssh-server` is not installed — both verified.
+2. Install Tailscale **inside** WSL2, not only on the Windows host. That gives the distro its own
+   stable `100.x` address and avoids Windows `netsh portproxy` forwarding entirely: `tailscaled`
+   establishes the tunnel *outbound*, so WSL2's NAT stops mattering. The preconditions are verified
+   present (`/dev/net/tun`, `tun` module loaded, `CONFIG_TUN=m`). Pass `--hostname=pqbench-wsl` — the
+   Windows host is already a tailnet node with the same hostname.
+3. Put the Mac's public key in `~/.ssh/authorized_keys` and turn password auth off.
+4. Handle the one WSL2 quirk: the VM is not running after a Windows logon or reboot. Once started it
+   stays up, because `systemd=true` keeps processes running — so a Windows scheduled task at logon
+   (`wsl.exe -d <Distro> -u root -e /bin/true`) is enough, or simply leave a WSL terminal open.
+
+Trade-offs: **the only option whose datasets are directly comparable to the three that exist** — same
+CPU, same kernel, same crypto assembly path, same hypervisor (§8; and note that `--resume` refuses to
+touch an existing run from a different machine). No new hardware, no new hypervisor, and the validity
+gate has already passed there once. Against: it is a Windows laptop, so it must be awake and on a
+network, and `wsl --shutdown` / sleep / reboot all break the connection — which is why every sweep runs
+inside `tmux`.
+
 ---
 
 ## 6. Recommendation
 
-**Run the real sweep on (d), a remote Linux box — ideally bare metal. Use (a) Lima for local
-development, and (b) a full VM if you want one machine that does both. Do not produce a dataset
-from (c).**
+**Run the real sweep on (e), the existing Windows/WSL2 box over Tailscale. If that machine is
+unavailable, (d) a remote Linux box — ideally bare metal. Use (a) Lima for local development, and (b) a
+full VM if you want one machine that does both. Do not produce a dataset from (c).**
 
-The reasoning is entirely about the one number this project turns on. The certificate result
-(z = 5.75, +3.24 pp ± 1.10) survives almost any added noise. The key-exchange result does not:
-+0.56 pp and +0.67 pp against a ±1.35 pp resolution, and the whole reason a corrected re-run is the
-obvious next step is that the segmentation artefact already halved the harness's sensitivity in
-exactly that range. Spending three hours to add unquantified hypervisor jitter on top of a
-sensitivity problem you are trying to *fix* is the wrong trade. Bare metal removes a variable; a
-laptop hypervisor adds one.
+The reasoning is comparability first, timing fidelity second.
 
-Second: **the corrected re-run of run #1 should happen on the reference WSL2 machine, not on a
-Mac**, for the comparability reasons in §8. A Mac-hosted Linux VM is the right place for a *new,
-self-contained* study; it is the wrong place for the pre-fix/post-fix comparison, because that
-comparison is only clean if the only thing that changed is the segmentation guard.
+**Comparability.** All three existing datasets came off that WSL2 box. `--resume` re-captures the
+environment and refuses (exit 2) when the kernel, CPU model, `initcwnd`, the rustls / aws-lc-rs /
+`pqbench-core` versions or the available kex configs differ — and a Mac-hosted Linux VM differs in
+nearly all of them at once (§8). A sweep on any option other than (e) is a *new* dataset. That can be
+scientifically valuable as an independent replication; it is not a continuation, and it may not be
+pooled with what you have.
+
+**Timing fidelity.** The baseline's headline effect is +3.43 pp with a 95 % CI of ±2.80 pp
+(`docs/RESULTS-CLIFF.md`), beside a certificate result at a comfortable z = 5.75. Added hypervisor
+jitter in the ±3 pp range is not cosmetic: it is the difference between a result and a null. Run 1 was
+itself collected inside a VM — WSL2 is a Hyper-V guest — so "it is a VM" is not disqualifying. What is
+disqualifying is a guest whose timer behaviour is *worse* than the baseline's, which is unquantified
+for every option in §5(a)–(c), and mixing hosts inside one dataset.
+
+Second: **any comparison that must hold the environment constant belongs on the reference WSL2
+machine** — a pre-fix/post-fix re-run, and equally **your own optimisation measured against the
+baseline.** A Mac-hosted Linux VM is the right place for a new, self-contained study and the wrong
+place for a controlled comparison, because such a comparison is only clean when the only thing that
+changed is the thing under test. So: measure your optimisation on the box that produced the baseline it
+is being compared against, and interleave its arms within one run as `docs/RESULTS-ARMS.md` describes,
+rather than running them on different days or different hosts. `docs/ADDING-AN-OPTIMISATION.md` is the
+recipe.
+
+Third: **if you do produce a dataset under nested virtualisation anyway, record that fact.** Pass
+`--notes "host=<option>, nested virtualisation, timing fidelity unverified"` — it is stored verbatim in
+`runs.notes`, and `runs.environment_json` records the *guest*, not the host, so nothing else will
+capture it.
 
 Third, in all cases: **`check-env --full` then `smoke` before `sweep`, every time, on every new
 host.** That root-only validity gate — which sets and reads back `tcp_min_tso_segs=1` and
@@ -644,24 +760,31 @@ everything except the guard held constant. Label it as what it is, and check `ru
 ## 9. Register of unverified claims
 
 **No macOS machine was available while this document was written.** Everything in §0–§3 about the
-*repository* is verified by reading the code, the pinned `libc 0.2.189` source, and by running the
-Python suite on Linux (825 passed). Everything below is reasoned, not observed, and is flagged in
-place above.
+*repository* is verified by reading the code, by grepping the pinned `libc 0.2.189` source as vendored
+in the local cargo registry, and by running both suites on the reference Linux box (**878 Python tests
+passed in 61.41 s; 46 + 12 = 58 Rust tests passed**). The facts about the Windows/WSL2 measurement box
+in `docs/MOVING-TO-MAC.md` §2.1 were verified from inside WSL2. Everything below is reasoned or
+second-hand, and is flagged in place above.
 
 | # | Claim | Status |
 |---|---|---|
-| 1 | The §1.3 patch makes `pqbench-core` compile, and `cargo test`/`clippy`/`fmt` pass on macOS | **Not written, not compiled, not tested.** Only the compile *failure* without it is verified (from libc's own source). |
-| 2 | The Python suite is 820 pass / 5 skip on macOS | Reasoned from reading every real-system test path; not executed on macOS. |
-| 3 | `test_capture_on_this_machine` passes: `platform.processor()` is non-empty on macOS, and `tcpdump --version`'s first line starts with `"tcpdump version"` | Expected (macOS ships tcpdump 4.99.1, whose banner begins `tcpdump version 4.99.1 -- Apple version …`), but `--version` vs `-h` output and `platform.processor()` were not checked on a Mac. Two assertions, both in one test. |
-| 4 | `check-env` exits 1 with the three failures of §2.6 | Reasoned from `EnvChecker`'s code paths; not executed on macOS. |
-| 5 | Docker Desktop's shipped VM kernel has `sch_netem` | **Only upstream LinuxKit 6.12.x `config-aarch64` was verified.** Docker Desktop's actual kernel version and config were not. Run the gate. |
-| 6 | Lima's / Colima's / Podman's default guest images have `sch_netem` | Verified that Ubuntu ships it in the base `linux-modules-<ver>-<flavour>` package (noble contents index, several flavours). The specific kernel flavour in each tool's current default image was not checked. Run the gate. |
-| 7 | netem's delay accuracy under Virtualization.framework passes the harness's `max(2 ms, 10 %)` ping gate | **Never tested on macOS, under any option.** `check-env --full` has been run once on the reference WSL2 machine and passed, but it left no log, and nothing has been run under Virtualization.framework. |
-| 8 | Parallels Desktop / VMware Fusion behaviour | Not investigated beyond "a full Ubuntu VM is a normal Ubuntu". |
-| 9 | Darwin `tcpi_srtt` / `tcpi_rttvar` / `tcpi_rto` units | Believed to be milliseconds; **not checked against xnu**. Must be verified before anyone maps them. |
-| 10 | The Docker time-drift figures (~2 ms / 3 s, ~666 ppm, SNTP resync every 30 s) | Verified as quoted from Docker's engineering blog, but that measurement is wall-clock drift on the older Intel/Hypervisor.framework stack. It is **not** a measurement of `CLOCK_MONOTONIC` jitter, of Apple Silicon, or of netem. Cited as evidence that the hazard is real, not as a figure for your machine. |
-| 11 | Apple Silicon's 16 KB page size is irrelevant to `pqbench` | Reasoned (nothing in the code touches page size); not tested. |
-| 12 | Which host paths Lima shares into the guest by default, whether the guest home is on the VM's own disk, and whether `sudo` is passwordless there | **Not verified.** Only the default mount *type* for the `vz` driver (virtiofs, Lima >= 0.17) is confirmed from Lima's docs. This is why §5(a) tells you to run `findmnt -no FSTYPE .` rather than trust a claim about paths. |
+| 1 | `cargo build --release` succeeds on `aarch64-apple-darwin` (§1, and every §0 row that depends on the binary) | **Not built — no Mac was available, and the Apple code path has never been compiled by anyone.** What *is* verified, on Linux, after the split landed: `cargo test --release` → 46 + 12 = **58 passed**, `cargo clippy --all-targets -- -D warnings` clean, `cargo fmt --check` clean. The `cfg` structure was read directly from `src/tcpinfo.rs`, `src/rto.rs`, `src/result.rs` and `tests/loopback.rs`. Expect to fix something small on the first macOS build (§1.4). |
+| 2 | The `libc` names in §1.4 are genuinely absent on Apple targets | **Verified** by grepping the vendored `libc` 0.2.189 source, name by name. This is the one macOS-side claim in this document that rests on evidence rather than on reasoning. |
+| 3 | The Python suite is **873 pass / 5 skip** on macOS (§2.4) | Reasoned from reading every real-system test path, against a verified 878-pass Linux baseline; **not executed on macOS.** |
+| 4 | 52 of 59 Rust tests run on macOS, and all pass (§1.3) | **The count is verified** by parsing every `#[test]` and its attributes in `pqbench-core/`: 7 `#[cfg(target_os = "linux")]`, 1 `#[cfg(not(target_os = "linux"))]`. That they *pass* is **not executed** — see row 1. |
+| 5 | `test_capture_on_this_machine` passes: `platform.processor()` is non-empty on macOS, and `tcpdump --version`'s first line starts with `"tcpdump version"` | Expected (macOS ships tcpdump 4.99.x, whose banner begins `tcpdump version 4.99.1 -- Apple version …`), but `--version` vs `-h` output and `platform.processor()` were not checked on a Mac. Two assertions, both in one test. |
+| 6 | `check-env` exits 1 with the failures of §2.6 | Reasoned from `EnvChecker`'s code paths. **The non-root run on the reference Linux box is verified** — `check-env: OK (9 passed, 0 warnings, 1 skipped, 0 failed)`, exit 0 — but the macOS run was not executed. |
+| 7 | Docker Desktop's shipped VM kernel has `sch_netem` | **Only upstream LinuxKit 6.12.x `config-aarch64` was verified.** Docker Desktop's actual kernel version and config were not. Run the gate. |
+| 8 | Lima's / Colima's / Podman's default guest images have `sch_netem` | Verified that Ubuntu ships it in the base `linux-modules-<ver>-<flavour>` package (noble contents index, several flavours). The specific kernel flavour in each tool's current default image was not checked. Run the gate. |
+| 9 | netem's delay accuracy under Virtualization.framework passes the harness's `max(2 ms, 10 %)` ping gate | **Never tested on macOS, under any option.** `check-env --full` has been run once on the reference WSL2 machine and passed, but it left no log, and nothing has been run under Virtualization.framework. |
+| 10 | Parallels Desktop / VMware Fusion behaviour | Not investigated beyond "a full Ubuntu VM is a normal Ubuntu". |
+| 11 | Darwin `tcpi_srtt` / `tcpi_rttvar` / `tcpi_rto` units | Believed to be milliseconds; **not checked against xnu**. This is precisely why `tcpinfo.rs` leaves them `None` (§1.2) rather than guessing — do not map them without checking. |
+| 12 | The Docker time-drift figures (~2 ms / 3 s, ~666 ppm, SNTP resync every 30 s) | Verified as quoted from Docker's engineering blog, but that measurement is wall-clock drift on the older Intel/Hypervisor.framework stack. It is **not** a measurement of `CLOCK_MONOTONIC` jitter, of Apple Silicon, or of netem. Cited as evidence that the hazard is real, not as a figure for your machine. |
+| 13 | Apple Silicon's 16 KB page size is irrelevant to `pqbench` | Reasoned (nothing in the code touches page size); not tested. |
+| 14 | Which host paths Lima shares into the guest by default, whether the guest home is on the VM's own disk, and whether `sudo` is passwordless there | **Not verified.** Only the default mount *type* for the `vz` driver (virtiofs, Lima >= 0.17) is confirmed from Lima's docs. This is why §5(a) tells you to run `findmnt -no FSTYPE .` rather than trust a claim about paths. |
+| 15 | The §5(e) / `MOVING-TO-MAC.md` §2 setup works end to end — Tailscale inside WSL2, inbound SSH through WSL2's NAT, no Windows port-proxy | The **preconditions are verified from inside WSL2** (`/dev/net/tun` present, `tun` module loaded, `CONFIG_TUN=m`, systemd PID 1 and `running`, nothing on port 22, `openssh-server` not installed, `100.90.4.96` reachable in 0.25 ms with tailnet suffix `tail1bc0d5.ts.net`). Tailscale is **not yet installed** in WSL2, so the end-to-end path is unexecuted. The Windows node's *name* comes from the project brief, not from `tailscale status` — the Windows filesystem was out of bounds for this pass. |
+| 16 | The WSL distro's registered name (needed for the logon scheduled task) and the contents of `%UserProfile%\.wslconfig` | **Not read** — Windows filesystem. Run `wsl -l -v` on Windows. If WSL2 shuts down unexpectedly despite `systemd=true`, check `.wslconfig` for `vmIdleTimeout` first. |
+| 17 | Tailscale SSH (`tailscale up --ssh`) supports `ssh -L` local port forwarding and `rsync` | **Not verified.** This is why §5(e) recommends a real `sshd` rather than relying on it. |
 
 Sources for the external platform facts above: aws-lc-rs macOS/iOS build requirements and platform
 support (`aws.github.io/aws-lc-rs`), Lima's `vmType` documentation (`lima-vm.io`), Ubuntu's package

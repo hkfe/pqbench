@@ -299,7 +299,7 @@ mod tests {
             codepoint: 0x001d,
         });
         r.tcp_info = Some(TcpInfoSummary {
-            snd_mss: 1448,
+            snd_mss: Some(1448),
             ..TcpInfoSummary::default()
         });
         r.client_hello_bytes = Some(230);

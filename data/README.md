@@ -1,5 +1,10 @@
 # Datasets
 
+Three datasets ship here. **`run1-results.db.gz` and `cliff-results.db.gz` are the BASELINE — the
+project's result.** `arms-results.db.gz` is a **worked example** showing that the harness can evaluate
+an intervention against a control; it is **not** the project's optimisation, which is still to be
+designed by the author. The framing is stated once, in full, in `../docs/HANDOFF.md` §6.
+
 ## `run1-results.db.gz`
 
 The complete SQLite database of **run #1**, the first full sweep.
@@ -84,9 +89,15 @@ con = sqlite3.connect("file:cliff.db?mode=ro", uri=True)
 Warm-ups are stored with `is_warmup = 1` and must be excluded from every
 statistic. Failures are stored too, with their `error_kind` — they are data.
 
-## `arms-results.db.gz`
+## `arms-results.db.gz` — the worked example
 
-The optimisation experiment (`sweep-arms.yaml`). 10,000 trials, zero failures,
+> **Not the project's optimisation.** This run exists to demonstrate that the rig can referee an
+> intervention: a concurrent interleaved control, a pre-registration written before the run, and a
+> zero-count safety kill switch. Its mechanism (per-socket RTO tuning) is prior art, and the
+> optimisation the project will be judged on is the author's own and is still to be designed. Cite it
+> as evidence about the instrument. See `../docs/RESULTS-ARMS.md`'s opening box.
+
+The intervention experiment (`sweep-arms.yaml`). 10,000 trials, zero failures,
 2 h 01 m. Every cell was run twice, interleaved, so the two arms share network
 conditions exactly.
 
@@ -99,7 +110,8 @@ x hybrid key exchange x certificates {ecdsa_p256, mldsa44} x depth 1 x 2 arms
 x 100 repetitions.
 
 Result: excess handshake time on lossy paths falls 27.59 ms -> 16.99 ms, a 38.4%
-reduction (95% CI 5.2 to 16.0 ms). The safety control passed: zero spurious
+reduction (95% CI 5.2 to 16.0 ms), with medians and retransmission rates
+unchanged -- it is a tail result. The safety control passed: zero spurious
 retransmissions in either arm on clean links.
 
 Full analysis, including two pre-registration errors it exposed:

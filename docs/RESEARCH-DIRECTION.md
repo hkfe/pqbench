@@ -6,9 +6,10 @@ feasibility audit, and (e) four independently generated candidate contributions,
 adversarially reviewed. One primary direction is named. The other three are not fallbacks;
 one narrowed piece of one of them is.
 
-> ### ⚠ PARTLY SUPERSEDED — read this before quoting §1 or §4.
+> ### ⚠ PARTLY SUPERSEDED — read this before quoting §1, §2, §4 or §6.
 >
-> This document was written mid-run-1 and its empirical framing has since been overtaken twice.
+> This document was written mid-run-1. Its empirical framing has since been overtaken twice, and its
+> answer to "what is the contribution?" has been overtaken once (point 3).
 >
 > **1. Its numbers are partial-run.** §1, §2's budget note and §4 quote the first 9,501 clean trials:
 > hybrid +0.29 pp (z = 0.21), pure PQ +0.96 pp (z = 0.68), certificate +4.71 pp (z = 4.15), 2,160
@@ -33,10 +34,26 @@ one narrowed piece of one of them is.
 > part — it is a statement **about MTU 1500 specifically**, and `cliff.db` is what happens when you
 > move the MTU.
 >
+> **3. Its §2 recommendation and its §6 pitch are superseded on the question of what the project's
+> contribution is.** §2 recommends building HS-RTO — a handshake-scoped, flight-aware
+> retransmission-timeout policy — and §6 pitches it in the first person. What was built afterwards is
+> the **minimal** version of that idea and nothing more: the `rto_low` arm, a handshake-scoped floor of
+> 8 ms measured against an interleaved control (`docs/RESULTS-ARMS.md`). **That arm is a worked example,
+> not the project's optimisation.** Its mechanism is prior art (per-socket RTO tuning — §5.2), its floor
+> value was never swept, and it exists as evidence that the harness can referee an intervention against
+> a control. **The optimisation this project will be judged on is still to be designed and built by the
+> author, and nothing in §2 or §6 settles what it is.** Read §2 as *one* candidate — a well-specified
+> one whose minimal form has now been measured, and whose actual novelty claim (§2.2's flight-aware
+> policy, as against a single static floor) remains untested. §2.3's first claim — that the cost is a
+> timer artefact rather than a bandwidth problem — belongs to the **baseline** and stands; it is now
+> measured directly in `docs/RESULTS-CLIFF.md`.
+>
 > **What in this document still stands, and is why it is still in the reading order:** the prior-art
 > survey (§2.3, §5.2), the FEC post-mortem and its in-order-delivery argument, the harness feasibility
 > audit, the thin-stream dead end, and the adversarial review's scores. The current state of the
-> project is in `docs/HANDOFF.md`; the competition argument is in `docs/STRIPE-YOUNG-SCIENTIST.md`.
+> project is in `docs/HANDOFF.md`; the competition argument is in `docs/STRIPE-YOUNG-SCIENTIST.md`; the
+> procedure for designing and building an intervention of your own is
+> `docs/ADDING-AN-OPTIMISATION.md`.
 
 ---
 
@@ -80,7 +97,17 @@ Linux source, and because its evaluation is also the evaluation of the backup.
 
 ---
 
-## 2. THE RECOMMENDATION — build HS-RTO
+## 2. THE RECOMMENDATION AS WRITTEN — build HS-RTO
+
+> **Superseded as a verdict on the contribution; kept as a candidate specification (see the banner,
+> point 3).** Only the minimal form of what follows was built — an 8 ms handshake-scoped floor, run as
+> the `rto_low` **worked example** in `docs/RESULTS-ARMS.md` — and that arm is explicitly not the
+> project's optimisation. The flight-aware policy specified in §2.2 has never been implemented or
+> measured. The author's own optimisation is still to be designed, and this section is one input to
+> that decision rather than the decision itself. Note also that §2.2's model is now known to be wrong
+> in one respect that any successor must account for: `rto_min` floors the **RTT-variance** term, so it
+> stops binding the RTO above exactly 100 ms RTT, and the gain measured at high latency came from the
+> tail-loss-probe timeout instead (`docs/RESULTS-ARMS.md` §7, §10.4).
 
 **HS-RTO: a handshake-scoped, flight-aware retransmission-timeout policy for the post-quantum
 authentication flight.**
@@ -535,6 +562,27 @@ Nothing is wasted; it changes role.
 ---
 
 ## 6. What to tell the supervisor (the two-sentence pitch)
+
+> **SUPERSEDED — do not use the pitch below as written.** It is kept because it is the clearest
+> one-paragraph statement of the *mechanism* argument, but two of its claims are no longer defensible:
+> "nothing at all in the key exchange" is run 1's **NOT RESOLVED** comparison on pre-fix data (and
+> `cliff.db` has since measured **+3.43 pp** once the ClientHello splits), and "So I am building HS-RTO"
+> is not what the project claims. **The current pitch is baseline-first:**
+>
+> *"I built a rig that measures TLS 1.3 handshakes packet by packet across an emulated network grid,
+> and used it to find that post-quantum key exchange has a threshold rather than a slope: it is free
+> while its ClientHello fits one segment, and once it splits — below MTU 1456 for the hybrid, inside
+> ordinary VPN and mobile MTUs — the share of handshakes that retransmit goes from 8.50 % to 11.93 %,
+> +3.43 pp, while a classical control over the identical MTU range stays flat. The mechanism is that
+> the ClientHello is the one flight in the handshake that cannot fast-retransmit, so every loss of it
+> pays a 224–304 ms timer, which I measured directly. Separately, to show the rig can referee a fix and
+> not just describe a problem, I ran one worked example — a handshake-scoped retransmission-timeout
+> floor against an interleaved control, which removed 38.4 % of the excess handshake time and caught two
+> errors in its own pre-registration. That example is prior art in mechanism and I am not presenting it
+> as my contribution: the optimisation is what I am designing next, and the baseline tells me exactly
+> what it has to beat."*
+>
+> The superseded original follows.
 
 "My measurements show that post-quantum TLS costs nothing in the median and nothing at all in the
 key exchange — the entire penalty is the certificate, it appears only under packet loss, and it

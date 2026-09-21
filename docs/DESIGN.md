@@ -1993,3 +1993,65 @@ depend on it, so I7 writes it from the storage contract).
       first-pass sequence holes of **one** MSS dominate in both directions (`cli.first_pass_gaps`,
       a pure classifier; ≥ 3 holes needed before the histogram means anything). A frame-size
       assertion can never see this failure; hole sizes can.
+
+32. **`pqbench-core` compiles and runs on macOS; `tcpinfo.rs` and `rto.rs` are `cfg`-split, and
+    every field Darwin cannot supply is `null`, never derived.** Before this entry the crate did
+    not build on either Apple target at all — `src/tcpinfo.rs` was *headed* "Linux-only" but
+    carried no `#[cfg(target_os = …)]` guard — which blocked development on a Mac entirely. The
+    measurement platform is unchanged and non-negotiable (§13.4, SPEC §1): **a non-Linux build is
+    for development and functional testing only and must never produce a row in a results
+    database.** What changed, and the rule each change follows:
+    * **`tcpinfo.rs` is a dispatcher over three `platform` modules** — `target_os = "linux"`
+      (`getsockopt(SOL_TCP, TCP_INFO)`, body unchanged), `target_vendor = "apple"`
+      (`getsockopt(IPPROTO_TCP, TCP_CONNECTION_INFO)`), and a fallback that returns `None`. The
+      `poll()`-based `wait_readable` in the same file is plain POSIX and is shared.
+    * **Every field of `TcpInfoSummary` is now `Option<u32>`**, and `None` means *this kernel did
+      not report it* — never zero, and never a value computed from a different quantity. On Linux
+      all of them are populated exactly as before, so **the emitted JSON is byte-identical**: no
+      key added, renamed, removed or reordered, and `SCHEMA_VERSION` stays **2**. (Verified by
+      running a loopback handshake: the `tcp_info` block is the same twelve numeric keys in the
+      same order.) The Python layer already treated every one of these as nullable
+      (`runner._opt_int`, `trials.client_tcpi_*`), so nothing downstream changed.
+    * **Exactly one field is mapped on Darwin: `snd_mss` ← `tcpi_maxseg`** (both are the send MSS
+      in bytes). Everything else is `null`, each for a stated reason: `total_retrans` / `retrans` /
+      `lost` because Darwin has **no retransmitted-segment counter at all** (`tcpi_txretransmitbytes`
+      counts BYTES; `tcpi_rxretransmitpackets` counts what the peer retransmitted to *us*), and
+      dividing bytes by an MSS would fabricate the project's single most load-bearing number;
+      `snd_cwnd` because Linux counts it in segments and Darwin in bytes; `rtt_us` / `rttvar_us` /
+      `rto_us` because xnu's `netinet/tcp.h` documents those as **milliseconds**, and a unit that
+      is only probably right is a silent 1000× error in a latency field; the four RTO counters
+      because they are Linux `tcp_info` extensions (4.18, 6.9) with no counterpart. **The
+      authoritative loss measurement of §13.4 is therefore unobtainable on Darwin in principle** —
+      which is a second, independent reason no dataset may be collected there.
+    * **`rto.rs` gains `RTO_MIN_US_SUPPORTED = cfg!(target_os = "linux")`.** `TCP_RTO_MIN_US` is
+      option number **45** in Linux's `IPPROTO_TCP` namespace and nothing at all in Darwin's, so
+      off Linux `read_rto_min_us` returns `None` and `set_rto_min_us` returns
+      `ErrorKind::Unsupported`. That propagates through `RecoveryInfo::error` into the existing
+      hard configuration failure (exit 2), so the worked example's `rto_low` arm **refuses to run
+      off Linux** rather than silently running at the kernel default — an `rto_low` row that
+      actually ran at 200 ms would poison the comparison. The `base` control arm, which is what
+      every published measurement uses, is unaffected: it performs no `setsockopt` and records
+      `default_us: null` there.
+    * **Two further Darwin compile blockers were found while proving this** (both outside
+      `tcpinfo.rs`, which is why an earlier survey missed them): `socket(2)`'s `SOCK_CLOEXEC` /
+      `SOCK_NONBLOCK` type flags are a Linux/\*BSD extension that Apple does not define (Darwin
+      gets `fcntl(F_SETFD, FD_CLOEXEC)` + `fcntl(F_SETFL, O_NONBLOCK)` instead, non-atomically,
+      which is harmless for a socket that has not been handed to anything yet), and BSD's
+      `sockaddr_in` / `sockaddr_in6` carry a leading `sin_len` / `sin6_len` byte that Linux's do
+      not have (`#[cfg]`-gated into the struct literals, so the Linux initialiser is untouched).
+    * **Tests: the platform behaviour is asserted, not skipped.** Six tests that assert *Linux
+      kernel* values (the five `rto.rs` floor tests and `tcpinfo.rs::tcp_info_on_connected_socket`)
+      are `#[cfg(target_os = "linux")]`; one new non-Linux test asserts the honesty contract
+      (block present on Apple, `snd_mss` mapped, every unmappable field `None`); and in
+      `tests/loopback.rs` `assert_success_pair` asserts a *present* `tcp_info` on both platforms
+      plus, off Linux, that `total_retrans` is null — i.e. the absence is tested, not assumed.
+    * **Verification, and its limit.** There is no Mac in this build environment and
+      `aws-lc-sys 0.45.0` cannot be cross-compiled here (its assembly needs the Apple SDK: `cc`
+      rejects `-arch arm64 -mmacosx-version-min=11.0`), so the crate itself cannot be checked for
+      a Darwin target. Instead the two files that touch `libc` were type-checked **as-is** against
+      the real pinned `libc 0.2.189` for **both** `aarch64-apple-darwin` and `x86_64-apple-darwin`
+      in a scratch crate carrying only their dependencies, with `--all-targets` (test code
+      included) and `clippy -D warnings` clean; that is what caught the two extra blockers above.
+      What remains unverified on real hardware: the whole-crate link, and whether
+      `TCP_CONNECTION_INFO` succeeds on a loopback socket at run time (if it fails the block is
+      `null`, which the tests accept).

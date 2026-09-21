@@ -23,12 +23,28 @@ WSL2 filesystem (`~/pqbench`), never under `/mnt/c/`.
 Read `docs/SPEC.md` (what was asked) and `docs/DESIGN.md` (every interface, column and decision)
 before changing anything. This README is the operator's guide.
 
+> ### What is established here, what is scaffolding, and what is still to be built
+>
+> | | | |
+> |---|---|---|
+> | **THE BASELINE — the project, and it is finished** | The harness plus two datasets: post-quantum key exchange has a **threshold, not a slope**. It costs nothing until the ClientHello stops fitting one segment, and then it costs **+3.43 pp** of retransmitting handshakes while a classical control over the identical MTU range stays flat. The mechanism: the ClientHello is the only flight in TLS 1.3 that cannot fast-retransmit, so every loss of it pays a **224–304 ms timer**. | `docs/RESULTS-CLIFF.md`, `docs/RESULTS-RUN-1.md`, argued in `docs/STRIPE-YOUNG-SCIENTIST.md` §1–§3 |
+> | **SCAFFOLDING — a worked example, not the contribution** | One intervention (lower TCP's retransmission-timeout floor to 8 ms for the duration of the handshake) built and measured against a concurrent interleaved control, with a pre-registration and a zero-count safety kill switch. It exists to prove the rig can **referee** an intervention; its mechanism is prior art. | `docs/RESULTS-ARMS.md` |
+> | **STILL TO BE BUILT — the author's own optimisation** | Not designed, not built. This is the competition entry's required novelty and it is the author's own design work. **The worked example does not stand in for it, anywhere.** | `docs/ADDING-AN-OPTIMISATION.md`, `docs/STRIPE-YOUNG-SCIENTIST.md` §7.1 |
+
 ---
 
 ## Status (2026-09-21, evening)
 
-**Three datasets exist. A fourth sweep is in flight.** Start at **`docs/HANDOFF.md`** for state and
-ordered next actions, and **`docs/STRIPE-YOUNG-SCIENTIST.md`** for what is being claimed and why.
+**The tree is green as of 2026-09-21:** 58 Rust tests (46 unit + 12 loopback) and 878 Python tests
+passing, `cargo clippy --all-targets -- -D warnings` silent, `cargo fmt --check` clean — re-verified
+after `tcpinfo.rs` and `rto.rs` were split per platform so the core also builds on macOS (where 52 of
+the 59 Rust tests run, and **no dataset row may ever be produced**; `docs/MOVING-TO-MAC.md` §1).
+
+**Three datasets exist, all three sweeps are finished, and no sweep is running.** Start at
+**`docs/HANDOFF.md`** for state, ordered next actions and the Mac migration (§10), and
+**`docs/STRIPE-YOUNG-SCIENTIST.md`** for what is being claimed and why. Datasets **1 and 2 below are
+the baseline — the project's result. Dataset 3 is the worked example, and is not the project's
+optimisation.**
 
 **1. `results.db` — run #1, the full grid, and a second aborted run.** `run_id 1`: 15,000 trials,
 zero failures, 25/25 emulation blocks verified, 3 h 02 m 35 s. `run_id 2`: a post-fix partial,
@@ -48,7 +64,8 @@ one 1448-byte segment.
 > verdict (~4 segments) survives it comfortably. The key-exchange comparison (~1 segment) sits exactly
 > in the range the artefact could mask, so it must be read as **NOT RESOLVED**, never as *no effect*.
 
-**2. `cliff.db` — the MTU/packet-boundary experiment, post-fix. The project's strongest result.**
+**2. `cliff.db` — the MTU/packet-boundary experiment, post-fix. THE BASELINE'S STRONGEST RESULT, and
+the project's headline.**
 4,500 trials in 56 m 58 s, one failed warm-up, 50/50 blocks verified, certificate held constant so
 the key exchange is the only thing varying. Measured ClientHellos are **220 B (Sparrow) / 1372 B
 (Falcon) / 1404 B (Osprey)** against an effective MSS of **MTU − 52**; Osprey splits below MTU
@@ -63,17 +80,33 @@ quoted. **So the key exchange is not free — it is free above a threshold and c
 points below it, and the threshold sits inside ordinary VPN, tunnel and mobile MTUs.** Full
 write-up with every query: **`docs/RESULTS-CLIFF.md`**.
 
-**3. `results-arms.db` — the optimisation experiment. RUNNING RIGHT NOW.** 10,000 trials, hybrid
-only, two interleaved arms: `base` (today's behaviour, byte-for-byte unchanged) and `rto_low`
-(TCP's retransmission-timeout floor lowered from 200 ms to 8 ms **for the duration of the handshake
-only**, then restored). **It is a latency benchmark: do not `cargo build`, `cargo test`, `pytest` or
-start any load generator while it runs** — that has already contaminated a run once. No result from
-it is reported anywhere yet, and its zero-loss safety cells have not been read.
+**3. `results-arms.db` — THE WORKED EXAMPLE, finished. Not the project's optimisation.** 10,000
+trials in 2 h 01 m, zero failures, hybrid only, two interleaved arms: `base` (today's behaviour,
+byte-for-byte unchanged, no `setsockopt` at all) and `rto_low` (TCP's retransmission-timeout floor
+lowered from 200 ms to 8 ms **for the duration of the handshake only**, then restored, with the value
+read back per trial). **Safety first, because it was pre-registered first:** across 900 measured
+clean-link handshakes per arm at five RTTs there were **zero** spurious retransmissions, zero
+retransmissions of any kind, zero timeouts and zero duplicate-ACKed bytes — in both arms. On lossy
+paths mean excess handshake time falls **27.59 → 16.99 ms, −38.4 %, 95 % CI [5.2, 16.0] ms**, with
+**medians unchanged** (it is a tail result) and retransmission **rates unchanged** (13.47 % vs
+13.50 %). It also refuted two of its own pre-registered claims: the floor stops binding on the RTO at
+exactly 100 ms RTT, and the high-latency gain comes from the tail-loss-probe timeout instead.
+
+> **Read that result as evidence about the instrument, not as the project's achievement.** The
+> mechanism (per-socket RTO tuning) is prior art, the 8 ms floor is this kernel's minimum rather than a
+> tuned optimum, and the safety evidence stops at the handshake's last byte. **The optimisation this
+> project will be judged on is still to be designed and built by the author** — see
+> `docs/ADDING-AN-OPTIMISATION.md` and `docs/STRIPE-YOUNG-SCIENTIST.md` §7.1. Full write-up:
+> **`docs/RESULTS-ARMS.md`**.
+>
+> **While a sweep runs, this machine is a latency benchmark: do not `cargo build`, `cargo test`,
+> `pytest` or start any load generator** — that has already contaminated a run once. Nothing is running
+> now; confirm with `pqbench list-runs` before anything CPU-heavy.
 
 **The segmentation fix is implemented (`pqbench/netns.py`), gated in `check-env --full`, and the gate
 has been executed under root and PASSED** — 1 MSS in both directions. It wrote no log file, and the
 captures it measured have since been overwritten (see below), so the pass is *recorded* rather than
-re-derivable; re-running it with `2>&1 | tee` is `docs/HANDOFF.md`'s action 7.
+re-derivable; re-running it with `2>&1 | tee` is `docs/HANDOFF.md`'s §7 action 4.
 
 > **Known provenance defect.** `runs/<run_id>/pcaps/` is derived from `run_id`, and `run_id` restarts
 > at 1 in every database — so run #1, `cliff.db` and `results-arms.db` all claim the same filenames,
@@ -88,25 +121,34 @@ re-derivable; re-running it with `2>&1 | tee` is `docs/HANDOFF.md`'s action 7.
 
 | document | what it is | who should read it |
 |---|---|---|
-| `docs/HANDOFF.md` | project state, all three datasets with an explicit can-support / cannot-support verdict each, the research situation, eleven ordered next actions with exact commands, twenty-four gotchas | **start here** — anyone, human or AI, picking the project up cold |
-| `docs/STRIPE-YOUNG-SCIENTIST.md` | **the competition entry's argument**: the question, a seven-link attackable chain of reasoning, the evidence for each link with its statistics, the optimisation and its pre-registered success/failure criteria, an eight-row prior-art table with what each source leaves open, and ten stated limitations | a judge, a supervisor, or anyone who wants to know what is claimed as novel and where to attack it |
+| `docs/HANDOFF.md` | project state, the **baseline / worked example / still-to-be-built** split, all three datasets with an explicit can-support / cannot-support verdict each, the ordered next actions with exact commands, twenty-four gotchas, §10 **the Mac migration checklist** and §11 a one-screen final handoff | **start here** — anyone, human or AI, picking the project up cold |
+| `docs/STRIPE-YOUNG-SCIENTIST.md` | **the competition entry's argument, baseline-first**: a framing box saying what is and is not claimed, the question, a seven-link attackable chain of reasoning with the statistics for each link, §4 = the worked example confined to one bounded section, an eight-row prior-art table with what each source leaves open, ten stated limitations, and §7.1 = what the author's own optimisation must satisfy | a judge, a supervisor, or anyone who wants to know what is claimed as novel and where to attack it |
 | `docs/RESULTS-CLIFF.md` | `cliff.db`'s findings: seven verdicts, the crossing points, the split-state test with its classical placebo, the fast-retransmit failure measured directly, the recovery-mode decomposition, five threats to validity, and a query appendix so every number can be re-derived | anyone who wants to cite, review or re-derive **the project's strongest result** |
 | `docs/RESULTS-RUN-1.md` | run #1's findings and verdicts, every number re-derived from `results.db` with a provenance tag, per-cell tables, the pre-fix validity threat in full | anyone who wants to cite, review or re-derive a run-#1 result |
+| `docs/RESULTS-ARMS.md` | **the worked example's write-up — an appendix to the two results documents above, not a peer of them**: `base` vs `rto_low`, safety cells first, the headline (−38.4 % excess handshake time), the two-timer mechanism, the two pre-registration errors it exposed, and §1.8's Linux placement fact (a floor set after `accept` is a no-op) | anyone citing or reviewing the intervention — and anyone about to build one, as the template. **Never cite it as the project's optimisation** |
+| `docs/ADDING-AN-OPTIMISATION.md` | the operational recipe for designing, building, running and defending **your own** intervention on this harness: the plumbing, the pre-registration, the kill switch, and the mistakes here that produced wrong answers | **the author of the next intervention** — which is the project's actual contribution |
 | `docs/MLKEM768-BOTTLENECKS.md` | the bottleneck survey: which widely-repeated ML-KEM performance claims are REAL, CONDITIONAL, FOLKLORE or actually about ML-DSA — each with its source and, where possible, a local control. §3.2 holds the authoritative run-#1 time budget | **read before repeating any number about post-quantum cost**, including your own |
 | `docs/SETUP-WSL.md` | the long form of §1–§3 below: zero-to-sweep on Windows 11 + WSL2, with a 17-entry troubleshooting section built from the real failures | anyone building the reference environment from nothing |
-| `docs/SETUP-MACOS.md` | what a Mac can and cannot do (the Rust core does **not** compile on macOS as shipped), and four ways to get a real sweep run from one | Mac users, and anyone choosing where to run the corrected re-run |
+| `docs/MOVING-TO-MAC.md` | **the Mac route document / final handoff**: what to do on day one and in what order, how to reach this WSL2 measurement box from a Mac over Tailscale, what the macOS build of the core does and does not report, and the alternatives ranked | anyone continuing this project from a Mac — read it with `docs/HANDOFF.md` §10 |
+| `docs/SETUP-MACOS.md` | the macOS platform reference: what runs natively, why the measurement path is Linux-only line by line, timing fidelity under a hypervisor, four ways to get a real sweep from a Mac, and a register of unverified claims. The core now builds on Darwin but cannot report `total_retrans`, so **no dataset row may ever come from a Mac** | Mac users, and anyone choosing where to run the corrected re-run |
 | `docs/SPEC.md` | the original brief: what was asked for, the environment mandate, the §1.1 kernel gate | anyone questioning *why* something is the way it is |
 | `docs/DESIGN.md` | **the contracts.** Every interface, CLI shape and DB column, plus §13's 31-entry decisions log | anyone changing code — the design wins when code and design disagree |
 | `docs/IMPLEMENTATION-NOTES.md` | every deviation from the design and every bug found and fixed, with the evidence | anyone debugging, or wondering whether a surprise is already known |
-| `docs/RESEARCH-DIRECTION.md` | prior art, why a measurement study alone is not a contribution, the FEC post-mortem, and the HS-RTO / FLARE-minimal proposals. **Its §1 and §4 are partly superseded — it opens with a banner saying which parts and why** | anyone planning the next phase of work |
+| `docs/RESEARCH-DIRECTION.md` | prior art, why a measurement study alone is not a contribution, the FEC post-mortem, and the HS-RTO / FLARE-minimal proposals. **Its §1, §2, §4 and §6 are partly superseded — it opens with a banner saying which parts and why, including that its HS-RTO recommendation and supervisor pitch do not settle what the contribution is** | anyone planning the next phase of work |
 | `docs/research/netns-netem.md` | namespace + veth + netem mechanics, including the §11 self-test the root check implements | anyone touching `netns.py` or the emulation |
 | `docs/research/pcap-analysis.md` | the pcap analysis approach and the duration model | anyone touching `capture.py` or the duration estimates |
 | `docs/research/rust-api.md` | rustls / aws-lc-rs API notes gathered before the build | anyone touching `pqbench-core` |
 | `docs/DASHBOARD-DESIGN.md` | the `pqbench watch` page design | anyone changing the dashboard |
 | `docs/DEPENDENCIES.md` | every apt, cargo and pip dependency at the exact version verified on the reference machine | anyone reproducing the environment |
+| `data/README.md` | the shipped datasets: what each contains, how to gunzip it, and the caveat that travels with it | anyone about to analyse a database instead of running a sweep |
+| `docs/LIST-GROUPS.json`, `docs/qa/` | a captured `pqbench-core list-groups` (the provider's real group codepoints) and 30 dashboard QA screenshots | anyone verifying the group mapping or the dashboard |
+| `pqbench-core/README-BUILD.md` | how to build the Rust core on its own, outside the Makefile | anyone building the core by hand |
 
-`data/README.md` describes the shipped datasets (`data/run1-results.db.gz`, 4.8 MB, and
-`data/cliff-results.db.gz`, 1.5 MB) and the tidy CSVs behind the smoke figures.
+`data/README.md` describes the shipped datasets — `data/run1-results.db.gz` (4.8 MB) and
+`data/cliff-results.db.gz` (1.5 MB), the **baseline**, plus `data/arms-results.db.gz` (2.9 MB), the
+**worked example** — and the tidy CSVs behind the smoke figures. All three gunzip to a database that
+every analysis command reads, so nothing has to be re-measured to re-derive any published number
+(including on a Mac: `docs/HANDOFF.md` §10).
 
 ---
 

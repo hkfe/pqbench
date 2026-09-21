@@ -20,8 +20,10 @@ const SNI: &str = "pqbench.local";
 /// Must track `result::SCHEMA_VERSION` (an integration test cannot import the bin crate).
 const SCHEMA_VERSION: u32 = 2;
 /// Linux `TCP_RTO_MIN` = HZ/5; also `net.ipv4.tcp_rto_min_us`'s default.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const DEFAULT_RTO_MIN_US: u32 = 200_000;
 /// `rto.rs::DEFAULT_RTO_MIN_US` (2 jiffies at CONFIG_HZ=250).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const LOW_RTO_MIN_US: u32 = 8_000;
 
 fn scratch(tag: &str) -> PathBuf {
@@ -176,7 +178,12 @@ fn assert_success_pair(client: &Value, server: &Value, kex: &str, depth: u64, ch
         assert!(v["recovery"]["requested_us"].is_null(), "{role}");
         assert!(v["recovery"]["restored_us"].is_null(), "{role}");
         assert!(v["recovery"]["error"].is_null(), "{role}");
+        // `TCP_RTO_MIN_US` is Linux-only (DESIGN.md §13.32): off Linux the control arm has
+        // nothing to read, and says so with a null rather than a made-up default.
+        #[cfg(target_os = "linux")]
         assert_eq!(v["recovery"]["applied_us"], DEFAULT_RTO_MIN_US, "{role}");
+        #[cfg(not(target_os = "linux"))]
+        assert!(v["recovery"]["applied_us"].is_null(), "{role}");
         assert_eq!(v["transport"], "tcp", "{role}");
         assert_eq!(v["cert_chain_len"], depth, "{role}");
         assert_eq!(u(&v["peer_cert_chain_bytes"]), chain_bytes, "{role}");
@@ -188,7 +195,20 @@ fn assert_success_pair(client: &Value, server: &Value, kex: &str, depth: u64, ch
             u(&v["read_calls"]) > 0 && u(&v["write_calls"]) > 0,
             "{role}"
         );
-        assert!(v["tcp_info"].is_object(), "{role}");
+        // The tcp_info block is always present. On Linux every field is populated; off Linux
+        // the fields with no faithful equivalent are null and the retransmission counter --
+        // the authoritative loss measurement -- is NEVER invented (DESIGN.md §13.32).
+        assert!(v.get("tcp_info").is_some(), "{role}");
+        #[cfg(target_os = "linux")]
+        {
+            assert!(v["tcp_info"].is_object(), "{role}");
+            assert!(u(&v["tcp_info"]["snd_mss"]) > 0, "{role}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(
+            v["tcp_info"].is_null() || v["tcp_info"]["total_retrans"].is_null(),
+            "{role}: a retransmission count off Linux must be absent, not derived"
+        );
         assert!(
             v["local_addr"].as_str().unwrap().starts_with("127.0.0.1:"),
             "{role}"
@@ -897,6 +917,10 @@ fn gen_certs_reuses_without_force_and_records_manifest() {
 /// the connected and the accepted socket before the first TLS byte, the readback confirms the
 /// kernel took it, and `restored_us` confirms the default is back before the connection is used
 /// for anything else. `base` must be untouched.
+/// Linux only: `TCP_RTO_MIN_US` exists nowhere else, so off Linux there is no `rto_low` arm to
+/// exercise (DESIGN.md §13.32) — `an_impossible_rto_floor_fails_the_trial` covers what the
+/// other platforms do instead, which is refuse the arm.
+#[cfg(target_os = "linux")]
 #[test]
 fn both_recovery_arms_handshake_over_loopback() {
     let dir = scratch("arms");
@@ -986,6 +1010,9 @@ fn both_recovery_arms_handshake_over_loopback() {
 
 /// A floor the kernel refuses must FAIL the trial (exit 2, `config`), never silently degrade to
 /// the default: an `rto_low` row that actually ran at 200 ms would poison the comparison.
+///
+/// This holds on every platform: off Linux the option does not exist at all, so EVERY `rto_low`
+/// floor is impossible and the trial fails the same way (DESIGN.md §13.32).
 #[test]
 fn an_impossible_rto_floor_fails_the_trial() {
     let dir = scratch("armbad");

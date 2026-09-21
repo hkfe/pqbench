@@ -9,6 +9,30 @@ from the database, with the queries, and the threats to validity stated in full.
 138 MB). **Written:** 2026-09-21. **Status of the dataset:** complete, zero failures, and **pre-fix** —
 see §5, which is a threat to validity you must read before you use §2's key-exchange verdict for anything.
 
+> ### Where this run sits, and the one caveat that travels with every number in it
+>
+> **This run is part of the BASELINE, which is what the project claims.** The baseline is the harness
+> plus this run and the post-fix MTU sweep in `docs/RESULTS-CLIFF.md` — which is the headline result, and
+> which this run's design motivated. The `base` vs `rto_low` recovery-arm run in `results-arms.db`
+> (`docs/RESULTS-ARMS.md`) is a **worked example** showing the harness can evaluate an intervention
+> against a control; it is **not** the project's optimisation, and that optimisation is still to be
+> designed and built by the author (`docs/ADDING-AN-OPTIMISATION.md`). Nothing in this document depends
+> on that arm.
+>
+> **Two results, two different standings — state both whenever you cite this run.** The
+> **certificate** verdict stands: ML-DSA-44 raises the retransmission rate **7.87 % → 11.11 %, +3.24 pp,
+> z = 5.75**, and it survives the pre-fix defect comfortably (a ~4-segment difference against an
+> artefact that costs ~1 segment of sensitivity). The **key-exchange** verdict is **NOT RESOLVED** — never
+> "no effect", never "null", never "the key exchange is free". Its effect size sits exactly in the range
+> the `tcp_min_tso_segs = 2` artefact could mask (§5), and post-fix, with MTU swept, `cliff.db` measures
+> **+3.43 pp** once the post-quantum ClientHello splits. The rule: **quote §2's certificate number
+> freely; quote §2's key-exchange number only with "pre-fix, NOT RESOLVED" attached.**
+>
+> **No number, statistic, query or conclusion below this box has been changed.** Three verdict
+> *labels* were tightened to match this rule — Verdict 1's heading and §7's item 2 now read **NOT
+> RESOLVED** where they read "not significant" — and a pointer to the post-fix result was added beside
+> each. The arithmetic is untouched.
+
 ## How to read the provenance tags
 
 Every number in this document carries one of three tags. Nothing is asserted without one.
@@ -147,7 +171,12 @@ trials per key-exchange arm, 5,400 per certificate arm. Intervals are Wald 95 % 
 two independent proportions; `z` is the two-proportion pooled-variance statistic; "significant"
 means |z| ≥ 1.96 (two-sided α = 0.05).
 
-### Verdict 1 — Post-quantum key exchange: **NOT SIGNIFICANT** `[DB]`
+### Verdict 1 — Post-quantum key exchange: **NOT RESOLVED** `[DB]`
+
+*(Not significant at this sample size, on a grid fixed at MTU 1500, on pre-fix data whose sensitivity
+to exactly this one-segment difference was later found to be roughly halved — §5. Report it as **NOT
+RESOLVED**, never as "no effect". The table's per-arm `NOT SIGNIFICANT` cells are the statistical
+label for the individual test, not the verdict on the question.)*
 
 | Arm | Retransmitting trials | Rate (95 % CI) | Δ vs Sparrow | 95 % CI on Δ | z | Verdict |
 |---|---|---|---|---|---|---|
@@ -161,9 +190,11 @@ Both post-quantum arms sit *above* the classical baseline, in the order
 `classical < hybrid < pq_only`, which is the direction theory predicts — but **the effect is roughly
 half the width of the interval the harness can resolve at this sample size** (§4.2), and the ordering
 is not stable under slicing (in §3.1 Osprey falls *below* Sparrow at 100 ms and with an ECDSA
-certificate, and Falcon falls below both at 1 % loss). This is a null result at the resolution achieved, not
-evidence of no effect. §4 quantifies the resolution; §5 explains why this particular null is the one
-the segmentation bug could have manufactured.
+certificate, and Falcon falls below both at 1 % loss). This is **NOT RESOLVED** — a null at the
+resolution achieved, not evidence of no effect. §4 quantifies the resolution; §5 explains why this
+particular null is the one the segmentation bug could have manufactured. Post-fix, with the MTU swept
+instead of held at 1500, the question *is* resolved in the other direction: `docs/RESULTS-CLIFF.md`
+measures **+3.43 pp** once the post-quantum ClientHello stops fitting one segment.
 
 ### Verdict 2 — Post-quantum certificate: **SIGNIFICANT** `[DB]`
 
@@ -714,8 +745,9 @@ flight; 12,109 B ML-DSA chain) are **not from run #1**, which ran depth 1 only (
    link by **+3.24 pp ±1.10 (7.87 % → 11.11 %, z = 5.75, SIGNIFICANT)**, and when a retransmission
    lands it costs 2–3 RTTs. The mechanism is measured and unambiguous: the server's first flight goes
    from 2 to 6 wire data frames. This verdict survives the segmentation defect.
-2. Post-quantum **key exchange** shows **no significant effect** (+0.56 pp, z = 0.81 for hybrid;
-   +0.67 pp, z = 0.97 for ML-KEM-only) — but the effect size predicted by the measured frame counts
+2. Post-quantum **key exchange** is **NOT RESOLVED** here: the difference is not significant
+   (+0.56 pp, z = 0.81 for hybrid; +0.67 pp, z = 0.97 for ML-KEM-only) — but the effect size predicted
+   by the measured frame counts
    (+0.8–1.4 pp from one extra s2c segment) is **at or below the harness's ±1.35 pp resolution**, and
    the pre-fix 2-segment drop granularity roughly halves the harness's sensitivity to exactly that
    one-segment difference. **This is an unresolved question, not a negative result.**
