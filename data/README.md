@@ -83,3 +83,33 @@ con = sqlite3.connect("file:cliff.db?mode=ro", uri=True)
 
 Warm-ups are stored with `is_warmup = 1` and must be excluded from every
 statistic. Failures are stored too, with their `error_kind` — they are data.
+
+## `arms-results.db.gz`
+
+The optimisation experiment (`sweep-arms.yaml`). 10,000 trials, zero failures,
+2 h 01 m. Every cell was run twice, interleaved, so the two arms share network
+conditions exactly.
+
+- `base`: today's behaviour, byte-for-byte unchanged, no `setsockopt` at all.
+- `rto_low`: TCP's retransmission-timeout floor lowered from 200 ms to 8 ms for
+  the duration of the handshake only, then restored.
+
+Grid: latency {0, 20, 50, 100, 200} ms x per-direction loss {0, 0.5, 1, 2, 5} %
+x hybrid key exchange x certificates {ecdsa_p256, mldsa44} x depth 1 x 2 arms
+x 100 repetitions.
+
+Result: excess handshake time on lossy paths falls 27.59 ms -> 16.99 ms, a 38.4%
+reduction (95% CI 5.2 to 16.0 ms). The safety control passed: zero spurious
+retransmissions in either arm on clean links.
+
+Full analysis, including two pre-registration errors it exposed:
+`../docs/RESULTS-ARMS.md`.
+
+```bash
+gunzip -k data/arms-results.db.gz && mv data/arms-results.db results-arms.db
+```
+
+Packet captures for this run (94 MB, 10,000 files) are archived outside the
+repository at `~/pqbench-archive/run-arms-pcaps.tar.gz`. They are the only way
+to settle the probe-versus-timeout question left open in `RESULTS-ARMS.md` §8.7,
+and the next sweep would overwrite them.
