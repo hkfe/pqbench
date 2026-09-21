@@ -579,9 +579,12 @@ comparison is only clean if the only thing that changed is the segmentation guar
 
 Third, in all cases: **`check-env --full` then `smoke` before `sweep`, every time, on every new
 host.** That root-only validity gate — which sets and reads back `tcp_min_tso_segs=1` and
-`gso_max_segs=1` — **has never been executed anywhere**, on any machine. Whatever option you pick,
-you will be the first person to run it. Treat its output as the real go/no-go, and if it passes,
-say so in the handoff notes, because that fact does not exist yet.
+`gso_max_segs=1` and then measures first-pass hole sizes — **has been executed once, on the reference
+WSL2 machine, and it passed** (1 MSS in both directions: s2c 20 of 21, c2s 27 of 27). It has **never
+been executed on macOS under any virtualisation option**, and even the reference run left no log file.
+So treat its output as the real go/no-go on whatever host you pick, **capture it**
+(`… check-env --full 2>&1 | tee check-env-full.log`), and record the result in the handoff notes —
+because a captured artefact still does not exist for any machine.
 
 ---
 
@@ -653,7 +656,7 @@ place above.
 | 4 | `check-env` exits 1 with the three failures of §2.6 | Reasoned from `EnvChecker`'s code paths; not executed on macOS. |
 | 5 | Docker Desktop's shipped VM kernel has `sch_netem` | **Only upstream LinuxKit 6.12.x `config-aarch64` was verified.** Docker Desktop's actual kernel version and config were not. Run the gate. |
 | 6 | Lima's / Colima's / Podman's default guest images have `sch_netem` | Verified that Ubuntu ships it in the base `linux-modules-<ver>-<flavour>` package (noble contents index, several flavours). The specific kernel flavour in each tool's current default image was not checked. Run the gate. |
-| 7 | netem's delay accuracy under Virtualization.framework passes the harness's `max(2 ms, 10 %)` ping gate | **Never tested, anywhere.** The gate itself (`check-env --full`) has never been executed on any machine, including the reference one. |
+| 7 | netem's delay accuracy under Virtualization.framework passes the harness's `max(2 ms, 10 %)` ping gate | **Never tested on macOS, under any option.** `check-env --full` has been run once on the reference WSL2 machine and passed, but it left no log, and nothing has been run under Virtualization.framework. |
 | 8 | Parallels Desktop / VMware Fusion behaviour | Not investigated beyond "a full Ubuntu VM is a normal Ubuntu". |
 | 9 | Darwin `tcpi_srtt` / `tcpi_rttvar` / `tcpi_rto` units | Believed to be milliseconds; **not checked against xnu**. Must be verified before anyone maps them. |
 | 10 | The Docker time-drift figures (~2 ms / 3 s, ~666 ppm, SNTP resync every 30 s) | Verified as quoted from Docker's engineering blog, but that measurement is wall-clock drift on the older Intel/Hypervisor.framework stack. It is **not** a measurement of `CLOCK_MONOTONIC` jitter, of Apple Silicon, or of netem. Cited as evidence that the hazard is real, not as a figure for your machine. |

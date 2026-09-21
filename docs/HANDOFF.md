@@ -19,9 +19,11 @@ competition situation, the ordered next actions and the traps.
 ## 1. Orientation (read this paragraph even if you read nothing else)
 
 `pqbench` asks one question: **what does post-quantum cryptography cost TLS 1.3 on the network,
-as opposed to in the CPU?** A post-quantum ClientHello carries a 1216-byte ML-KEM-768 key share
-and an ML-DSA-44 chain pushes the server's first flight past the initial congestion window, so
-both may cost extra *packets*, and extra packets cost retransmissions and timeouts on a lossy
+as opposed to in the CPU?** A post-quantum ClientHello carries a 1216-byte ML-KEM-768 key share,
+and an ML-DSA-44 chain grows the server's first flight from ~750 B to ~7.8 kB at depth 1 (and past
+the 14,480-byte initial congestion window at depth 3 — **not** at depth 1, which is all any dataset
+here has; the largest flight measured is 7,789 B = 53.8 % of the window). So both may cost extra
+*packets*, and extra packets cost retransmissions and timeouts on a lossy
 link. The harness preserves packet boundaries end to end: a Rust core (`pqbench-core`,
 rustls 0.23.45 + aws-lc-rs 1.18.1) performs exactly **one** instrumented handshake per process
 and prints a JSON `TrialResult`; a Python orchestrator (`pqbench`) drives thousands of those
@@ -58,21 +60,29 @@ it substantially. The measurement work is the evidence base for the optimisation
 
 Everything lives at `/home/heliosfr/pqbench` on the **WSL2 filesystem** (Ubuntu, kernel
 6.18.33.2-microsoft-standard-WSL2, Python 3.14.4 in `.venv`). Verified against the tree on
-2026-09-21. **One commit so far** (`7f2e4e2` "pqbench: post-quantum TLS handshake benchmark
-harness"); the whole second phase (recovery arms, MTU axis, schema v3, `rto.rs`, the bottleneck
-survey) is **staged but uncommitted** — 41 files, +4,223 / −171. Remote: `h1kv/pqbench`, private.
+2026-09-21. **Two commits, both on `main`:** `7f2e4e2` "pqbench: post-quantum TLS handshake benchmark
+harness" (the first phase) and **`de57e00`** "MTU cliff experiment, ML-KEM-768 bottleneck survey, and
+the recovery-arm optimisation" (2026-09-21 19:39, 48 files, +6,977 / −548 — the second phase:
+recovery arms, MTU axis, schema v3, `rto.rs`, the bottleneck survey and this documentation set).
+Remote: `h1kv/pqbench`, private.
+
+> **Reproducibility caveat on the in-flight run.** `runs.git_commit` on `results-arms.db` records
+> **`7f2e4e2`**, which does **not** contain `rto.rs` — the sweep was started before the second phase
+> was committed. The code it is actually running is what `de57e00` now contains, but the dataset does
+> not say so. Note it in `docs/RESULTS-ARMS.md` when writing the run up; do not let a reader resolve
+> `runs.git_commit` and conclude the intervention does not exist.
 
 ### 2.1 Reading order
 
 | # | File | Lines | Why |
 |---|---|---|---|
 | 1 | `docs/HANDOFF.md` | (this) | state, datasets, next actions |
-| 2 | `docs/STRIPE-YOUNG-SCIENTIST.md` | ~640 | **the competition entry's argument**: the seven-link chain, what is claimed as novel, against which prior art, and ten stated limitations. **Where that document and this one disagree about what is being claimed, it wins — it is the entry** |
-| 3 | `docs/RESULTS-CLIFF.md` | 1300 | **the strongest result, re-derived with its queries**: the MTU/ClientHello-boundary run. Seven verdicts, the fast-retransmit measurement, the recovery decomposition, five threats to validity including the pcap provenance defect, a twelve-block query appendix |
-| 4 | `README.md` | 512 | operator's guide: setup, build, sweep, the sudo model, every measured column, troubleshooting |
-| 5 | `docs/RESULTS-RUN-1.md` | 929 | run 1's verdicts, every number re-derived from the DB with a provenance tag, §5 = the validity threat in full |
+| 2 | `docs/STRIPE-YOUNG-SCIENTIST.md` | 671 | **the competition entry's argument**: the seven-link chain, what is claimed as novel, against which prior art, and ten stated limitations. **Where that document and this one disagree about what is being claimed, it wins — it is the entry** |
+| 3 | `docs/RESULTS-CLIFF.md` | 1289 | **the strongest result, re-derived with its queries**: the MTU/ClientHello-boundary run. Seven verdicts, the fast-retransmit measurement, the recovery decomposition, five threats to validity including the pcap provenance defect, a twelve-block query appendix |
+| 4 | `README.md` | 570 | operator's guide: setup, build, sweep, the sudo model, every measured column, troubleshooting |
+| 5 | `docs/RESULTS-RUN-1.md` | 943 | run 1's verdicts, every number re-derived from the DB with a provenance tag, §5 = the validity threat in full |
 | 6 | `docs/MLKEM768-BOTTLENECKS.md` | 395 | the bottleneck survey: which popular ML-KEM performance claims are true, which are ML-DSA's, which are unsourced. **Read before repeating any number about PQ cost.** Its §3.2 holds the authoritative run-1 time budget |
-| 7 | `docs/RESEARCH-DIRECTION.md` | 506 | prior art, why a measurement study is not a contribution, HS-RTO and FLARE-minimal. **Its §1 and §4 are partly superseded** — read its own banner and §4 "Known-broken" below before quoting a number from it |
+| 7 | `docs/RESEARCH-DIRECTION.md` | 550 | prior art, why a measurement study is not a contribution, HS-RTO and FLARE-minimal. **Its §1 and §4 are partly superseded** — read its own banner and §4 "Known-broken" below before quoting a number from it |
 | 8 | `docs/SPEC.md` | 403 | what was originally asked for |
 | 9 | `docs/DESIGN.md` | 1995 | **the contracts.** Every interface, CLI shape, DB column, and §13's decisions log |
 | 10 | `docs/IMPLEMENTATION-NOTES.md` | 1921 | every deviation from the design and every bug found and fixed, with evidence |
@@ -404,7 +414,10 @@ grid without saying so would invalidate the boundary result.
 - No chain-depth sweep (`chain_depths: [1]` everywhere; `[1,2,3]` = 45,000 trials).
 - No `packets`-table data (`capture_packets: false` in every grid; the table is empty).
 - No Condor in any dataset (deliberate, §3.4). No 0/50/200 ms MTU cells. No CI, no release
-  packaging. **The second phase is uncommitted.**
+  packaging. *(The second phase **is** now committed — `de57e00`, §2.)*
+- **No per-database pcap directory.** `runs/<run_id>/pcaps/` collides across databases and has already
+  destroyed one dataset's captures (§3.2). §7 action 3.
+- **No boundary figure**, and no figures at all for any real run (§7 actions 5–6).
 
 ---
 
@@ -508,7 +521,7 @@ every database read-only unless you are the sweep.
 | **8** | `.venv/bin/python -m pqbench sweep --config sweep.yaml --db results-run2.db` (≈3 h, needs a TTY for sudo), **or** resume the aborted post-fix run: `.venv/bin/python -m pqbench sweep --config sweep.yaml --db results.db --resume 2 --allow-env-drift` | **The post-fix full grid.** This is the only thing that can settle run 1's unresolved key-exchange arm at 1-MSS resolution. Prefer a **new DB file** — `results.db` carries the v2 `UNIQUE` key (§4) and should stay frozen as the pre-fix baseline. The resume needs `--allow-env-drift`: the binary was rebuilt at 14:25, after run 2 started at 12:13. |
 | 8a | in a second shell, as your normal user: `.venv/bin/python -m pqbench watch --db results-run2.db` → `http://127.0.0.1:8787` | watch a 3 h run without tailing 15,000 log lines |
 | **9** | Re-derive §5's headline numbers on post-fix data; add **`docs/RESULTS-RUN-2.md`** (a *different* document from `RESULTS-ARMS.md`) | Closes the one open scientific question in the measurement work. |
-| 10 | Commit the staged second phase (41 files, +4,223/−171). `runs.git_commit` on the arms run records `7f2e4e2`, which does **not** contain `rto.rs` — so the running experiment's code is not in any commit | reproducibility |
+| ~~10~~ | ~~Commit the staged second phase~~ — **DONE**, as `de57e00` (48 files, +6,977/−548), 2026-09-21 19:39. What remains is the caveat in §2: `runs.git_commit` on the arms run still records `7f2e4e2`, which predates `rto.rs`. Record that in `docs/RESULTS-ARMS.md` | reproducibility |
 | 11 | Optional: `rm -rf runs/2/pcaps` (37 MB) once analysed. **`runs/1/pcaps` is now the arms run's captures, not run 1's or cliff's** (§3.2) — check what you are deleting | disk; every number is already in the DB |
 
 On a fresh machine, before any of the above: `README.md` §1 (apt packages, rustup **inside** WSL2,
