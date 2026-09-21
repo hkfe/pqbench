@@ -36,6 +36,8 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
 from pqbench.analysis.plots import (
+    ARM_CSV_HEADER,
+    ARM_FIGURE,
     CERT_LINESTYLE,
     CSV_HEADER,
     FALLBACK_STYLE,
@@ -51,6 +53,11 @@ from pqbench.analysis.plots import (
 )
 from pqbench.analysis.queries import (
     CONDITION_FIELDS,
+    ArmKey,
+    ArmQueries,
+    BoundaryKey,
+    BoundaryQueries,
+    Incidence,
     NS_TO_MS_METRICS,
     PACKET_COUNT_METRICS,
     PERCENTILE_METHOD,
@@ -696,8 +703,8 @@ class TestPlotter:
         assert first.csv.read_bytes() == second.csv.read_bytes()
 
     def test_kex_colours_are_fixed_per_group(self) -> None:
-        assert list(KEX_STYLE) == ["classical", "hybrid", "pq_only"]
-        assert len({colour for colour, _ in KEX_STYLE.values()}) == 3
+        assert list(KEX_STYLE) == ["classical", "hybrid", "pq_only", "pq_only_1024"]
+        assert len({colour for colour, _ in KEX_STYLE.values()}) == len(KEX_STYLE)
 
     def test_csv_row_formatting(self) -> None:
         row = CsvRow(FIGURES[2], None, None, None, "hybrid", CERT, 1, "bytes_total", "p50", None, 3900.0, 54)
@@ -937,11 +944,12 @@ class TestCodenameLabels:
     """DASHBOARD-DESIGN section 1.1: codenames in every human-facing string, config names in the data."""
 
     def test_kex_style_colours_are_the_fixed_codename_palette_slots(self) -> None:
-        assert list(KEX_STYLE) == list(ordered_configs()) == ["classical", "hybrid", "pq_only"]
+        assert list(KEX_STYLE) == list(ordered_configs()) == ["classical", "hybrid", "pq_only", "pq_only_1024"]
         colours = [colour for colour, _ in KEX_STYLE.values()]
         assert colours == [CODENAMES[kex].color_light for kex in KEX_STYLE]
-        assert colours == ["#2a78d6", "#eb6834", "#1baf7a"]  # slots 1, 2, 3, never cycled
-        assert [marker for _, marker in KEX_STYLE.values()] == ["o", "s", "^"]
+        # slots 1, 2, 3, 4, never cycled and never re-ranked when a config is added
+        assert colours == ["#2a78d6", "#eb6834", "#1baf7a", "#eda100"]
+        assert [marker for _, marker in KEX_STYLE.values()] == ["o", "s", "^", "D"]
         assert FALLBACK_STYLE[0] not in colours, "the unknown-config grey is not a palette slot"
 
     def test_fig1_and_fig2_legend_entries_are_codename_slash_cert(
@@ -1171,3 +1179,332 @@ class TestRealStorage:
             assert {r["n"] for r in fig1} == {"9"}
         finally:
             repo.close()
+
+
+# --------------------------------------------------------------------------------------------
+# recovery-arm comparison (schema v3): the arm split of the queries and its one figure
+# --------------------------------------------------------------------------------------------
+
+ARM_LATENCIES: Final[tuple[float, ...]] = (0.0, 20.0, 100.0)
+ARM_LOSSES: Final[tuple[float, ...]] = (0.0, 1.0)
+ARM_CERTS: Final[tuple[str, ...]] = ("ecdsa_p256", "mldsa44")
+ARM_REPS: Final[int] = 10
+#: floor each arm's sockets report back, in microseconds (kernel TCP_RTO_MIN vs two jiffies)
+ARM_FLOOR_US: Final[dict[str, int]] = {"base": 200_000, "rto_low": 8_000}
+
+
+def _arm_database(tmp_path: Path) -> tuple[Any, int]:
+    """A two-arm run through the REAL repository, with hand-computable per-cell values.
+
+    Every cell has ``ARM_REPS`` successful non-warm-up trials plus one warm-up and one failure
+    that must never reach a statistic.  In the lossy cells exactly 4 of 10 ``base`` trials and 1
+    of 10 ``rto_low`` trials retransmit; exactly one ``rto_low`` trial in the 0 ms/1 % cells is
+    given a D-SACK duplicate so the spurious path is exercised with a known number.
+    """
+    repository_mod = importlib.import_module("pqbench.storage.repository")
+    models = importlib.import_module("pqbench.storage.models")
+    profiles_mod = importlib.import_module("pqbench.profiles")
+
+    repo = repository_mod.ResultRepository(tmp_path / "arms.db")
+    repo.init_schema()
+    run = models.Run(
+        run_id=None, started_at="2026-09-21T00:00:00Z", finished_at=None, git_commit="arms",
+        rustls_version="0.23.45", provider_version="1.18.1", kernel_version="6.18", cpu_model="c",
+        notes="", status="running", provider_name="aws-lc-rs", wsl_version=None, python_version=None,
+        tcpdump_version=None, ac_power=None, initcwnd=10, capture_point="none",
+        timestamp_precision="nano", loss_model="per_direction",
+        delay_model="rtt_split_half_per_direction", plan_seed=1, warmup_count=1,
+        repetitions=ARM_REPS + 2, sweep_config_json="{}", environment_json="{}",
+        cert_profiles_json="{}", pqbench_version="0.1.0",
+    )
+    run_id = repo.create_run(run)
+    for latency in ARM_LATENCIES:
+        for loss in ARM_LOSSES:
+            profile = profiles_mod.NetworkProfile(latency_ms=latency, loss_pct=loss)
+            for cert in ARM_CERTS:
+                for arm, floor in ARM_FLOOR_US.items():
+                    hits = 0 if loss == 0 else (4 if arm == "base" else 1)
+                    for rep in range(ARM_REPS + 2):
+                        is_warmup = rep == 0
+                        success = rep != 1
+                        measured = not is_warmup and success
+                        index = rep - 2  # 0-based index among the measured trials
+                        retrans = int(measured and 0 <= index < hits)
+                        dsack = int(measured and arm == "rto_low" and loss > 0 and latency == 0.0 and index == 0)
+                        repo.insert_trial(models.Trial(
+                            run_id=run_id, profile_id=profile.profile_id, latency_ms=latency,
+                            jitter_ms=0.0, loss_pct=loss, mtu=1500, configured_rtt_ms=latency,
+                            kex_group="hybrid", cert_profile=cert, chain_depth=1, recovery_arm=arm,
+                            repetition_index=rep, is_warmup=is_warmup, success=success,
+                            handshake_ns=int((latency + 1 + retrans * floor / 1000.0) * 1e6),
+                            started_at="2026-09-21T00:00:01Z",
+                            client_rto_min_us=floor, server_rto_min_us=floor,
+                            client_tcpi_total_retrans=retrans, server_tcpi_total_retrans=0,
+                            client_tcpi_total_rto=retrans, server_tcpi_total_rto=0,
+                            client_tcpi_total_rto_time_ms=retrans * (floor // 1000),
+                            server_tcpi_total_rto_time_ms=0,
+                            client_tcpi_dsack_dups=dsack, server_tcpi_dsack_dups=0,
+                            client_tcpi_rto_us=floor + 4_000, server_tcpi_rto_us=floor + 4_000,
+                            recovery_late_set=False,
+                        ))
+    repo.finish_run(run_id, status="finished", finished_at="2026-09-21T01:00:00Z")
+    return repo, run_id
+
+
+def read_arm_csv(path: Path) -> list[dict[str, str]]:
+    """``read_csv`` for the arm figure, whose header is :data:`ARM_CSV_HEADER`."""
+    with path.open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        assert reader.fieldnames == list(ARM_CSV_HEADER)
+        return [dict(row) for row in reader]
+
+
+class TestRecoveryArms:
+    def test_repository_splits_rows_by_arm(self, tmp_path: Path) -> None:
+        repo, run_id = _arm_database(tmp_path)
+        try:
+            assert repo.recovery_arms(run_id) == ["base", "rto_low"]  # control first
+            rows = repo.fetch_arm_rows(run_id, ["handshake_ns", "client_rto_min_us"])
+            # warm-ups and failures are excluded, exactly as fetch_metric_rows does
+            expected = len(ARM_LATENCIES) * len(ARM_LOSSES) * len(ARM_CERTS) * 2 * ARM_REPS
+            assert len(rows) == expected
+            assert {r.recovery_arm for r in rows} == {"base", "rto_low"}
+            assert {r.values["client_rto_min_us"] for r in rows if r.recovery_arm == "base"} == {200_000}
+            assert {r.values["client_rto_min_us"] for r in rows if r.recovery_arm == "rto_low"} == {8_000}
+            # the effective RTO is what proves the arm changed TCP, and the floor must have been in
+            # place before the SYN exchange on every rto_low trial
+            effective = repo.fetch_arm_rows(run_id, ["client_tcpi_rto_us", "recovery_late_set"])
+            by_arm = {a: {r.values["client_tcpi_rto_us"] for r in effective if r.recovery_arm == a}
+                      for a in ("base", "rto_low")}
+            assert by_arm == {"base": {204_000}, "rto_low": {12_000}}
+            assert {r.values["recovery_late_set"] for r in effective} == {0}
+            with pytest.raises(ValueError):
+                repo.fetch_arm_rows(run_id, ["definitely_not_a_column"])
+        finally:
+            repo.close()
+
+    def test_arm_queries_percentiles_incidences_and_floors(self, tmp_path: Path) -> None:
+        repo, run_id = _arm_database(tmp_path)
+        try:
+            arms = ArmQueries(repo)
+            assert arms.available
+            assert arms.arms(run_id) == ["base", "rto_low"]
+            # the dataset's own proof of what each arm did to the sockets
+            assert arms.applied_floors_us(run_id) == {"base": {200_000}, "rto_low": {8_000}}
+
+            table = arms.table(run_id, "handshake_ns")
+            assert len(table) == len(ARM_LATENCIES) * len(ARM_LOSSES) * len(ARM_CERTS) * 2
+            lossless = ArmKey("base", 20.0, 0.0, "mldsa44")
+            assert table[lossless].n == ARM_REPS
+            assert table[lossless].p50 == pytest.approx(21.0)  # no retransmission anywhere
+            assert table[lossless.paired_with("rto_low")].p50 == pytest.approx(21.0)
+            # under loss, 4/10 base trials pay 200 ms and 1/10 rto_low trials pay 8 ms
+            lossy = ArmKey("base", 20.0, 1.0, "mldsa44")
+            # p99 of 10 values interpolates between the 9th and 10th (numpy 'linear'):
+            # base is [21 x 6, 221 x 4] -> 221; rto_low is [21 x 9, 29] -> 21 + 0.91 * 8 = 28.28
+            assert table[lossy].p99 == pytest.approx(221.0)
+            assert table[lossy.paired_with("rto_low")].p99 == pytest.approx(28.28)
+            assert table[lossy.paired_with("rto_low")].p50 == pytest.approx(21.0)
+
+            retrans = arms.incidence(run_id, "retransmitted")
+            assert retrans[lossy] == Incidence(n=ARM_REPS, hits=4)
+            assert retrans[lossy].percent == pytest.approx(40.0)
+            assert retrans[lossy.paired_with("rto_low")].percent == pytest.approx(10.0)
+            assert retrans[ArmKey("base", 20.0, 0.0, "mldsa44")].hits == 0
+            assert arms.incidence(run_id, "rto_fired")[lossy].hits == 4
+
+            # the safety check: exactly one seeded spurious retransmission, and none at 0 % loss
+            spurious = arms.incidence(run_id, "spurious")
+            assert spurious[ArmKey("rto_low", 0.0, 1.0, "mldsa44")] == Incidence(n=ARM_REPS, hits=1)
+            assert all(cell.hits == 0 for key, cell in spurious.items() if key.loss_pct == 0.0), (
+                "a 0 %-loss spurious retransmission is pure harm and must be visible as zero here"
+            )
+            with pytest.raises(ValueError, match="unknown incidence"):
+                arms.incidence(run_id, "nonsense")
+        finally:
+            repo.close()
+
+    def test_arm_figure_writes_three_files_and_a_tidy_csv(self, tmp_path: Path) -> None:
+        repo, run_id = _arm_database(tmp_path)
+        try:
+            out = tmp_path / "arms"
+            output = Plotter(repo, out).recovery_arm_comparison(run_id)
+            assert output.name == ARM_FIGURE
+            assert_output_files(output, out)
+            rows = read_arm_csv(output.csv)
+            assert len(rows) == output.rows
+            assert {r["recovery_arm"] for r in rows} == {"base", "rto_low"}
+            assert {r["metric"] for r in rows} == {
+                "handshake_ms", "retransmitted_pct", "spurious_pct", "rto_fired_pct",
+            }
+            # the spurious rate is in the CSV with the number the fixture seeded
+            seeded = [
+                r for r in rows
+                if r["metric"] == "spurious_pct" and r["recovery_arm"] == "rto_low"
+                and r["latency_ms"] == "0" and r["loss_pct"] == "1" and r["cert_profile"] == "mldsa44"
+            ]
+            assert len(seeded) == 1 and seeded[0]["value"] == "10" and seeded[0]["n"] == "10"
+            # and the figure names the floors it read back, so a reader cannot mistake the arms
+            assert output.png.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+            # one cert profile only
+            single = Plotter(repo, tmp_path / "one").recovery_arm_comparison(run_id, cert_profile="mldsa44")
+            assert {r["cert_profile"] for r in read_arm_csv(single.csv)} == {"mldsa44"}
+        finally:
+            repo.close()
+
+    def test_arm_figure_is_empty_and_says_so_without_arm_rows(
+        self, stand_in: StandInRepository, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A source that cannot serve arm rows (an older repository, a stand-in) must not raise."""
+        plotter = Plotter(stand_in, tmp_path / "none")
+        with caplog.at_level(logging.WARNING, logger="pqbench.analysis.plots"):
+            output = plotter.recovery_arm_comparison(RUN_ID)
+        assert output.rows == 0 and read_arm_csv(output.csv) == []
+        assert_output_files(output, tmp_path / "none")
+        assert [r.getMessage().split(" ")[0] for r in caplog.records] == [ARM_FIGURE]
+
+    def test_render_all_does_not_include_the_arm_figure(self, plotter: Plotter) -> None:
+        """The five SPEC figures are untouched: the arm comparison is opt-in (``analyse --arms``)."""
+        assert ARM_FIGURE not in FIGURES
+        outputs = plotter.render_all(RUN_ID)
+        assert [o.name for o in outputs] == list(FIGURES)
+        assert not (plotter.out_dir / f"{ARM_FIGURE}.png").exists()
+
+
+# --------------------------------------------------------------------------------------------
+# the packet-boundary (MTU cliff) experiment
+# --------------------------------------------------------------------------------------------
+
+#: Measured ClientHello sizes on this machine (pqbench-core, MTU 1500, one key share, one suite).
+CLIFF_HELLO_BYTES: Final[dict[str, int]] = {"classical": 220, "pq_only": 1372, "hybrid": 1404}
+CLIFF_MTUS: Final[tuple[int, ...]] = (1500, 1450, 1400, 1360, 1280)
+CLIFF_LOSSES: Final[tuple[float, ...]] = (0.0, 5.0)
+CLIFF_REPS: Final[int] = 8
+
+
+def _cliff_database(tmp_path: Path) -> tuple[Any, int]:
+    """A synthetic cliff run: the MTU moves the threshold under a FIXED ClientHello per config.
+
+    Segment counts follow ``ceil(client_hello_bytes / (mtu - 52))`` exactly, and a trial
+    retransmits (always by TIMER, never by fast retransmit) with a probability proportional to the
+    segment count -- i.e. the dataset encodes the hypothesis, so the queries can be checked against
+    a known answer rather than against a real run's noise.
+    """
+    repository_mod = pytest.importorskip("pqbench.storage.repository")
+    models = pytest.importorskip("pqbench.storage.models")
+    profiles_mod = pytest.importorskip("pqbench.profiles")
+    repo = repository_mod.ResultRepository(tmp_path / "cliff.db")
+    repo.init_schema()
+    run_id = repo.create_run(models.Run(
+        run_id=None, started_at="2026-09-21T00:00:00Z", finished_at=None, git_commit="cliff",
+        rustls_version="0.23.45", provider_version="1.18.1", kernel_version="6.18", cpu_model="c",
+        notes="", status="running", provider_name="aws-lc-rs", wsl_version=None, python_version=None,
+        tcpdump_version=None, ac_power=None, initcwnd=10, capture_point="veth-c-post-qdisc",
+        timestamp_precision="nano", loss_model="per_direction",
+        delay_model="rtt_split_half_per_direction", plan_seed=1, warmup_count=1,
+        repetitions=CLIFF_REPS + 1, sweep_config_json="{}", environment_json="{}",
+        cert_profiles_json="{}", pqbench_version="0.1.0",
+    ))
+    for mtu in CLIFF_MTUS:
+        for loss in CLIFF_LOSSES:
+            profile = profiles_mod.NetworkProfile(latency_ms=20.0, loss_pct=loss, mtu=mtu)
+            for kex, hello in CLIFF_HELLO_BYTES.items():
+                segments = profiles_mod.segments_for(hello, mtu)
+                # the hypothesis, encoded: exposure scales with the number of ClientHello segments
+                hits = 0 if loss == 0 else 2 * segments
+                for rep in range(CLIFF_REPS + 1):
+                    is_warmup = rep == 0
+                    measured_index = rep - 1
+                    retrans = int(not is_warmup and 0 <= measured_index < hits)
+                    repo.insert_trial(models.Trial(
+                        run_id=run_id, profile_id=profile.profile_id, latency_ms=20.0, jitter_ms=0.0,
+                        loss_pct=loss, mtu=mtu, configured_rtt_ms=20.0, kex_group=kex,
+                        cert_profile="ecdsa_p256", chain_depth=1, recovery_arm="base",
+                        repetition_index=rep, is_warmup=is_warmup, success=True,
+                        started_at="2026-09-21T00:00:01Z",
+                        handshake_ns=int((20.0 + retrans * 200.0) * 1e6),
+                        client_hello_bytes=hello,
+                        client_tcpi_snd_mss=profiles_mod.effective_mss(mtu),
+                        syn_mss=profiles_mod.advertised_mss(mtu),
+                        # the ClientHello segments plus the fixed CCS+Finished segment
+                        data_packet_count_c2s=segments + 1,
+                        retransmit_count=retrans,
+                        client_tcpi_total_retrans=retrans, server_tcpi_total_retrans=0,
+                        # ALWAYS timer-driven: a 1-2 segment flight cannot raise three duplicate ACKs
+                        client_tcpi_total_rto=retrans, server_tcpi_total_rto=0,
+                        capture_ok=True,
+                    ))
+    repo.finish_run(run_id, status="finished", finished_at="2026-09-21T01:00:00Z")
+    return repo, run_id
+
+
+class TestPacketBoundary:
+    def test_repository_splits_rows_by_mtu_and_kex(self, tmp_path: Path) -> None:
+        repo, run_id = _cliff_database(tmp_path)
+        try:
+            assert repo.mtus(run_id) == [1280, 1360, 1400, 1450, 1500]
+            rows = repo.fetch_boundary_rows(run_id, ["client_hello_bytes", "data_packet_count_c2s"])
+            expected = len(CLIFF_MTUS) * len(CLIFF_LOSSES) * len(CLIFF_HELLO_BYTES) * CLIFF_REPS
+            assert len(rows) == expected, "warm-ups excluded, exactly as fetch_metric_rows does"
+            assert {r.mtu for r in rows} == set(CLIFF_MTUS)
+            assert {r.kex_group for r in rows} == set(CLIFF_HELLO_BYTES)
+            # the ClientHello is FIXED per config: that is what makes the MTU the only variable
+            for kex, hello in CLIFF_HELLO_BYTES.items():
+                assert {r.values["client_hello_bytes"] for r in rows if r.kex_group == kex} == {hello}
+            with pytest.raises(ValueError):
+                repo.fetch_boundary_rows(run_id, ["definitely_not_a_column"])
+        finally:
+            repo.close()
+
+    def test_client_hello_segments_reports_the_measured_crossings(self, tmp_path: Path) -> None:
+        repo, run_id = _cliff_database(tmp_path)
+        try:
+            boundary = BoundaryQueries(repo)
+            assert boundary.available
+            assert boundary.mtus(run_id) == [1500, 1450, 1400, 1360, 1280], "1500 (unsplit) first"
+            table = boundary.client_hello_segments(run_id)
+            got = {
+                (key.mtu, key.kex_group): int(values["segments_predicted"])
+                for key, values in table.items()
+                if key.loss_pct == 0.0
+            }
+            # the predicted crossing points: Osprey between 1500 and 1450, Falcon between 1450 and 1400
+            assert [got[(m, "hybrid")] for m in CLIFF_MTUS] == [1, 2, 2, 2, 2]
+            assert [got[(m, "pq_only")] for m in CLIFF_MTUS] == [1, 1, 2, 2, 2]
+            assert [got[(m, "classical")] for m in CLIFF_MTUS] == [1, 1, 1, 1, 1], "negative control"
+            for key, values in table.items():
+                # predicted vs measured disagreeing is the signal that the emulation is lying
+                assert values["segments_measured"] == values["segments_predicted"] + 1, key.label()
+                assert values["snd_mss"] == values["effective_mss"] == key.mtu - 52
+        finally:
+            repo.close()
+
+    def test_incidence_and_timer_driven_split_per_mtu(self, tmp_path: Path) -> None:
+        repo, run_id = _cliff_database(tmp_path)
+        try:
+            boundary = BoundaryQueries(repo)
+            retrans = boundary.incidence(run_id, "retransmitted")
+            lossy = {(k.mtu, k.kex_group): v for k, v in retrans.items() if k.loss_pct == 5.0}
+            # exposure doubles with the segment count, and the step lands at the crossing
+            assert lossy[(1500, "hybrid")].hits == 2 and lossy[(1450, "hybrid")].hits == 4
+            assert lossy[(1450, "pq_only")].hits == 2 and lossy[(1400, "pq_only")].hits == 4
+            assert {lossy[(m, "classical")].hits for m in CLIFF_MTUS} == {2}, "the control never steps"
+            assert all(v.n == CLIFF_REPS for v in lossy.values())
+            # the no-loss control is a real zero, not a missing cell
+            assert {v.hits for k, v in retrans.items() if k.loss_pct == 0.0} == {0}
+            # every recovery is timer-driven: n counts only trials that retransmitted at all
+            timer = boundary.timer_driven(run_id)
+            assert all(v.n == v.hits for v in timer.values()), "fast retransmit must be absent"
+            assert {k.loss_pct for k in timer} == {5.0}, "a no-loss cell has nothing to classify (NaN, not 0)"
+            assert timer[BoundaryKey(1450, "hybrid", 20.0, 5.0)].fraction == 1.0
+            with pytest.raises(ValueError, match="unknown incidence"):
+                boundary.incidence(run_id, "not_a_thing")
+        finally:
+            repo.close()
+
+    def test_boundary_queries_degrade_on_a_source_without_the_method(self) -> None:
+        boundary = BoundaryQueries(object())
+        assert not boundary.available
+        assert boundary.rows(1) == [] and boundary.mtus(1) == []
+        assert boundary.table(1) == {} and boundary.incidence(1) == {} and boundary.timer_driven(1) == {}

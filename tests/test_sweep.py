@@ -35,7 +35,14 @@ from pqbench.netns import (
     RttVerificationError,
     RttVerifier,
 )
-from pqbench.profiles import CertProfile, KexConfig, NetworkProfile, TrialConfig
+from pqbench.profiles import (
+    DEFAULT_RTO_MIN_US,
+    CertProfile,
+    KexConfig,
+    NetworkProfile,
+    RecoveryArm,
+    TrialConfig,
+)
 from pqbench.runner import CoreResult, TrialOutcome
 from pqbench.storage.models import PacketRecord, Run
 from pqbench.storage.repository import ResultRepository
@@ -136,7 +143,11 @@ def _core_json(role: str, kex: str, *, success: bool = True, error: dict[str, st
         "peer_cert_chain_bytes": 512, "cert_chain_len": 1, "read_calls": 3, "write_calls": 2,
         "post_handshake_bytes_read": 24, "post_handshake_bytes_written": 24,
         "tcp_info": {"total_retrans": 1 if role == "client" else 0, "lost": 0, "retrans": 0, "snd_mss": 1448,
-                     "snd_cwnd": 10, "rtt_us": 50100, "rttvar_us": 100, "rto_us": 250000},
+                     "snd_cwnd": 10, "rtt_us": 50100, "rttvar_us": 100, "rto_us": 250000,
+                     "dsack_dups": 0, "total_rto": 1 if role == "client" else 0,
+                     "total_rto_time_ms": 200 if role == "client" else 0, "total_rto_recoveries": 0},
+        "recovery": {"arm": "base", "requested_us": None, "default_us": 200_000,
+                     "applied_us": 200_000, "restored_us": None, "error": None},
         "timestamps": {"epoch_start_ns": 1_789_838_876_349_356_916, "ready_ns": None, "accept_ns": None,
                        "connect_start_ns": 1000, "connect_end_ns": 50_101_000, "first_write_ns": 50_150_000,
                        "first_read_ns": 100_000_000, "handshake_end_ns": 101_150_000, "close_ns": 102_000_000},
@@ -206,8 +217,8 @@ def _verdict(configured: float, *, ok: bool = True) -> RttVerdict:
                       _measurement(median), max(2.0, 0.1 * configured))
 
 
-def _cells_of(plan: Sequence[TrialConfig]) -> dict[tuple[str, str, str, int], list[TrialConfig]]:
-    cells: dict[tuple[str, str, str, int], list[TrialConfig]] = {}
+def _cells_of(plan: Sequence[TrialConfig]) -> dict[tuple[Any, ...], list[TrialConfig]]:
+    cells: dict[tuple[Any, ...], list[TrialConfig]] = {}
     for t in plan:
         cells.setdefault(t.cell_key, []).append(t)
     return cells
@@ -524,8 +535,9 @@ def test_estimate_uses_calibration_and_overhead(tmp_path: Path) -> None:
 
 
 def _config(profile: NetworkProfile = NetworkProfile(50.0), kex: str = "hybrid", rep: int = 3, warmup: bool = False,
-            capture: bool = True) -> TrialConfig:
-    return TrialConfig(profile, KexConfig(kex), CertProfile.ECDSA_P256, 1, rep, warmup, capture)
+            capture: bool = True, arm: str = "base") -> TrialConfig:
+    return TrialConfig(profile, KexConfig(kex), CertProfile.ECDSA_P256, 1, rep, warmup, capture,
+                       recovery_arm=RecoveryArm(arm))
 
 
 def test_build_trial_maps_a_successful_captured_outcome() -> None:
@@ -656,6 +668,16 @@ class FakeNamespaces:
     exited: int = 0
     active: bool = False
     flush_calls: int = 0
+    #: current link MTU; the executor sets it per profile block (the MTU is a sweep axis)
+    mtu: int = 1500
+    #: every MTU the executor asked for, in order (a block boundary is also an MTU boundary)
+    mtu_calls: list[int] = dataclasses.field(default_factory=list)
+
+    def set_mtu(self, mtu: int) -> int:
+        assert self.active, "set_mtu outside the namespace context"
+        self.mtu_calls.append(int(mtu))
+        self.mtu = int(mtu)
+        return self.mtu
 
     def __enter__(self) -> FakeNamespaces:
         self.entered += 1
@@ -1430,3 +1452,215 @@ class _ActiveProxy:
     """Minimal stand-in for the `ns.active` check of FakeTrialRunner when the real NamespaceManager is used."""
 
     active = True
+
+
+# ------------------------------------------------------------------ recovery arms (schema v3)
+
+
+def test_config_defaults_to_the_control_arm_only() -> None:
+    """An existing config keeps its exact meaning: one arm, the control."""
+    cfg = SweepConfig(latencies_ms=(0, 20))
+    assert cfg.recovery_arms == (RecoveryArm.BASE,)
+    assert cfg.rto_min_us == DEFAULT_RTO_MIN_US == 8_000
+    assert cfg.to_dict()["recovery_arms"] == ["base"]
+    assert json.loads(cfg.to_json())["rto_min_us"] == 8_000
+    # and the round trip through runs.sweep_config_json is lossless
+    assert SweepConfig.from_json(cfg.to_json()) == cfg
+
+
+def test_config_rejects_duplicate_arms_and_an_unsettable_floor() -> None:
+    with pytest.raises(ValueError, match="recovery_arms contains duplicates"):
+        SweepConfig(latencies_ms=(0,), recovery_arms=("base", "base"))
+    with pytest.raises(ValueError, match="not a valid RecoveryArm"):
+        SweepConfig(latencies_ms=(0,), recovery_arms=("base", "nope"))
+    # the kernel refuses a floor outside [1, 200000] us; fail at load, not three hours in
+    for bad in (0, -1, 200_001):
+        with pytest.raises(ValueError, match="rto_min_us"):
+            SweepConfig(latencies_ms=(0,), rto_min_us=bad)
+    with pytest.raises(ValueError, match="rto_min_us must be an integer"):
+        SweepConfig(latencies_ms=(0,), rto_min_us=8000.5)
+
+
+def test_yaml_accepts_recovery_arms_and_rto_min_us(tmp_path: Path) -> None:
+    path = tmp_path / "arms.yaml"
+    path.write_text(
+        "latencies_ms: [0, 20]\nlosses_pct: [0, 1]\nkex_configs: [hybrid]\n"
+        "recovery_arms: [base, rto_low]\nrto_min_us: 12000\nrepetitions: 4\nwarmup: 1\n",
+        encoding="utf-8",
+    )
+    cfg = SweepConfig.load(path)
+    assert cfg.recovery_arms == (RecoveryArm.BASE, RecoveryArm.RTO_LOW)
+    assert cfg.rto_min_us == 12_000
+
+
+def test_planner_cross_product_includes_the_arms_and_interleaves_them() -> None:
+    cfg = SweepConfig(
+        latencies_ms=(0.0, 20.0), losses_pct=(0.0, 1.0), kex_configs=("hybrid",),
+        cert_profiles=("ecdsa_p256", "mldsa44"), recovery_arms=("base", "rto_low"),
+        repetitions=6, warmup=2,
+    )
+    planner = SweepPlanner(cfg, ["hybrid"], ["ecdsa_p256", "mldsa44"])
+    # 4 profiles x 1 kex x 2 certs x 1 depth x 2 ARMS
+    assert len(planner.cells()) == 4 * 1 * 2 * 1 * 2
+    assert {c[4] for c in planner.cells()} == {RecoveryArm.BASE, RecoveryArm.RTO_LOW}
+
+    plan = planner.plan(seed=11)
+    assert len(plan) == len(planner.cells()) * cfg.repetitions
+    arms = [t.recovery_arm for t in plan]
+    assert arms.count(RecoveryArm.BASE) == arms.count(RecoveryArm.RTO_LOW) == len(plan) // 2
+
+    # every trial key is unique -- the arm is in the key, so the two arms of a cell do not collide
+    assert len({t.trial_key for t in plan}) == len(plan)
+    cells = _cells_of(plan)
+    assert len(cells) == len(planner.cells())
+    for key, trials in cells.items():
+        assert key[4] in {"base", "rto_low"}
+        # each ARM of each cell gets its own repetition indices and its own warm-ups
+        assert sorted(t.repetition_index for t in trials) == list(range(cfg.repetitions))
+        assert sum(t.is_warmup for t in trials) == cfg.warmup
+
+    # the arms are INTERLEAVED within a profile block, not run one after the other: machine drift
+    # over a block cannot land on one arm and not the other
+    assert _blocks_of(plan) == list(dict.fromkeys(_blocks_of(plan))), "one contiguous block per profile"
+    switches = sum(1 for a, b in zip(arms, arms[1:], strict=False) if a != b)
+    assert switches > len(plan) // 4, f"arms are not interleaved ({switches} switches in {len(plan)} trials)"
+
+    # the plan is still a pure function of (config, seed)
+    assert [t.trial_key for t in planner.plan(seed=11)] == [t.trial_key for t in plan]
+    assert [t.trial_key for t in SweepPlanner(cfg, ["hybrid"], ["ecdsa_p256", "mldsa44"]).plan(seed=12)] != [
+        t.trial_key for t in plan
+    ]
+
+
+def test_build_trial_records_the_arm_and_the_floor_read_back_off_the_socket() -> None:
+    config = _config(arm="rto_low", capture=False)
+    recovery = {"arm": "rto_low", "requested_us": 8000, "default_us": 200_000,
+                "applied_us": 8000, "restored_us": 200_000, "error": None}
+    tcp_info = {"total_retrans": 2, "lost": 0, "retrans": 0, "snd_mss": 1448, "snd_cwnd": 10,
+                "rtt_us": 50100, "rttvar_us": 100, "rto_us": 58000, "dsack_dups": 1,
+                "total_rto": 2, "total_rto_time_ms": 16, "total_rto_recoveries": 1}
+    client = CoreResult.parse(_core_json("client", "hybrid", recovery=recovery, tcp_info=tcp_info))
+    server = CoreResult.parse(
+        _core_json("server", "hybrid", recovery=recovery, tcp_info={**tcp_info, "dsack_dups": 0, "total_rto": 0,
+                                                                   "total_rto_time_ms": 0, "total_retrans": 0})
+    )
+    outcome = _outcome(config, client=client, server=server)
+    trial = build_trial(1, config, outcome, None, None, None)
+
+    assert trial.recovery_arm == "rto_low"
+    assert trial.cell_key[4] == "rto_low" and trial.trial_key == config.trial_key
+    # the READ-BACK floor, not the requested one (the kernel rounds up to a jiffy)
+    assert trial.client_rto_min_us == 8000 and trial.server_rto_min_us == 8000
+    assert trial.recovery_error is None
+    # safety signal and mechanism outcome, per side
+    assert trial.client_tcpi_dsack_dups == 1 and trial.server_tcpi_dsack_dups == 0
+    assert trial.client_tcpi_total_rto == 2 and trial.server_tcpi_total_rto == 0
+    assert trial.client_tcpi_total_rto_time_ms == 16 and trial.server_tcpi_total_rto_time_ms == 0
+
+    # the control arm records the kernel default it read and asked for nothing
+    base_recovery = {"arm": "base", "requested_us": None, "default_us": 200_000,
+                     "applied_us": 200_000, "restored_us": None, "error": None}
+    base_cfg = _config(capture=False)
+    base_client = CoreResult.parse(_core_json("client", "hybrid", recovery=base_recovery))
+    base = build_trial(1, base_cfg, _outcome(base_cfg, client=base_client), None, None, None)
+    assert base.recovery_arm == "base" and base.client_rto_min_us == 200_000
+
+    # a setsockopt failure is surfaced with the role, never dropped
+    broken = dict(recovery, applied_us=None, error="setsockopt TCP_RTO_MIN_US=1: [Errno 22] Invalid argument")
+    broken_client = CoreResult.parse(_core_json("client", "hybrid", recovery=broken))
+    row = build_trial(1, config, _outcome(config, client=broken_client), None, None, None)
+    assert row.recovery_error is not None and row.recovery_error.startswith("client: setsockopt")
+    assert row.client_rto_min_us is None
+
+
+def test_build_trial_leaves_arm_columns_null_when_no_process_reported() -> None:
+    config = _config(arm="rto_low", capture=False)
+    outcome = _outcome(config, success=False, error_kind="server_not_ready", client=None, server=None)
+    trial = build_trial(1, config, outcome, None, None, None)
+    # the ARM is known from the plan even when nothing ran ...
+    assert trial.recovery_arm == "rto_low"
+    # ... but nothing was measured, so every measured column stays NULL (never a silent 0)
+    assert trial.client_rto_min_us is None and trial.server_rto_min_us is None
+    assert trial.client_tcpi_dsack_dups is None and trial.client_tcpi_total_rto is None
+    assert trial.recovery_error is None
+
+
+# ------------------------------------------------------- the MTU axis (packet-boundary experiment)
+
+
+def test_mtu_axis_multiplies_the_grid_and_keys_a_block_per_mtu() -> None:
+    """The MTU is the PRIMARY variable of the cliff experiment: every MTU needs its own block."""
+    cfg = _small_config(latencies_ms=(20.0,), losses_pct=(0.0, 1.0), mtus=(1500, 1450, 1400))
+    assert cfg.mtus == (1500, 1450, 1400)
+    assert cfg.mtu == 1500, "the scalar stays the PRIMARY mtu, so nothing can read a stale 1500"
+    profiles = cfg.profiles()
+    assert len(profiles) == 6, "2 losses x 3 MTUs"
+    assert sorted({p.mtu for p in profiles}) == [1400, 1450, 1500]
+    # a distinct profile_id per MTU is what gives each MTU its own netem setup and RTT verification
+    assert len({p.profile_id for p in profiles}) == 6
+    plan = SweepPlanner(cfg, ["classical", "hybrid"], ["ecdsa_p256"]).plan(seed=5)
+    assert len(_blocks_of(plan)) == 6
+    assert sorted({t.profile.mtu for t in plan}) == [1400, 1450, 1500]
+
+
+def test_mtu_scalar_shorthand_is_unchanged_and_serialises_both_forms() -> None:
+    cfg = _small_config(latencies_ms=(20.0,))
+    assert cfg.mtu == 1500 and cfg.mtus == (1500,)
+    assert len(cfg.profiles()) == 1
+    assert cfg.to_dict()["mtu"] == 1500 and cfg.to_dict()["mtus"] == [1500]
+    assert SweepConfig(latencies_ms=(20.0,), mtu=1400).mtus == (1400,)
+
+
+@pytest.mark.parametrize(
+    ("yaml_body", "match"),
+    [
+        ("latencies_ms: [20]\nmtus: [1500, 1500]\n", "duplicates"),
+        ("latencies_ms: [20]\nmtus: [1500, 1279]\n", r"\[1280, 1500\]"),
+        ("latencies_ms: [20]\nmtus: [1500, 1450]\nmtu: 1400\n", "not in mtus"),
+        ("latencies_ms: [20]\nmtu: 9000\n", r"\[1280, 1500\]"),
+    ],
+)
+def test_bad_mtu_axis_is_rejected_at_load(tmp_path: Path, yaml_body: str, match: str) -> None:
+    path = tmp_path / "bad.yaml"
+    path.write_text(yaml_body, encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        SweepConfig.load(path)
+
+
+def test_mtu_axis_loads_from_yaml(tmp_path: Path) -> None:
+    path = tmp_path / "cliff.yaml"
+    path.write_text("latencies_ms: [20]\nmtus: [1500, 1450, 1400, 1360, 1280]\n", encoding="utf-8")
+    cfg = SweepConfig.load(path)
+    assert cfg.mtus == (1500, 1450, 1400, 1360, 1280) and cfg.mtu == 1500
+
+
+def test_the_shipped_cliff_config_is_the_packet_boundary_experiment(repo_root: Path) -> None:
+    """sweep-cliff.yaml must isolate the ClientHello boundary: MTU swept, certificate held fixed."""
+    cfg = SweepConfig.load(repo_root / "sweep-cliff.yaml")
+    assert cfg.mtus == (1500, 1450, 1400, 1360, 1280), "the crossing points of Osprey and Falcon"
+    assert cfg.cert_profiles == (CertProfile.ECDSA_P256,) and cfg.chain_depths == (1,)
+    assert cfg.kex_configs == (KexConfig.CLASSICAL, KexConfig.HYBRID, KexConfig.PQ_ONLY)
+    assert 0.0 in cfg.losses_pct, "the no-loss control"
+    assert cfg.pcap is True and cfg.capture_packets is False
+    planner = SweepPlanner(cfg, [k.value for k in cfg.kex_configs], ["ecdsa_p256"])
+    plan = planner.plan(seed=1)
+    assert len(plan) == 4500
+    estimate = planner.estimate_duration(plan)
+    assert estimate.high_s < 90 * 60, f"must fit the 90-minute budget, got {estimate.high_s / 60:.1f} min"
+
+
+def test_executor_sets_the_block_mtu_on_both_veth_ends_before_netem(tmp_db: Path, tmp_path: Path) -> None:
+    """A wrong MTU silently applied would invalidate the block, so it is set and verified per block."""
+    config = _small_config(latencies_ms=(20.0,), mtus=(1500, 1400), repetitions=2, warmup=1)
+    harness = Harness(tmp_db, config, pcap_dir=tmp_path / "pcaps")
+    plan = harness.plan()
+    run_id = harness.create_run()
+    harness.executor.execute(plan, run_id)
+    ns = harness.namespaces[0]
+    # one set_mtu per profile block, each carrying that block's MTU
+    expected = [next(t.profile.mtu for t in plan if t.profile.profile_id == pid) for pid in _blocks_of(plan)]
+    assert ns.mtu_calls == expected
+    assert sorted(set(ns.mtu_calls)) == [1400, 1500]
+    # every stored trial records the MTU its block ran at
+    rows = harness.repo.fetch_trials(run_id, include_warmup=True)
+    assert sorted({row.mtu for row in rows}) == [1400, 1500]

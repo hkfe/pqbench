@@ -38,12 +38,14 @@ from datetime import UTC, datetime
 from pathlib import PurePath
 from typing import Any, ClassVar, Self, TypeAlias
 
-TrialKey: TypeAlias = tuple[str, str, str, int, int]
-"""``(profile_id, kex_group, cert_profile, chain_depth, repetition_index)`` — the
-UNIQUE key of ``trials`` within one run, used by the resume logic."""
+TrialKey: TypeAlias = tuple[str, str, str, int, str, int]
+"""``(profile_id, kex_group, cert_profile, chain_depth, recovery_arm, repetition_index)`` — the
+UNIQUE key of ``trials`` within one run, used by the resume logic.  ``recovery_arm`` joined the
+key in schema v3: the arms are separate measurements of the same condition, each with its own
+repetition indices, so without it the two arms of a cell would collide."""
 
-CellKey: TypeAlias = tuple[str, str, str, int]
-"""``(profile_id, kex_group, cert_profile, chain_depth)`` — one grid cell."""
+CellKey: TypeAlias = tuple[str, str, str, int, str]
+"""``(profile_id, kex_group, cert_profile, chain_depth, recovery_arm)`` — one grid cell."""
 
 RowLike: TypeAlias = sqlite3.Row | Mapping[str, Any]
 
@@ -216,10 +218,13 @@ class Trial:
     """
 
     _BOOL_FIELDS: ClassVar[frozenset[str]] = frozenset(
-        {"is_warmup", "success", "capture_ok", "server_flight_aligned", "hello_retry_request"}
+        {"is_warmup", "success", "capture_ok", "server_flight_aligned", "hello_retry_request",
+         "recovery_late_set"}
     )
     _JSON_FIELDS: ClassVar[frozenset[str]] = frozenset({"capture_issues", "offered_groups"})
-    _STR_FIELDS: ClassVar[frozenset[str]] = frozenset({"profile_id", "kex_group", "cert_profile", "pcap_path"})
+    _STR_FIELDS: ClassVar[frozenset[str]] = frozenset(
+        {"profile_id", "kex_group", "cert_profile", "recovery_arm", "pcap_path"}
+    )
 
     trial_id: int | None = None
     run_id: int
@@ -241,6 +246,7 @@ class Trial:
     kex_codepoint: int | None = None
     cert_profile: str
     chain_depth: int
+    recovery_arm: str = "base"
     repetition_index: int
     is_warmup: bool
     tcp_connect_ns: int | None = None
@@ -294,6 +300,18 @@ class Trial:
     client_tcpi_snd_mss: int | None = None
     client_tcpi_snd_cwnd: int | None = None
     client_tcpi_rtt_us: int | None = None
+    client_rto_min_us: int | None = None
+    server_rto_min_us: int | None = None
+    recovery_error: str | None = None
+    recovery_late_set: bool | None = None
+    client_tcpi_rto_us: int | None = None
+    server_tcpi_rto_us: int | None = None
+    client_tcpi_dsack_dups: int | None = None
+    server_tcpi_dsack_dups: int | None = None
+    client_tcpi_total_rto: int | None = None
+    server_tcpi_total_rto: int | None = None
+    client_tcpi_total_rto_time_ms: int | None = None
+    server_tcpi_total_rto_time_ms: int | None = None
     netem_pkts_c2s: int | None = None
     netem_drops_c2s: int | None = None
     netem_pkts_s2c: int | None = None
@@ -316,8 +334,8 @@ class Trial:
 
     @property
     def cell_key(self) -> CellKey:
-        """``(profile_id, kex_group, cert_profile, chain_depth)``."""
-        return (self.profile_id, self.kex_group, self.cert_profile, self.chain_depth)
+        """``(profile_id, kex_group, cert_profile, chain_depth, recovery_arm)``."""
+        return (self.profile_id, self.kex_group, self.cert_profile, self.chain_depth, self.recovery_arm)
 
     @property
     def trial_key(self) -> TrialKey:

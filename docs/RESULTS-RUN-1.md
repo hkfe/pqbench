@@ -599,7 +599,7 @@ probe is what its own docstring claims — a presence-and-order-of-magnitude cro
 measurement of the loss rate** — and it cannot be used to bound §5.1's inflation factor. The
 inflation factor in §5.2 comes from the hole measurement, which is direct.
 
-### 5.5 The fix exists and has never been executed — on this machine or any other
+### 5.5 The fix exists, and it was never applied *to this dataset*
 
 `[BRIEF]` The fix is implemented in `pqbench/netns.py`: `net.ipv4.tcp_min_tso_segs=1` in both
 namespaces (removes `tcp_tso_autosize`'s floor) and `gso_max_segs 1` on both veth ends (removes
@@ -609,9 +609,23 @@ loud failure if either did not take. `gso_max_size` is deliberately only recorde
 drives ~1 MiB each way through a 5 %-loss link and asserts that 1-MSS first-pass holes dominate in
 both directions.
 
-**`check-env --full` has never been run on any machine — it needs root, and root needs an
-interactive password on this one.** So the fix is written and unit-tested but **not verified against the kernel**. Until
-that gate runs green, "the fix works" is an untested claim, and this document does not make it.
+> **UPDATE (2026-09-21 evening). The gate has since been executed under root, and it passed:**
+> 1-MSS granularity in both directions (server→client 20 of 21 measurable gaps single-segment,
+> client→server 27 of 27). An earlier version of this section said the gate had never been run on any
+> machine; **that is no longer true and should not be repeated.** Two honest caveats remain. The gate
+> wrote **no log file**, and the captures it measured have since been overwritten (`pcap_path` is
+> derived from `run_id`, which restarts at 1 in every database — `docs/RESULTS-CLIFF.md` §5.1), so the
+> pass is *recorded* rather than re-derivable; re-running it with its output captured is cheap and is
+> an open action in `docs/HANDOFF.md`. What **is** machine-checkable is the post-fix dataset's own
+> guard read-back (`tcp_min_tso_segs=1` in both namespaces and `gso_max_segs=1` on both veth ends,
+> `verified:true`, identical in all 50 of `cliff.db`'s blocks), zero oversized frames at every MTU, and
+> a small one-sided netem-counter residual — all consistent with 1-MSS granularity, none of them the
+> direct measurement.
+>
+> **None of this changes anything about run #1.** The gate ran *after* this dataset was collected, and
+> the fix was not applied to it. Everything §5.1–§5.4 says about run #1 stands, and its key-exchange
+> verdict remains **NOT RESOLVED**. The post-fix dataset that answers the key-exchange question on a
+> sharper design is `cliff.db` — `docs/RESULTS-CLIFF.md`.
 
 ---
 
@@ -635,7 +649,7 @@ make certs                     # -> fixtures/certs/{ecdsa_p256,mldsa44}/depth{1,
 pqbench check-env              # no root; one loopback handshake per (kex, cert)
 
 # The root gate that must pass before a post-fix run is trustworthy.
-# It was NEVER RUN for this dataset (and has never been executed on any machine) -- see 5.5.
+# It was NEVER RUN for this dataset. It HAS since been run, under root, and it passed -- see 5.5.
 sudo $(pwd)/.venv/bin/python -m pqbench check-env --full
 
 pqbench sweep --config sweep.yaml --dry-run    # plan size + duration estimate, no root

@@ -1,0 +1,736 @@
+//! The comparative **recovery arm**: a per-socket TCP retransmission-timeout floor
+//! (`TCP_RTO_MIN_US`), applied for the duration of the handshake only.
+//!
+//! The claim under test (docs/RESEARCH-DIRECTION.md, HS-RTO) is that the post-quantum
+//! certificate's loss cost is dominated by TCP's RTO *floor*, not by bandwidth. Linux's
+//! floor is `TCP_RTO_MIN = HZ/5` = 200 ms, orders of magnitude above the path RTT at the
+//! low end of the sweep grid. [`RecoveryArm::RtoLow`] lowers it for one handshake;
+//! [`RecoveryArm::Base`] is the control and performs **no** `setsockopt` at all, so its TCP
+//! behaviour is bit-identical to a build without this module.
+//!
+//! Everything read back from the socket is recorded in the `TrialResult` (`recovery`), so the
+//! dataset itself proves which arm each trial ran and at what floor.
+//!
+//! # The floor must be installed BEFORE the SYN exchange
+//!
+//! Linux does not apply `rto_min` to the RTO directly: it floors the RTT-*variance* term
+//! (`tcp_rtt_estimator`: on the FIRST sample `rttvar = max(mdev, tcp_rto_min_us(sk))`, and on each
+//! later RTT-window rollover `rttvar` decays toward `mdev_max` by a quarter), and
+//! `RTO = srtt/8 + rttvar`. A connection's first RTT sample is the SYN/SYN-ACK exchange — which has
+//! already happened by the time `connect()` returns or `accept()` hands over a socket. Lowering the
+//! floor only then leaves `rttvar` pinned at the OLD floor, and a handshake is far too short for the
+//! quarter-per-window decay to work it down. Measured on this machine over loopback, floor
+//! 200 000 -> 8 000 us installed after `accept`:
+//!
+//! ```text
+//! tcpi_rto after 1..6 round trips: 204000 156000 120000 92000 72000 56000 us   (never 8000)
+//! ```
+//!
+//! whereas with the floor installed on the LISTENER before `accept` and on the client socket before
+//! `connect`, `tcpi_rto` is 8 000-12 000 us from the first sample onwards. So [`RecoveryArm::RtoLow`]
+//! installs the floor on the listening socket (accepted sockets inherit it) and on a socket created
+//! before `connect` ([`connect_with_floor`]), and then CONFIRMS it on the accepted / connected
+//! socket ([`confirm`]) — which is both the value recorded per trial and the fallback path if a
+//! kernel ever stops propagating the option across `accept`.
+
+use std::os::fd::RawFd;
+
+/// `TCP_RTO_MIN_US` — get/set the per-socket minimum retransmission timeout, in
+/// MICROSECONDS. Added to Linux in 6.11 (`tcp: add TCP_RTO_MIN_US socket option`).
+///
+/// `libc` 0.2.189 (the version pinned in `Cargo.lock`) does **not** export it, so the value
+/// is spelled out here. Read from this machine's kernel uapi header:
+///
+/// ```text
+/// /usr/include/linux/tcp.h:142:#define TCP_RTO_MAX_MS  44  /* max rto time in ms */
+/// /usr/include/linux/tcp.h:143:#define TCP_RTO_MIN_US  45  /* min rto time in us */
+/// ```
+pub const TCP_RTO_MIN_US: libc::c_int = 45;
+
+/// Default floor for [`RecoveryArm::RtoLow`], in microseconds (8 ms).
+///
+/// Why 8 ms:
+///
+/// * **It is the smallest floor this kernel can express.** Linux stores `rto_min` in jiffies and
+///   rounds up, and rejects anything that rounds to fewer than two of them. Measured on this
+///   machine (`CONFIG_HZ=250`, 4 ms per jiffy): 4 000 us and below are `EINVAL`, 4 001..8 000 us
+///   all read back as 8 000 us, and the ceiling is `net.ipv4.tcp_rto_min_us` = 200 000 us (so the
+///   option can only ever LOWER the floor). Asking for less than 8 ms is not expressible.
+/// * **It is the value the research direction names as the baseline to beat**
+///   (docs/RESEARCH-DIRECTION.md: "a static 8 ms floor on both sockets removes 20.0 % of all
+///   measured excess latency for free, which is the baseline this project must beat"), so this
+///   arm measures exactly that figure rather than a nearby number nobody has a prediction for.
+/// * **It binds at every RTT in the grid.** Linux applies `rto_min` as a floor on the RTT
+///   *variance* term, not on the RTO itself (`tcp_rtt_estimator`:
+///   `rttvar = max(mdev, tcp_rto_min_us(sk))`, then `RTO = srtt + rttvar`), so the effect is
+///   additive: across the 0/20/50/100/200 ms grid the RTO drops from ~200 ms + RTT to ~8 ms + RTT.
+///   A floor picked at, say, 20 ms would only shave the same constant less aggressively; nothing
+///   in the grid makes 8 ms non-binding.
+/// * **The cost is spurious retransmissions, and that is measured, not assumed.** At the 0 ms
+///   cell an 8 ms RTO is only ~8 ms above a scheduler hiccup, so `tcpi_dsack_dups`
+///   ([`crate::tcpinfo::TcpInfoSummary`]) is recorded per trial and every arm keeps a 0 %-loss
+///   cell as its control: run #1 saw zero retransmissions there, so any duplicate at 0 % loss is
+///   a pure harm signal.
+///
+/// It is a CLI parameter (`--rto-min-us`), not a hard-coded constant, so a follow-up run can
+/// sweep 8 / 12 / 20 ms without a rebuild.
+pub const DEFAULT_RTO_MIN_US: u32 = 8_000;
+
+/// Which recovery behaviour a trial ran with. CLI spelling is `rto_low` (underscore), matching
+/// the `pq_only` precedent in [`crate::config::KeyExchangeConfig`].
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryArm {
+    /// Control: the socket is left exactly as the kernel configured it.
+    #[default]
+    #[value(name = "base")]
+    Base,
+    /// Intervention: lower `TCP_RTO_MIN_US` for the handshake, then put the default back.
+    #[value(name = "rto_low")]
+    RtoLow,
+}
+
+impl RecoveryArm {
+    /// The arm name as it appears in JSON, the CLI and the database: `base` | `rto_low`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::RtoLow => "rto_low",
+        }
+    }
+}
+
+/// What the recovery arm actually did to this socket — the audit trail of one trial.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RecoveryInfo {
+    /// The arm this trial ran.
+    pub arm: RecoveryArm,
+    /// The floor the CLI asked for; `None` on [`RecoveryArm::Base`], which asks for nothing.
+    pub requested_us: Option<u32>,
+    /// `getsockopt(TCP_RTO_MIN_US)` BEFORE anything was written: the kernel default (200 000 on
+    /// a stock Linux, i.e. `TCP_RTO_MIN = HZ/5`).
+    pub default_us: Option<u32>,
+    /// `getsockopt(TCP_RTO_MIN_US)` AFTER the set: the floor the handshake ACTUALLY ran with.
+    /// The kernel stores the value in jiffies and rounds up, so this need not equal
+    /// `requested_us` (4 ms granularity at `CONFIG_HZ=250`).
+    pub applied_us: Option<u32>,
+    /// `getsockopt(TCP_RTO_MIN_US)` after the floor was put back; equals `default_us` when the
+    /// restore worked.
+    pub restored_us: Option<u32>,
+    /// True when the floor had to be installed on the accepted / connected socket because it was
+    /// NOT already there — i.e. the SYN/SYN-ACK RTT sample was taken under the kernel default and
+    /// this trial's RTO is only partly lowered. Must be `false` for every `rto_low` trial of a
+    /// clean run; see the module docs.
+    pub late_set: bool,
+    /// The first `setsockopt` / `getsockopt` failure, if any.
+    pub error: Option<String>,
+}
+
+impl RecoveryInfo {
+    /// A `base`-arm record that never touched a socket (used by the pre-connection results).
+    pub fn base() -> Self {
+        Self::default()
+    }
+
+    /// True when the arm asked for a floor and the kernel did not give it one.
+    pub fn failed(&self) -> bool {
+        self.arm != RecoveryArm::Base && (self.error.is_some() || self.applied_us.is_none())
+    }
+}
+
+/// `getsockopt(fd, IPPROTO_TCP, TCP_RTO_MIN_US)` in microseconds. `None` (never `Err`) on any
+/// failure, so a kernel without the option can never panic a trial.
+pub fn read_rto_min_us(fd: RawFd) -> Option<u32> {
+    if fd < 0 {
+        return None;
+    }
+    let mut value: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `value` is a valid, writable c_int and `len` holds its size; the kernel writes at
+    // most `len` bytes into it and updates `len`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            TCP_RTO_MIN_US,
+            (&raw mut value).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 || (len as usize) < std::mem::size_of::<libc::c_int>() {
+        return None;
+    }
+    u32::try_from(value).ok()
+}
+
+/// `setsockopt(fd, IPPROTO_TCP, TCP_RTO_MIN_US, us)`.
+///
+/// The kernel rejects (`EINVAL`) anything that rounds to fewer than two jiffies (>4 ms at
+/// `CONFIG_HZ=250`) or exceeds `net.ipv4.tcp_rto_min_us` — i.e. the option can only ever
+/// *lower* the floor. Use [`read_rto_min_us`] afterwards for the value that took effect.
+pub fn set_rto_min_us(fd: RawFd, us: u32) -> std::io::Result<()> {
+    let value = libc::c_int::try_from(us)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    // SAFETY: `value` is a valid, initialised c_int and the length passed is exactly its size.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            TCP_RTO_MIN_US,
+            (&raw const value).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Install the arm's floor on `fd` and report what the socket says afterwards.
+///
+/// The default is read on BOTH arms (a read-only `getsockopt`, outside every timed window) so
+/// every row of the dataset carries the floor its trial ran with. On [`RecoveryArm::Base`] that
+/// read is the only syscall: no socket state is changed.
+pub fn apply(fd: RawFd, arm: RecoveryArm, requested_us: u32) -> RecoveryInfo {
+    let mut info = RecoveryInfo {
+        arm,
+        default_us: read_rto_min_us(fd),
+        ..RecoveryInfo::default()
+    };
+    if arm == RecoveryArm::Base {
+        info.applied_us = info.default_us;
+        return info;
+    }
+    info.requested_us = Some(requested_us);
+    match set_rto_min_us(fd, requested_us) {
+        Ok(()) => {
+            info.applied_us = read_rto_min_us(fd);
+            if info.applied_us.is_none() {
+                info.error = Some("getsockopt TCP_RTO_MIN_US failed after the set".to_string());
+            }
+        }
+        Err(e) => {
+            info.error = Some(format!("setsockopt TCP_RTO_MIN_US={requested_us}: {e}"));
+        }
+    }
+    info
+}
+
+/// Confirm the arm on the socket the handshake will actually run on (the accepted or connected
+/// one) and record the value IT reports.
+///
+/// On [`RecoveryArm::Base`] this is a read. On [`RecoveryArm::RtoLow`] the floor is normally
+/// already there — inherited across `accept`, or set before `connect` — and this is also just a
+/// read; if it is not, the floor is installed here and `late_set` records that the SYN exchange
+/// ran under the kernel default (see the module docs for why that matters).
+pub fn confirm(fd: RawFd, info: &mut RecoveryInfo) {
+    let found = read_rto_min_us(fd);
+    if info.default_us.is_none() {
+        info.default_us = found;
+    }
+    let Some(want) = info.requested_us else {
+        info.applied_us = found;
+        return;
+    };
+    if found == Some(want) {
+        info.applied_us = found;
+        return;
+    }
+    info.late_set = true;
+    match set_rto_min_us(fd, want) {
+        Ok(()) => {
+            info.applied_us = read_rto_min_us(fd);
+            if info.applied_us.is_none() && info.error.is_none() {
+                info.error = Some("getsockopt TCP_RTO_MIN_US failed after the set".to_string());
+            }
+        }
+        Err(e) => {
+            info.applied_us = None;
+            if info.error.is_none() {
+                info.error = Some(format!("setsockopt TCP_RTO_MIN_US={want}: {e}"));
+            }
+        }
+    }
+}
+
+/// Create a socket with the `rto_low` floor ALREADY installed and connect it, so the SYN/SYN-ACK
+/// RTT sample is taken under the low floor (see the module docs).
+///
+/// Only [`RecoveryArm::RtoLow`] uses this; [`RecoveryArm::Base`] keeps `TcpStream::connect_timeout`
+/// untouched, so the control path is byte-for-byte the code that ran before the arms existed.
+/// A `setsockopt` failure comes back in the [`RecoveryInfo`] (so the caller fails the trial with a
+/// configuration error), never as an `Err` — `Err` is reserved for real socket and connect failures.
+/// The returned stream is blocking, exactly like `connect_timeout`'s.
+pub fn connect_with_floor(
+    addr: &std::net::SocketAddr,
+    timeout: std::time::Duration,
+    rto_min_us: u32,
+) -> std::io::Result<(std::net::TcpStream, RecoveryInfo)> {
+    use std::os::fd::FromRawFd;
+
+    let domain = match addr {
+        std::net::SocketAddr::V4(_) => libc::AF_INET,
+        std::net::SocketAddr::V6(_) => libc::AF_INET6,
+    };
+    // SAFETY: a plain socket(2) with constant arguments.
+    let fd = unsafe {
+        libc::socket(
+            domain,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            libc::IPPROTO_TCP,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh, exclusively owned socket; the stream owns it from here, so every
+    // return below closes it exactly once.
+    let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+
+    let info = apply(fd, RecoveryArm::RtoLow, rto_min_us);
+    if info.failed() {
+        return Ok((stream, info));
+    }
+
+    let (storage, len) = sockaddr_of(addr);
+    // SAFETY: `storage` holds a sockaddr of `len` bytes for this socket's family.
+    let rc = unsafe { libc::connect(fd, (&raw const storage).cast::<libc::sockaddr>(), len) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(err);
+        }
+        if !wait_writable(fd, timeout)? {
+            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        }
+        if let Some(code) = socket_error(fd) {
+            return Err(std::io::Error::from_raw_os_error(code));
+        }
+    }
+    set_nonblocking(fd, false)?;
+    Ok((stream, info))
+}
+
+fn sockaddr_of(addr: &std::net::SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+    // SAFETY: an all-zero sockaddr_storage is a valid, inert value; the family-specific fields are
+    // written through a correctly typed pointer below.
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    match addr {
+        std::net::SocketAddr::V4(v4) => {
+            let sin = libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: v4.port().to_be(),
+                // `octets()` is already network order, so reading them as native bytes gives the
+                // in-memory value `s_addr` wants.
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                },
+                sin_zero: [0; 8],
+            };
+            // SAFETY: sockaddr_storage is large enough and aligned for sockaddr_in.
+            unsafe { (&raw mut storage).cast::<libc::sockaddr_in>().write(sin) };
+            (
+                storage,
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            )
+        }
+        std::net::SocketAddr::V6(v6) => {
+            let sin6 = libc::sockaddr_in6 {
+                sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                sin6_port: v6.port().to_be(),
+                sin6_flowinfo: v6.flowinfo(),
+                sin6_addr: libc::in6_addr {
+                    s6_addr: v6.ip().octets(),
+                },
+                sin6_scope_id: v6.scope_id(),
+            };
+            // SAFETY: sockaddr_storage is large enough and aligned for sockaddr_in6.
+            unsafe { (&raw mut storage).cast::<libc::sockaddr_in6>().write(sin6) };
+            (
+                storage,
+                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+            )
+        }
+    }
+}
+
+/// `poll()` one fd for `POLLOUT` (connect completion). `Ok(false)` = the budget ran out.
+fn wait_writable(fd: RawFd, timeout: std::time::Duration) -> std::io::Result<bool> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let ms =
+            libc::c_int::try_from(remaining.as_millis().min(i32::MAX as u128)).unwrap_or(i32::MAX);
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid pollfd and nfds is 1.
+        let rc = unsafe { libc::poll(&raw mut pfd, 1, ms) };
+        if rc > 0 {
+            return Ok(true);
+        }
+        if rc == 0 {
+            return Ok(false);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+    }
+}
+
+/// `getsockopt(SO_ERROR)`: `Some(errno)` when the connect failed, `None` when it succeeded.
+fn socket_error(fd: RawFd) -> Option<libc::c_int> {
+    let mut value: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `value` is a valid, writable c_int and `len` holds its size.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ERROR,
+            (&raw mut value).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Some(
+            std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO),
+        );
+    }
+    (value != 0).then_some(value)
+}
+
+fn set_nonblocking(fd: RawFd, on: bool) -> std::io::Result<()> {
+    // SAFETY: F_GETFL / F_SETFL on an owned fd.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let next = if on {
+        flags | libc::O_NONBLOCK
+    } else {
+        flags & !libc::O_NONBLOCK
+    };
+    // SAFETY: as above.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, next) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Put the floor `apply` found back, so nothing downstream of the handshake (the close, and
+/// any future use of this socket) runs with the intervention still installed. A no-op on
+/// [`RecoveryArm::Base`], which never changed anything.
+pub fn restore(fd: RawFd, info: &mut RecoveryInfo) {
+    if info.arm == RecoveryArm::Base {
+        return;
+    }
+    let Some(default_us) = info.default_us else {
+        if info.error.is_none() {
+            info.error =
+                Some("cannot restore TCP_RTO_MIN_US: the default was never read".to_string());
+        }
+        return;
+    };
+    match set_rto_min_us(fd, default_us) {
+        Ok(()) => info.restored_us = read_rto_min_us(fd),
+        Err(e) => {
+            if info.error.is_none() {
+                info.error = Some(format!("restore TCP_RTO_MIN_US={default_us}: {e}"));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+    use std::os::fd::AsRawFd;
+
+    /// The runtime proof that `TCP_RTO_MIN_US` exists on this kernel: the default reads back as
+    /// the documented `TCP_RTO_MIN = HZ/5` = 200 ms, a lower floor is accepted, and
+    /// `getsockopt` confirms the socket took it.
+    #[test]
+    fn rto_min_us_round_trips_on_a_connected_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        for stream in [&client, &server] {
+            let fd = stream.as_raw_fd();
+            let default_us = read_rto_min_us(fd).expect("TCP_RTO_MIN_US is not readable");
+            assert_eq!(default_us, 200_000, "Linux TCP_RTO_MIN is HZ/5 = 200 ms");
+            set_rto_min_us(fd, DEFAULT_RTO_MIN_US).expect("TCP_RTO_MIN_US is not settable");
+            let applied = read_rto_min_us(fd).expect("readback after set");
+            assert_eq!(applied, DEFAULT_RTO_MIN_US, "8 ms is 2 jiffies at HZ=250");
+            assert!(applied < default_us);
+            // The kernel rounds UP to a whole jiffy, and refuses anything below two of them:
+            // 8 ms really is the lowest floor this kernel can express.
+            assert!(set_rto_min_us(fd, 4_000).is_err(), "one jiffy is EINVAL");
+            set_rto_min_us(fd, 4_001).unwrap();
+            assert_eq!(
+                read_rto_min_us(fd),
+                Some(8_000),
+                "4001 us rounds up to 8 ms"
+            );
+            // ... and it can only ever LOWER the floor (clamped by net.ipv4.tcp_rto_min_us).
+            assert!(set_rto_min_us(fd, default_us + 1).is_err());
+            // and it goes back
+            set_rto_min_us(fd, default_us).unwrap();
+            assert_eq!(read_rto_min_us(fd), Some(default_us));
+        }
+    }
+
+    #[test]
+    fn apply_and_restore_record_the_readback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (_server, _) = listener.accept().unwrap();
+        let fd = client.as_raw_fd();
+
+        let mut low = apply(fd, RecoveryArm::RtoLow, DEFAULT_RTO_MIN_US);
+        assert_eq!(low.arm, RecoveryArm::RtoLow);
+        assert_eq!(low.requested_us, Some(DEFAULT_RTO_MIN_US));
+        assert_eq!(low.applied_us, Some(DEFAULT_RTO_MIN_US));
+        assert_eq!(low.default_us, Some(200_000));
+        assert_eq!(read_rto_min_us(fd), Some(DEFAULT_RTO_MIN_US));
+        assert!(!low.failed(), "{:?}", low.error);
+        restore(fd, &mut low);
+        assert_eq!(low.restored_us, low.default_us);
+        assert_eq!(read_rto_min_us(fd), low.default_us);
+        assert!(low.error.is_none());
+    }
+
+    /// The control arm reads, but never writes: the floor on the socket is untouched.
+    #[test]
+    fn base_arm_changes_nothing() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (_server, _) = listener.accept().unwrap();
+        let fd = client.as_raw_fd();
+        let before = read_rto_min_us(fd);
+
+        let mut info = apply(fd, RecoveryArm::Base, DEFAULT_RTO_MIN_US);
+        assert_eq!(info.requested_us, None);
+        assert_eq!(info.default_us, before);
+        assert_eq!(info.applied_us, before);
+        assert!(!info.failed());
+        restore(fd, &mut info);
+        assert_eq!(info.restored_us, None, "base never restores: it never set");
+        assert_eq!(read_rto_min_us(fd), before);
+    }
+
+    /// A floor the kernel refuses must surface as an error, never as a silently unchanged
+    /// socket: `failed()` is what the handshake turns into a hard trial failure.
+    #[test]
+    fn a_rejected_floor_is_reported_not_swallowed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (_server, _) = listener.accept().unwrap();
+        let fd = client.as_raw_fd();
+        // 1 us rounds to one jiffy, below the kernel's two-jiffy minimum -> EINVAL.
+        let info = apply(fd, RecoveryArm::RtoLow, 1);
+        assert!(info.failed());
+        assert!(info.error.as_deref().unwrap_or_default().contains("=1"));
+        assert_eq!(
+            read_rto_min_us(fd),
+            Some(200_000),
+            "the socket is untouched"
+        );
+    }
+
+    /// The measurement that decides whether the arm is worth anything: an `rto_min` installed
+    /// BEFORE the SYN exchange moves the effective RTO immediately, one installed after it does
+    /// not (Linux seeds `rttvar` from the SYN/SYN-ACK sample and only decays it a quarter per RTT
+    /// window). This test is the regression guard on the whole design.
+    #[test]
+    fn the_floor_only_moves_the_rto_when_installed_before_the_syn_exchange() {
+        fn rto_us(fd: RawFd) -> u32 {
+            crate::tcpinfo::read_tcp_info(fd).expect("tcp_info").rto_us
+        }
+        fn exchange(a: &mut TcpStream, b: &mut TcpStream, rounds: usize) {
+            use std::io::{Read, Write};
+            let mut buf = [0u8; 4096];
+            for _ in 0..rounds {
+                a.write_all(&[b'x'; 1200]).unwrap();
+                let n = b.read(&mut buf).unwrap();
+                assert!(n > 0);
+                b.write_all(&[b'y'; 1200]).unwrap();
+                assert!(a.read(&mut buf).unwrap() > 0);
+            }
+        }
+
+        // (a) installed AFTER accept / connect: the RTO starts at the old floor and only decays.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        set_rto_min_us(client.as_raw_fd(), DEFAULT_RTO_MIN_US).unwrap();
+        set_rto_min_us(server.as_raw_fd(), DEFAULT_RTO_MIN_US).unwrap();
+        assert_eq!(
+            read_rto_min_us(client.as_raw_fd()),
+            Some(DEFAULT_RTO_MIN_US)
+        );
+        exchange(&mut client, &mut server, 3);
+        let late = rto_us(client.as_raw_fd());
+        assert!(
+            late > 50_000,
+            "a floor installed after the SYN exchange should NOT have reached 8 ms yet, got {late} us"
+        );
+        drop((client, server, listener));
+
+        // (b) installed on the LISTENER before accept and before connect: the RTO is low at once,
+        //     and the accepted socket inherits the option across accept().
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let listener_info = apply(
+            listener.as_raw_fd(),
+            RecoveryArm::RtoLow,
+            DEFAULT_RTO_MIN_US,
+        );
+        assert!(!listener_info.failed(), "{:?}", listener_info.error);
+        let (mut client, mut client_info) =
+            connect_with_floor(&addr, std::time::Duration::from_secs(5), DEFAULT_RTO_MIN_US)
+                .unwrap();
+        assert!(!client_info.failed(), "{:?}", client_info.error);
+        let (mut server, _) = listener.accept().unwrap();
+        let mut server_info = listener_info.clone();
+        confirm(server.as_raw_fd(), &mut server_info);
+        confirm(client.as_raw_fd(), &mut client_info);
+
+        for info in [&client_info, &server_info] {
+            assert_eq!(info.applied_us, Some(DEFAULT_RTO_MIN_US));
+            assert!(
+                !info.late_set,
+                "the floor must be in place before the SYN exchange"
+            );
+            assert!(!info.failed());
+        }
+        for fd in [client.as_raw_fd(), server.as_raw_fd()] {
+            let early = rto_us(fd);
+            assert!(
+                early < 50_000,
+                "a floor installed before the SYN exchange must move the RTO at once, got {early} us"
+            );
+            assert!(
+                early < late,
+                "{early} us should beat the late-install {late} us"
+            );
+        }
+        exchange(&mut client, &mut server, 3);
+        assert!(rto_us(client.as_raw_fd()) < 50_000);
+
+        // and the default goes back before the socket is used for anything else
+        confirm(client.as_raw_fd(), &mut client_info);
+        restore(client.as_raw_fd(), &mut client_info);
+        assert_eq!(client_info.restored_us, Some(200_000));
+        assert_eq!(read_rto_min_us(client.as_raw_fd()), Some(200_000));
+    }
+
+    /// `connect_with_floor` must behave like `TcpStream::connect_timeout` on the paths that matter:
+    /// a refused connection is an `Err`, and a budget that runs out is `TimedOut`.
+    #[test]
+    fn connect_with_floor_reports_connect_failures() {
+        // a port nobody is listening on: connection refused on loopback
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let err = connect_with_floor(&addr, std::time::Duration::from_secs(2), DEFAULT_RTO_MIN_US)
+            .expect_err("a refused connect must be an Err");
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused, "{err}");
+        // an unusable floor never reaches connect(): it comes back in the info, not as an Err
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (stream, info) = connect_with_floor(
+            &listener.local_addr().unwrap(),
+            std::time::Duration::from_secs(2),
+            1,
+        )
+        .unwrap();
+        assert!(info.failed() && info.error.is_some());
+        drop(stream);
+    }
+
+    #[test]
+    fn bad_fd_never_panics() {
+        assert_eq!(read_rto_min_us(-1), None);
+        assert!(set_rto_min_us(-1, DEFAULT_RTO_MIN_US).is_err());
+        let f = std::fs::File::open("/dev/null").unwrap();
+        assert_eq!(read_rto_min_us(f.as_raw_fd()), None);
+    }
+
+    /// `confirm` on the control arm is a pure read; on `rto_low` it installs the floor when it is
+    /// not already there and says so through `late_set`.
+    #[test]
+    fn confirm_records_the_socket_it_is_given() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (_server, _) = listener.accept().unwrap();
+        let fd = client.as_raw_fd();
+
+        let mut base = apply(fd, RecoveryArm::Base, DEFAULT_RTO_MIN_US);
+        confirm(fd, &mut base);
+        assert_eq!(base.applied_us, Some(200_000));
+        assert!(!base.late_set);
+        assert_eq!(read_rto_min_us(fd), Some(200_000), "base never writes");
+
+        // an rto_low record whose floor is NOT on this socket: confirm installs it and flags it
+        let mut low = RecoveryInfo {
+            arm: RecoveryArm::RtoLow,
+            requested_us: Some(DEFAULT_RTO_MIN_US),
+            default_us: Some(200_000),
+            ..RecoveryInfo::default()
+        };
+        confirm(fd, &mut low);
+        assert!(
+            low.late_set,
+            "the floor was not inherited, confirm must say so"
+        );
+        assert_eq!(low.applied_us, Some(DEFAULT_RTO_MIN_US));
+        // ... and a second confirm is then just a read
+        low.late_set = false;
+        confirm(fd, &mut low);
+        assert!(!low.late_set);
+        assert_eq!(low.applied_us, Some(DEFAULT_RTO_MIN_US));
+    }
+
+    #[test]
+    fn arm_names_are_the_cli_spelling() {
+        assert_eq!(RecoveryArm::default(), RecoveryArm::Base);
+        assert_eq!(RecoveryArm::Base.as_str(), "base");
+        assert_eq!(RecoveryArm::RtoLow.as_str(), "rto_low");
+        for arm in [RecoveryArm::Base, RecoveryArm::RtoLow] {
+            let json = serde_json::to_string(&arm).unwrap();
+            assert_eq!(json, format!("\"{}\"", arm.as_str()));
+            assert_eq!(
+                serde_json::from_str::<RecoveryArm>(&json).unwrap(),
+                arm,
+                "round trip"
+            );
+        }
+    }
+}

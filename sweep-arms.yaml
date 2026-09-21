@@ -1,0 +1,136 @@
+# pqbench run #2 — the COMPARATIVE RECOVERY ARM grid.
+#
+# THE CLAIM UNDER TEST: the post-quantum certificate's loss cost is dominated by TCP's
+# retransmission-timeout FLOOR, not by bandwidth.  Run #1 measured that under loss ML-DSA
+# certificates raise the retransmission rate from 7.87 % to 11.11 % (z = 5.75), and that when a
+# retransmission lands the median extra handshake time is ~+5 ms at 0 ms RTT, +50-66 ms at 20 ms,
+# +119 ms at 50 ms, +306 ms at 100 ms and +458-612 ms at 200 ms.  Linux's floor is
+# TCP_RTO_MIN = HZ/5 = 200 ms, orders of magnitude above the path at the low end of this grid.
+#
+# This run measures the counterfactual directly: every cell is run TWICE, once with the kernel
+# floor (`base`, the control — pqbench-core performs no setsockopt at all) and once with the floor
+# lowered on BOTH sockets for the duration of the handshake only (`rto_low`).  The arms are
+# interleaved inside each netem profile block and shuffled together, so machine drift over a block
+# cannot land on one arm and not the other.
+#
+# WHAT WAS CUT, AND WHY: run #1 showed the key exchange makes no measurable difference to the loss
+# cost (+0.56 pp, z = 0.81), so the kex is FIXED to `hybrid` — what browsers actually ship — and
+# the two thirds of the trial budget that frees pays for the second arm.  Everything the claim is
+# about is kept at run #1's resolution: the full 5 x 5 RTT x loss grid, both certificate profiles,
+# and 100 repetitions per cell (90 measured after warm-up), so per-cell statistical power is
+# IDENTICAL to run #1 and the two runs are directly comparable.
+#
+#   25 profiles x 1 kex x 2 certs x 1 depth x 2 ARMS = 100 cells x 100 repetitions = 10,000 trials
+#
+# Run `pqbench sweep --config sweep-arms.yaml --dry-run` (no root needed) for this machine's
+# estimate.  Note that the duration model is arm-agnostic — it assumes the 200 ms floor for BOTH
+# arms — so its estimate is an UPPER bound: if the claim holds, the rto_low half runs faster.
+#
+# A NEW DATABASE IS REQUIRED: the schema is v3 (trials.recovery_arm joined the UNIQUE key), and
+# there is no migration.  Use --db results-arms.db.
+#
+# Every value below is validated by pqbench.sweep.SweepConfig.load; unknown keys are an error.
+
+# ---------------------------------------------------------------- the intervention
+
+# The comparative arms.  `base` is the control and MUST come first: it is today's behaviour,
+# bit-identical (pqbench-core issues one read-only getsockopt on this arm and nothing else, so the
+# floor each control trial ran with is still recorded).  `rto_low` lowers the socket's
+# retransmission-timeout floor before the first TLS byte and restores the kernel default the moment
+# the handshake completes, before the close — nothing downstream of the handshake is affected.
+recovery_arms: [base, rto_low]
+
+# The floor the `rto_low` arm installs, in MICROSECONDS (setsockopt(TCP_RTO_MIN_US), Linux >= 6.11).
+#
+# 8000 us = 8 ms, because:
+#   * it is the LOWEST floor this kernel can express.  Linux stores rto_min in jiffies and rounds
+#     up, and refuses anything that rounds to fewer than two of them.  Measured on this machine
+#     (CONFIG_HZ=250, 4 ms/jiffy): <= 4000 us is EINVAL, 4001..8000 us all read back as 8000 us,
+#     and the ceiling is net.ipv4.tcp_rto_min_us = 200000 us — the option can only ever LOWER the
+#     floor, never raise it;
+#   * it is the value docs/RESEARCH-DIRECTION.md names as the static baseline to beat ("a static
+#     8 ms floor on both sockets removes 20.0 % of all measured excess latency for free"), so this
+#     run measures exactly that figure rather than a nearby number nobody has a prediction for;
+#   * it binds at EVERY RTT in the grid.  Linux applies rto_min as a floor on the RTT VARIANCE term
+#     (tcp_rtt_estimator: rttvar = max(mdev, tcp_rto_min_us(sk)), then RTO = srtt + rttvar), so the
+#     effect is additive: across 0/20/50/100/200 ms the RTO drops from ~200 ms + RTT to ~8 ms + RTT.
+#
+# The value each socket ACTUALLY used is read back with getsockopt and stored per trial
+# (trials.client_rto_min_us / server_rto_min_us), so the dataset proves the floor rather than
+# asserting it.  A floor the kernel refuses FAILS the trial (exit 2, `config`) instead of silently
+# degrading to the control.
+rto_min_us: 8000
+
+# ---------------------------------------------------------------- the network grid (unchanged)
+
+# Target ROUND-TRIP time per profile, in ms.  Unchanged from run #1: this axis IS the hypothesis —
+# a 200 ms floor is ~everything at 0 ms RTT and ~half the RTO at 200 ms.
+latencies_ms: [0, 20, 50, 100, 200]
+
+# RTT-level jitter.  0 = none, as in run #1: jitter would confound the RTO comparison by inflating
+# rttvar, which is the very term the floor clamps.
+jitter_ms: [0]
+
+# PER-DIRECTION independent random loss in percent.  Unchanged from run #1.
+#   * 0 IS LOAD-BEARING and must not be removed: the 0 %-loss cells are this run's
+#     SPURIOUS-RETRANSMISSION CONTROL.  Run #1 measured ZERO retransmissions in 2,160 trials at
+#     0 % loss, so any non-zero tcpi_dsack_dups or tcpi_total_rto there is pure harm caused by the
+#     lower floor, with no statistical argument required.  Every arm therefore keeps a 0 %-loss
+#     cell at every RTT (5 per arm, 20 cells in total).
+losses_pct: [0, 0.5, 1, 2, 5]
+
+# MTU of both veth ends.  1280..1500 are supported; `mtus` sweeps it (see sweep-cliff.yaml).
+mtu: 1500
+
+# Optional netem rate limit in Mbit/s.  null = unlimited: BANDWIDTH IS THE ALTERNATIVE HYPOTHESIS
+# this run is trying to rule out, so it must stay unconstrained.
+bandwidth_mbit: null
+
+# ---------------------------------------------------------------- what was cut
+
+# FIXED to hybrid (X25519MLKEM768 — what browsers ship today).  Run #1's result: the key exchange
+# does not measurably change the loss cost (+0.56 pp, z = 0.81).  Dropping classical and pq_only
+# frees two thirds of the budget, which is what pays for the second arm.  `hybrid` is also the
+# conservative choice: it is the larger ClientHello, so the flight sizes stay realistic.
+kex_configs: [hybrid]
+
+# BOTH certificate profiles: this axis is the effect under study (ECDSA P-256 vs ML-DSA-44 is the
+# 7.87 % -> 11.11 % retransmission-rate difference the arm is supposed to close).
+cert_profiles: [ecdsa_p256, mldsa44]
+
+# Leaf only, as in run #1.  The depth study is a separate question and would triple the run.
+chain_depths: [1]
+
+# ---------------------------------------------------------------- repetitions
+
+# Handshakes per cell (profile x kex x cert x depth x ARM), including warm-ups — the same 100 as
+# run #1, so per-cell n after warm-up is the same 90 and the two runs are directly comparable.
+repetitions: 100
+
+# The first 10 executions of every cell (in shuffled execution order) are stored with is_warmup=1
+# and excluded from every statistic.  Each ARM of each cell gets its own warm-ups.
+warmup: 10
+
+# ---------------------------------------------------------------- instrumentation
+
+# tcpdump + pcap analysis on every trial, as in run #1.  Kept ON: it keeps the pcap emulation
+# guards armed (MTU_OVERSIZE, MSS_MISMATCH, IP_FRAGMENTS, HRR, KEX_MISMATCH) and keeps
+# retransmit_count wire-derived alongside the kernel counters, which is what lets the writeup cross-
+# check the two.  Disk: ~30 KB/trial, ~0.3 GB for this grid.
+pcap: true
+
+# Per-packet rows are not needed: the arm comparison reads the TCP_INFO counters
+# (tcpi_total_retrans, tcpi_total_rto, tcpi_total_rto_time, tcpi_dsack_dups), not packet rows.
+capture_packets: false
+
+# Ping-median RTT verification before each profile block.  A miss aborts the sweep.
+rtt_tolerance: {abs_ms: 2.0, rel: 0.10}
+
+# Per-trial budget in seconds.  20 s as in run #1: the control arm still pays 200 ms RTO ladders at
+# 200 ms RTT and 5 % loss, so this must not be tightened.
+trial_timeout_s: 20
+
+# 1000-ping loss probe on profiles with loss > 0 (adds ~5 s + RTT per profile block).
+loss_probe: true
+
+notes: "run #2: recovery arms base vs rto_low (TCP_RTO_MIN_US 8000 us), kex fixed to hybrid"

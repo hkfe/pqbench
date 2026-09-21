@@ -14,6 +14,7 @@ use crate::config::{HandshakeConfig, build_server_config};
 use crate::counting::CountingStream;
 use crate::error::PqbenchError;
 use crate::result::{Role, TrialResult, ns, unix_now_ns};
+use crate::rto::{self, RecoveryArm};
 use crate::tcpinfo::{read_tcp_info, wait_readable};
 use crate::transport::Transport;
 
@@ -27,6 +28,27 @@ pub struct ServerHandshaker {
     /// Called with the bound address right after `bind()`; `main` prints `READY ip:port`
     /// to stderr and flushes.
     pub ready_sink: Box<dyn Fn(SocketAddr) + Send>,
+}
+
+impl ServerHandshaker {
+    /// The configuration error to fail the trial with when the arm did not take effect.
+    ///
+    /// An `rto_low` row that silently ran at the kernel default would poison the comparison, so a
+    /// refused `setsockopt` is a hard failure (`config`, exit 2), never a degraded measurement.
+    fn arm_failure(&self, result: &TrialResult) -> Option<PqbenchError> {
+        if !result.recovery.failed() {
+            return None;
+        }
+        let message = result
+            .recovery
+            .error
+            .clone()
+            .unwrap_or_else(|| "TCP_RTO_MIN_US is not readable".to_string());
+        Some(PqbenchError::Config(format!(
+            "recovery arm {}: {message}",
+            self.config.recovery_arm.as_str()
+        )))
+    }
 }
 
 impl Handshaker for ServerHandshaker {
@@ -55,6 +77,20 @@ impl Handshaker for ServerHandshaker {
         let listener = TcpListener::bind(self.bind)
             .map_err(|e| PqbenchError::Config(format!("bind {} failed: {e}", self.bind)))?;
         let local = listener.local_addr()?;
+        // The `rto_low` arm installs its floor on the LISTENING socket, BEFORE accept: accepted
+        // sockets inherit it, and only then is the floor already in place when Linux takes the
+        // connection's first RTT sample off the SYN/SYN-ACK exchange (see `rto`). `base` touches
+        // nothing here.
+        if self.config.recovery_arm != RecoveryArm::Base {
+            result.recovery = rto::apply(
+                listener.as_raw_fd(),
+                self.config.recovery_arm,
+                self.config.rto_min_us,
+            );
+            if let Some(e) = self.arm_failure(&result) {
+                return Err(e);
+            }
+        }
         (self.ready_sink)(local);
         result.timestamps.ready_ns = Some(ns(t0.elapsed()));
 
@@ -86,6 +122,18 @@ impl Handshaker for ServerHandshaker {
         result.local_addr = tcp.local_addr().ok().map(|a| a.to_string());
         result.peer_addr = Some(peer.to_string());
         let fd = tcp.as_raw_fd();
+        // Confirm the arm on the ACCEPTED socket -- the one that sends the certificate flight, so
+        // the one the claim is actually about -- and record the floor IT reports. Normally the
+        // value was inherited from the listener and this is just a read; `late_set` records the
+        // case where it was not. On `base` this is one read-only getsockopt. Restored in step 5.
+        if self.config.recovery_arm == RecoveryArm::Base {
+            result.recovery = rto::apply(fd, RecoveryArm::Base, self.config.rto_min_us);
+        } else {
+            rto::confirm(fd, &mut result.recovery);
+        }
+        if let Some(e) = self.arm_failure(&result) {
+            return Ok(result.fail(&e));
+        }
         let control = tcp.try_clone().ok();
         let counting = CountingStream::new(tcp, t0);
         let counters = counting.counters();
@@ -109,6 +157,8 @@ impl Handshaker for ServerHandshaker {
         result.timestamps.first_write_ns = snap.first_write_ns;
         record_negotiation(&mut result, &conn);
         result.tcp_info = read_tcp_info(fd);
+        // Restore the kernel default before the close: the arm is handshake-scoped by design.
+        rto::restore(fd, &mut result.recovery);
         if let Err(e) = hs {
             result.bytes_client_to_server = Some(snap.bytes_read);
             result.bytes_server_to_client = Some(snap.bytes_written);

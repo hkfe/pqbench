@@ -22,13 +22,23 @@ from typing import Any, Final
 
 __all__ = [
     "CertProfile",
+    "IP_TCP_HEADER_BYTES",
+    "TCP_TIMESTAMP_OPTION_BYTES",
+    "advertised_mss",
+    "effective_mss",
+    "segments_for",
+    "DEFAULT_RTO_MIN_US",
     "DELAY_MODEL",
     "JITTER_MODEL",
     "KEX_CODEPOINTS",
     "KEX_GROUP_NAMES",
     "KexConfig",
     "LOSS_MODEL",
+    "MTU_RANGE",
     "NetworkProfile",
+    "RECOVERY_ARM_DESCRIPTIONS",
+    "RTO_MIN_US_RANGE",
+    "RecoveryArm",
     "SUPPORTED_MTU",
     "TrialConfig",
     "VALID_CHAIN_DEPTHS",
@@ -36,11 +46,18 @@ __all__ = [
 
 
 class KexConfig(enum.StrEnum):
-    """Key-exchange configuration names (the CLI spelling of ``pqbench-core --kex``)."""
+    """Key-exchange configuration names (the CLI spelling of ``pqbench-core --kex``).
+
+    ``PQ_ONLY_1024`` (ML-KEM-1024) is the largest ClientHello of the set: its 1568-byte
+    encapsulation key (FIPS 203, against ML-KEM-768's 1184) puts the ClientHello at 1756 B, past
+    one MSS even at a 1500-byte MTU.  Like ``PQ_ONLY`` it is OPTIONAL -- a provider that does not
+    offer MLKEM1024 has it recorded and dropped, never substituted.
+    """
 
     CLASSICAL = "classical"
     HYBRID = "hybrid"
     PQ_ONLY = "pq_only"
+    PQ_ONLY_1024 = "pq_only_1024"
 
 
 class CertProfile(enum.StrEnum):
@@ -50,21 +67,101 @@ class CertProfile(enum.StrEnum):
     MLDSA44 = "mldsa44"
 
 
+class RecoveryArm(enum.StrEnum):
+    """Comparative recovery arms (the CLI spelling of ``pqbench-core --recovery-arm``).
+
+    ``BASE`` is the control: ``pqbench-core`` performs no ``setsockopt`` at all, so its TCP
+    behaviour is bit-identical to a build without the arms.  ``RTO_LOW`` lowers the socket's
+    ``TCP_RTO_MIN_US`` floor on BOTH peers for the duration of the handshake and restores the
+    kernel default before the connection is used for anything else.
+    """
+
+    BASE = "base"
+    RTO_LOW = "rto_low"
+
+
+#: What each arm does, for ``pqbench sweep`` output and the analysis legends.
+RECOVERY_ARM_DESCRIPTIONS: Final[Mapping[RecoveryArm, str]] = MappingProxyType(
+    {
+        RecoveryArm.BASE: "control: the kernel's TCP_RTO_MIN (200 ms) is left in place",
+        RecoveryArm.RTO_LOW: "TCP_RTO_MIN_US lowered on both sockets for the handshake only",
+    }
+)
+
+#: Default ``--rto-min-us`` of the ``rto_low`` arm, in microseconds.  8 ms is the lowest floor
+#: Linux can express at ``CONFIG_HZ=250`` (two jiffies; 4 000 us and below are ``EINVAL`` and
+#: 4 001..8 000 us all round up to 8 000), and it is the static baseline
+#: ``docs/RESEARCH-DIRECTION.md`` names.  Mirrors ``rto.rs::DEFAULT_RTO_MIN_US``.
+DEFAULT_RTO_MIN_US: Final[int] = 8_000
+#: The kernel refuses a floor outside this range: below two jiffies, or above
+#: ``net.ipv4.tcp_rto_min_us`` (200 000 us by default), ``setsockopt`` returns ``EINVAL`` -- so
+#: the option can only ever LOWER the floor, never raise it.
+RTO_MIN_US_RANGE: Final[tuple[int, int]] = (1, 200_000)
+
+
 #: Config name -> IANA/rustls named-group string.
 KEX_GROUP_NAMES: Final[Mapping[KexConfig, str]] = MappingProxyType(
-    {KexConfig.CLASSICAL: "X25519", KexConfig.HYBRID: "X25519MLKEM768", KexConfig.PQ_ONLY: "MLKEM768"}
+    {
+        KexConfig.CLASSICAL: "X25519",
+        KexConfig.HYBRID: "X25519MLKEM768",
+        KexConfig.PQ_ONLY: "MLKEM768",
+        KexConfig.PQ_ONLY_1024: "MLKEM1024",
+    }
 )
 #: Config name -> TLS NamedGroup codepoint.
 KEX_CODEPOINTS: Final[Mapping[KexConfig, int]] = MappingProxyType(
-    {KexConfig.CLASSICAL: 0x001D, KexConfig.HYBRID: 0x11EC, KexConfig.PQ_ONLY: 0x0201}
+    {
+        KexConfig.CLASSICAL: 0x001D,
+        KexConfig.HYBRID: 0x11EC,
+        KexConfig.PQ_ONLY: 0x0201,
+        KexConfig.PQ_ONLY_1024: 0x0202,
+    }
 )
 
 DELAY_MODEL: Final[str] = "rtt_split_half_per_direction"
 LOSS_MODEL: Final[str] = "per_direction"
 JITTER_MODEL: Final[str] = "rtt_split_half_per_direction"
 
-#: The only MTU this build supports (the packet-boundary analysis assumes it).
+#: Default MTU of both veth ends, and the ceiling of :data:`MTU_RANGE` (Ethernet).
 SUPPORTED_MTU: Final[int] = 1500
+#: Inclusive ``(low, high)`` MTU range this build supports as a *sweep axis*.
+#:
+#: The MTU is the primary variable of the packet-boundary experiment: it moves the one-segment
+#: threshold underneath a FIXED ClientHello, so the crypto is held perfectly constant while the
+#: number of client-to-server segments changes.  1280 is the IPv6 minimum link MTU (RFC 8200 §5)
+#: and therefore the smallest MTU any real path may present; 1500 is Ethernet, the ceiling.  Values
+#: in between are deployment-realistic (VPN ~1400, PPPoE 1492).  Nothing below 1280 is allowed:
+#: the frame-size and segmentation guards, and the MSS arithmetic below, are only meaningful for a
+#: link that can carry a minimum-sized IPv6 packet.
+MTU_RANGE: Final[tuple[int, int]] = (1280, SUPPORTED_MTU)
+#: Bytes of IPv4 + TCP header without options: the MSS a SYN *advertises* is ``mtu - 40``.
+IP_TCP_HEADER_BYTES: Final[int] = 40
+#: Bytes the RFC 7323 timestamp option adds (10 + 2 padding): the MSS the sender *uses* on an
+#: established, timestamped connection is ``mtu - 52``.
+TCP_TIMESTAMP_OPTION_BYTES: Final[int] = 12
+
+
+def advertised_mss(mtu: int) -> int:
+    """The MSS value a SYN / SYN-ACK carries on a link of ``mtu`` bytes (``mtu - 40``)."""
+    return int(mtu) - IP_TCP_HEADER_BYTES
+
+
+def effective_mss(mtu: int) -> int:
+    """The payload per segment once RFC 7323 timestamps are on (``mtu - 52``).
+
+    This -- not :func:`advertised_mss` -- is the number a ClientHello is divided by to predict how
+    many client-to-server segments it occupies, because every segment of an established connection
+    carries the timestamp option.
+    """
+    return int(mtu) - IP_TCP_HEADER_BYTES - TCP_TIMESTAMP_OPTION_BYTES
+
+
+def segments_for(payload_bytes: int, mtu: int) -> int:
+    """How many :func:`effective_mss`-sized segments ``payload_bytes`` needs (0 for 0 bytes)."""
+    mss = effective_mss(mtu)
+    if mss <= 0:
+        raise ValueError(f"mtu {mtu} leaves no room for payload (effective MSS {mss})")
+    return -(-int(payload_bytes) // mss)
 #: Chain depths gen-certs produces (N = number of certificates the server sends).
 VALID_CHAIN_DEPTHS: Final[tuple[int, ...]] = (1, 2, 3)
 
@@ -124,10 +221,12 @@ class NetworkProfile:
             raise ValueError(f"jitter_ms ({jitter:g}) must not exceed latency_ms ({latency:g})")
         if not 0 <= loss < 100:
             raise ValueError(f"loss_pct must satisfy 0 <= loss_pct < 100 (got {loss:g})")
-        if mtu != SUPPORTED_MTU:
+        low, high = MTU_RANGE
+        if not low <= mtu <= high:
             raise ValueError(
-                f"mtu must be {SUPPORTED_MTU} in this build (got {mtu}); the veth pair and the packet-size "
-                f"analysis assume a {SUPPORTED_MTU}-byte MTU"
+                f"mtu must be within [{low}, {high}] in this build (got {mtu}); {low} is the IPv6 minimum "
+                f"link MTU and {high} is Ethernet -- the frame-size guards and the MSS arithmetic are only "
+                f"defined on that range"
             )
         if bandwidth is not None and bandwidth <= 0:
             raise ValueError(f"bandwidth_mbit must be None or > 0 (got {bandwidth:g})")
@@ -228,12 +327,16 @@ class TrialConfig:
     repetition_index: int  # 0-based, per cell, EXECUTION order
     is_warmup: bool
     capture_packets: bool
+    #: which comparative recovery arm the two ``pqbench-core`` processes run (part of the cell
+    #: key, so each arm gets its own repetitions and its own warm-ups)
+    recovery_arm: RecoveryArm = RecoveryArm.BASE
 
     def __post_init__(self) -> None:
         if not isinstance(self.profile, NetworkProfile):
             raise ValueError(f"profile must be a NetworkProfile (got {type(self.profile).__name__})")
         object.__setattr__(self, "kex_config", KexConfig(self.kex_config))
         object.__setattr__(self, "cert_profile", CertProfile(self.cert_profile))
+        object.__setattr__(self, "recovery_arm", RecoveryArm(self.recovery_arm))
         if isinstance(self.chain_depth, bool) or int(self.chain_depth) != self.chain_depth:
             raise ValueError(f"chain_depth must be an integer in {VALID_CHAIN_DEPTHS} (got {self.chain_depth!r})")
         depth = int(self.chain_depth)
@@ -250,12 +353,23 @@ class TrialConfig:
         object.__setattr__(self, "capture_packets", bool(self.capture_packets))
 
     @property
-    def cell_key(self) -> tuple[str, str, str, int]:
-        """(profile_id, kex config name, cert profile name, chain depth)."""
-        return (self.profile.profile_id, self.kex_config.value, self.cert_profile.value, self.chain_depth)
+    def cell_key(self) -> tuple[str, str, str, int, str]:
+        """(profile_id, kex config name, cert profile name, chain depth, recovery arm).
+
+        The arm is part of the cell key because the two arms are *separate* measurements of the
+        same condition: each needs its own repetition indices and its own warm-ups, and the
+        ``trials`` UNIQUE constraint would otherwise collide between them (schema v3).
+        """
+        return (
+            self.profile.profile_id,
+            self.kex_config.value,
+            self.cert_profile.value,
+            self.chain_depth,
+            self.recovery_arm.value,
+        )
 
     @property
-    def trial_key(self) -> tuple[str, str, str, int, int]:
+    def trial_key(self) -> tuple[str, str, str, int, str, int]:
         """:attr:`cell_key` plus the repetition index (matches the trials UNIQUE constraint)."""
         return (*self.cell_key, self.repetition_index)
 

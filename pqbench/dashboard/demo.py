@@ -522,6 +522,7 @@ class DemoWriter:
             "kex_codepoint": codename.codepoint,
             "cert_profile": cert,
             "chain_depth": depth,
+            "recovery_arm": config.recovery_arm.value,
             "repetition_index": config.repetition_index,
             "is_warmup": config.is_warmup,
             "tcp_connect_ns": measured(connect_ns),

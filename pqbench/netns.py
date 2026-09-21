@@ -26,12 +26,12 @@ import math
 import os
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, ClassVar, Final
 
 from pqbench import PqbenchError
 from pqbench.commands import CommandRunner, CommandTimeout, CompletedCommand
-from pqbench.profiles import DELAY_MODEL, JITTER_MODEL, LOSS_MODEL, NetworkProfile
+from pqbench.profiles import DELAY_MODEL, JITTER_MODEL, LOSS_MODEL, MTU_RANGE, NetworkProfile
 
 __all__ = [
     "CLIENT_MAC",
@@ -336,7 +336,7 @@ class NamespaceManager:
     """Context manager owning the two namespaces and the veth pair.
 
     ``__enter__`` first removes stale state by name (idempotent), then creates
-    everything, sets MTU 1500 explicitly on BOTH ends, disables IPv6, assigns
+    everything, sets the configured MTU explicitly on BOTH ends, disables IPv6, assigns
     addresses, disables offloads (mandatory unless ``disable_offloads=False``),
     pins both ends to one TCP segment per skb (:meth:`_limit_segmentation`,
     always — it is what makes netem's per-packet loss a per-*segment* loss),
@@ -361,6 +361,9 @@ class NamespaceManager:
         require_root: bool = True,
     ) -> None:
         self._runner = runner
+        low, high = MTU_RANGE
+        if isinstance(mtu, bool) or int(mtu) != mtu or not low <= int(mtu) <= high:
+            raise NetnsError(f"mtu must be an integer within [{low}, {high}] (got {mtu!r})")
         self.spec = NamespaceSpec(
             client_ns=client_ns,
             server_ns=server_ns,
@@ -619,6 +622,45 @@ class NamespaceManager:
             "optional: with tcp_min_tso_segs=2 every skb carries two segments and one netem drop removes 2 MSS, "
             "so the emulated loss is not the configured per-packet loss."
         )
+
+    def set_mtu(self, mtu: int) -> int:
+        """Change the MTU of BOTH veth ends mid-session and verify the read-back.
+
+        The MTU is a sweep axis (the packet-boundary experiment moves the one-segment threshold
+        underneath a fixed ClientHello), so it has to change between profile blocks without
+        recreating the namespaces -- recreating them would also reset the sysctls, the offloads and
+        the neighbour table, i.e. throw away the very state that makes netem's loss a per-segment
+        loss.  Setting the link MTU is enough: it is a pure device property, independent of the
+        qdisc, the addresses and the offload settings.
+
+        A wrong MTU silently applied would invalidate every number in the block, so this method
+        never trusts the write: it re-runs :meth:`verify` (which asserts the MTU read back off both
+        devices, plus UP / MAC / no leaked qdisc), :meth:`verify_offloads` and
+        :meth:`verify_segmentation`.  ``verify`` requires ``qdisc == noqueue``, so this MUST be
+        called BEFORE netem is attached for the block, never inside the netem context.
+
+        Returns the MTU now in force.  A call for the MTU already in force still re-verifies.
+        """
+        low, high = MTU_RANGE
+        mtu = int(mtu)
+        if not low <= mtu <= high:
+            raise NetnsError(f"mtu must be within [{low}, {high}] (got {mtu})")
+        if not self._active:
+            raise NetnsError("set_mtu() requires an entered NamespaceManager")
+        spec = self.spec
+        if mtu != spec.mtu:
+            log.info("changing veth MTU %d -> %d on both ends", spec.mtu, mtu)
+            self._run(NetnsCommands.link_set_mtu(spec.client_ns, spec.veth_client, mtu))
+            self._run(NetnsCommands.link_set_mtu(spec.server_ns, spec.veth_server, mtu))
+            self.spec = replace(spec, mtu=mtu)
+            self.mtu = mtu
+        # Read-back verification ALWAYS, even for a no-op call: it is the only thing standing
+        # between a rejected `ip link set mtu` and a block of quietly wrong packet counts.
+        self.verify()
+        if self.disable_offloads:
+            self.verify_offloads()
+        self.verify_segmentation()
+        return self.mtu
 
     def cleanup(self) -> None:
         """Remove namespaces and any stale root-namespace veth ends by name (idempotent, tolerant)."""

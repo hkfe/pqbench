@@ -112,12 +112,12 @@ SELFTEST_MIN_GAPS = 3
 #: the MSS; anything else is reported as ragged rather than silently rounded.
 GAP_MSS_TOLERANCE = 0.02
 
-KEX_CONFIG_NAMES: tuple[str, ...] = ("classical", "hybrid", "pq_only")
+KEX_CONFIG_NAMES: tuple[str, ...] = ("classical", "hybrid", "pq_only", "pq_only_1024")
 CERT_PROFILE_NAMES: tuple[str, ...] = ("ecdsa_p256", "mldsa44")
 
 #: SPEC §3.1: the linked provider MUST offer X25519 (``classical``) and X25519MLKEM768 (``hybrid``);
-#: "fail loudly if the required ones are missing". Only ``pq_only`` (MLKEM768) may be recorded as
-#: unavailable and skipped. Enforced at ``check-env`` (FAIL) and ``sweep``/``smoke`` (exit 2), the
+#: "fail loudly if the required ones are missing". Only the pure post-quantum configs -- ``pq_only``
+#: (MLKEM768) and ``pq_only_1024`` (MLKEM1024) -- may be recorded as unavailable and skipped. Enforced at ``check-env`` (FAIL) and ``sweep``/``smoke`` (exit 2), the
 #: two places the linked provider is actually interrogated (DESIGN §13.27).
 REQUIRED_KEX_CONFIGS: frozenset[str] = frozenset({"classical", "hybrid"})
 
@@ -976,14 +976,14 @@ class EnvChecker:
         for group in listing.get("groups", []):
             cfg = group.get("config_name") or "-"
             lines.append(
-                f"  {group.get('name', '?'):<22} {group.get('codepoint_hex', '?'):<8} config={cfg:<10} "
+                f"  {group.get('name', '?'):<22} {group.get('codepoint_hex', '?'):<8} config={cfg:<13} "
                 f"available={group.get('available')}"
             )
         lines.append("target key-exchange configurations:")
         unavailable = []
         for cfg in listing.get("configs", []):
             mark = "available" if cfg.get("available") else "UNAVAILABLE"
-            lines.append(f"  {cfg.get('config_name', '?'):<10} -> {cfg.get('group', '?'):<18} {mark}")
+            lines.append(f"  {cfg.get('config_name', '?'):<13} -> {cfg.get('group', '?'):<18} {mark}")
             if not cfg.get("available"):
                 unavailable.append(str(cfg.get("config_name")))
         for prof in listing.get("cert_profiles", []):
@@ -1887,13 +1887,16 @@ def plan_sweep(
 
 def print_plan_summary(inv: SweepInvocation, config: SweepConfig, availability: Availability, planned: PlannedSweep) -> None:
     profiles = config.profiles()
+    arms = [a.value for a in config.recovery_arms]
     _out(
         f"plan: {len(planned.plan)} trials = {len(profiles)} profiles x {len(availability.kex)} kex x "
-        f"{len(availability.certs)} certs x {len(config.chain_depths)} depths x {config.repetitions} repetitions "
+        f"{len(availability.certs)} certs x {len(config.chain_depths)} depths x {len(arms)} arms x "
+        f"{config.repetitions} repetitions "
         f"({len(planned.planner.cells())} cells, warmup {config.warmup} per cell), seed {planned.seed_used}, "
         f"pcap={config.pcap} capture_packets={config.capture_packets}"
     )
     _out(f"kex: {', '.join(availability.kex)}; certs: {', '.join(availability.certs)}; config {inv.config_path}")
+    _out(f"recovery arms: {', '.join(arms)} (rto_low floor: --rto-min-us {config.rto_min_us})")
     _out(f"estimated duration: {planned.estimate.format()}")
     _out(f"calibration: {planned.calibration_path if planned.calibration_path else 'defaults (uncalibrated)'}")
 
@@ -1904,7 +1907,7 @@ def _print_plan_head(plan: Sequence[TrialConfig], limit: int = 10) -> None:
         warm = " warmup" if trial.is_warmup else ""
         _out(
             f"  #{index:<5} {trial.profile.label():<16} {trial.kex_config.value:<10} {trial.cert_profile.value:<11} "
-            f"depth{trial.chain_depth} rep{trial.repetition_index:<3}{warm}"
+            f"depth{trial.chain_depth} {trial.recovery_arm.value:<7} rep{trial.repetition_index:<3}{warm}"
         )
 
 
@@ -1992,7 +1995,8 @@ def build_executor(
     """Wire the real netns/runner classes into ``SweepExecutor`` (factories mirror its ``__init__``)."""
 
     def namespace_factory() -> NamespaceManager:
-        return netns_mod.NamespaceManager(runner)
+        # The first MTU of the axis; SweepExecutor calls ns.set_mtu() per profile block for the rest.
+        return netns_mod.NamespaceManager(runner, mtu=int(config.mtu))
 
     def netem_factory(ns: NamespaceManager, profile: NetworkProfile) -> NetemController:
         return netns_mod.NetemController(runner, ns, profile)
@@ -2002,7 +2006,15 @@ def build_executor(
 
     def trial_runner_factory(ns: NamespaceManager) -> TrialRunner:
         return runner_mod.TrialRunner(
-            runner, ns, inv.core_binary, inv.cert_root, pcap_dir, timeout_s=float(config.trial_timeout_s)
+            runner,
+            ns,
+            inv.core_binary,
+            inv.cert_root,
+            pcap_dir,
+            timeout_s=float(config.trial_timeout_s),
+            rto_min_us=int(config.rto_min_us),
+            # the block's CURRENT MTU (set_mtu ran before this factory): the pcap guards need it
+            mtu=int(getattr(ns, "mtu", config.mtu)),
         )
 
     return sweep_mod.SweepExecutor(
@@ -2198,8 +2210,19 @@ def execute_sweep(inv: SweepInvocation, args: argparse.Namespace) -> tuple[int, 
     return exit_code, run_id
 
 
-def run_analysis(db: Path, run_id: int, out_dir: Path, ownership: OutputOwnership | None = None) -> list[FigureOutput]:
-    """Render all five figures for ``run_id`` into ``out_dir``; returns the ``FigureOutput`` list."""
+def run_analysis(
+    db: Path,
+    run_id: int,
+    out_dir: Path,
+    ownership: OutputOwnership | None = None,
+    *,
+    arms: bool = False,
+) -> list[FigureOutput]:
+    """Render all five figures for ``run_id`` into ``out_dir``; returns the ``FigureOutput`` list.
+
+    ``arms=True`` additionally renders the recovery-arm comparison (``fig6_recovery_arms``); it is
+    opt-in because it is only meaningful for a run that executed more than one ``recovery_arm``.
+    """
     storage_mod = _import("pqbench.storage.repository")
     plots_mod = _import("pqbench.analysis.plots")
     if not db.is_file():
@@ -2209,6 +2232,8 @@ def run_analysis(db: Path, run_id: int, out_dir: Path, ownership: OutputOwnershi
         repository.get_run(run_id)  # StorageError if unknown
         plotter = plots_mod.Plotter(repository, out_dir)
         outputs = list(plotter.render_all(run_id))
+        if arms:
+            outputs.append(plotter.recovery_arm_comparison(run_id))
     for output in outputs:
         _out(f"  {output.name:<32} {output.rows:>6} rows  {output.png.name} {output.svg.name} {output.csv.name}")
     if ownership is not None:
@@ -2343,7 +2368,7 @@ def cmd_analyse(args: argparse.Namespace) -> int:
     out_dir = _abs(args.out, Path("figures"))
     ownership = OutputOwnership.from_args_or_env(args) if os.geteuid() == 0 else None
     _out(f"rendering figures for run {args.run_id} from {db} into {out_dir}")
-    outputs = run_analysis(db, int(args.run_id), out_dir, ownership)
+    outputs = run_analysis(db, int(args.run_id), out_dir, ownership, arms=bool(getattr(args, "arms", False)))
     return EXIT_OK if outputs else EXIT_FAILURE
 
 
@@ -2636,7 +2661,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run-id", type=int, required=True, metavar="N")
     p.add_argument("--out", type=Path, default=None, metavar="DIR", help="output directory (default: figures/)")
     p.add_argument("--db", type=Path, default=None, metavar="PATH", help="database path (default: results.db)")
-    p.set_defaults(func=cmd_analyse)
+    p.add_argument(
+        "--arms",
+        action="store_true",
+        help="also render fig6_recovery_arms (the base-vs-rto_low comparison); only meaningful "
+             "for a run with more than one recovery_arm",
+    )
+    p.set_defaults(func=cmd_analyse, arms=False)
 
     p = sub.add_parser("smoke", parents=[common], help="sweep-smoke.yaml end to end, then analyse (re-execs under sudo)")
     _add_sweep_options(p, smoke=True)

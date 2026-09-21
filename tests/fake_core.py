@@ -36,7 +36,7 @@ import struct
 import sys
 import time
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 FAKE_VERSION = "0.1.0-fake"
 RUSTLS_VERSION = "0.23.45"
 PROVIDER_NAME = "aws-lc-rs"
@@ -135,6 +135,10 @@ def _result(role: str, kex: str, sni: str, epoch_start_ns: int, transport: str =
         "post_handshake_bytes_read": 0,
         "post_handshake_bytes_written": 0,
         "tcp_info": None,
+        "recovery": {
+            "arm": "base", "requested_us": None, "default_us": None,
+            "applied_us": None, "restored_us": None, "late_set": False, "error": None,
+        },
         "timestamps": {
             "epoch_start_ns": epoch_start_ns,
             "ready_ns": None,
@@ -194,6 +198,76 @@ def _negotiated(kex: str, mode: str) -> dict:
     return {"name": name, "codepoint": cp}
 
 
+#: `TCP_RTO_MIN_US` (/usr/include/linux/tcp.h:143). libc / the `socket` module do not name it.
+TCP_RTO_MIN_US = 45
+
+
+def _read_rto_min_us(sock: socket.socket) -> int | None:
+    try:
+        return int(sock.getsockopt(socket.IPPROTO_TCP, TCP_RTO_MIN_US))
+    except OSError:
+        return None
+
+
+def _apply_recovery_arm(sock: socket.socket, args: argparse.Namespace) -> dict:
+    """Mirror ``rto.rs::apply``: read the default on both arms, set only on ``rto_low``."""
+    arm = getattr(args, "recovery_arm", "base")
+    info: dict = {
+        "arm": arm,
+        "requested_us": None,
+        "default_us": _read_rto_min_us(sock),
+        "applied_us": None,
+        "restored_us": None,
+        "late_set": False,
+        "error": None,
+    }
+    if arm == "base":
+        info["applied_us"] = info["default_us"]
+        return info
+    info["requested_us"] = int(args.rto_min_us)
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, TCP_RTO_MIN_US, int(args.rto_min_us))
+    except OSError as exc:
+        info["error"] = f"setsockopt TCP_RTO_MIN_US={args.rto_min_us}: {exc}"
+        return info
+    info["applied_us"] = _read_rto_min_us(sock)
+    return info
+
+
+def _confirm_recovery_arm(sock: socket.socket, info: dict) -> None:
+    """Mirror ``rto.rs::confirm``: record what THIS socket reports; install late if it has to."""
+    found = _read_rto_min_us(sock)
+    if info.get("default_us") is None:
+        info["default_us"] = found
+    want = info.get("requested_us")
+    if want is None or found == want:
+        info["applied_us"] = found
+        return
+    info["late_set"] = True
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, TCP_RTO_MIN_US, int(want))
+    except OSError as exc:
+        info["applied_us"] = None
+        if not info.get("error"):
+            info["error"] = f"setsockopt TCP_RTO_MIN_US={want}: {exc}"
+        return
+    info["applied_us"] = _read_rto_min_us(sock)
+
+
+def _restore_recovery_arm(sock: socket.socket, info: dict) -> None:
+    """Mirror ``rto.rs::restore``: put the kernel default back; a no-op on the control arm."""
+    if info.get("arm") == "base" or info.get("default_us") is None:
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, TCP_RTO_MIN_US, int(info["default_us"]))
+    except OSError as exc:
+        info.setdefault("error", None)
+        if not info["error"]:
+            info["error"] = f"restore TCP_RTO_MIN_US={info['default_us']}: {exc}"
+        return
+    info["restored_us"] = _read_rto_min_us(sock)
+
+
 def _tcp_info(sock: socket.socket) -> dict | None:
     try:
         raw = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 232)
@@ -208,10 +282,21 @@ def _tcp_info(sock: socket.socket) -> dict | None:
     rto, _ato, snd_mss, _rcv_mss, _unacked, _sacked, lost, retrans = u32[0:8]
     rtt, rttvar, _snd_ssthresh, snd_cwnd = u32[15:19]
     (total_retrans,) = struct.unpack_from("<I", raw, 100)
-    return {
+    info = {
         "total_retrans": total_retrans, "lost": lost, "retrans": retrans, "snd_mss": snd_mss,
         "snd_cwnd": snd_cwnd, "rtt_us": rtt, "rttvar_us": rttvar, "rto_us": rto,
+        "dsack_dups": None, "total_rto": None, "total_rto_time_ms": None, "total_rto_recoveries": None,
     }
+    # The recovery-arm counters: tcpi_dsack_dups (SAFETY: peer-D-SACKed duplicates, i.e. spurious
+    # retransmissions) and tcpi_total_rto* (MECHANISM: timeouts fired / ms spent in RTO).  x86-64
+    # byte offsets, cross-checked against the C layout: dsack_dups 216, total_rto 240 (u16),
+    # total_rto_recoveries 242 (u16), total_rto_time 244 (u32); this kernel returns 280 bytes.
+    if len(raw) >= 220:
+        (info["dsack_dups"],) = struct.unpack_from("<I", raw, 216)
+    if len(raw) >= 248:
+        total_rto, recoveries, rto_time = struct.unpack_from("<HHI", raw, 240)
+        info.update(total_rto=total_rto, total_rto_recoveries=recoveries, total_rto_time_ms=rto_time)
+    return info
 
 
 def _addr(sock: socket.socket, peer: bool) -> str:
@@ -237,6 +322,8 @@ def run_server(args: argparse.Namespace) -> int:
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind((host, int(port_s)))
     listener.listen(1)
+    if getattr(args, "recovery_arm", "base") != "base":
+        result["recovery"] = _apply_recovery_arm(listener, args)
     if mode == "hang_ready":
         time.sleep(3600)
         return 1
@@ -255,6 +342,10 @@ def run_server(args: argparse.Namespace) -> int:
     result["timestamps"]["accept_ns"] = accept_ns - t0
     conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     conn.settimeout(max(0.05, budget_s - (accept_ns - t0) / 1e9))
+    if getattr(args, "recovery_arm", "base") == "base":
+        result["recovery"] = _apply_recovery_arm(conn, args)
+    else:
+        _confirm_recovery_arm(conn, result["recovery"])
     result["local_addr"] = _addr(conn, peer=False)
     result["peer_addr"] = _addr(conn, peer=True)
     cs = Counting(conn, t0)
@@ -291,6 +382,7 @@ def run_server(args: argparse.Namespace) -> int:
             "tcp_info": _tcp_info(conn),
         }
     )
+    _restore_recovery_arm(conn, result["recovery"])
     result["timestamps"].update(
         {"first_read_ns": cs.first_read_ns, "first_write_ns": cs.first_write_ns, "handshake_end_ns": end_ns - t0}
     )
@@ -340,7 +432,14 @@ def run_client(args: argparse.Namespace) -> int:
     connect_start = _now_ns()
     result["timestamps"]["connect_start_ns"] = connect_start - t0
     try:
-        sock = socket.create_connection((host, int(port_s)), timeout=budget_s)
+        if getattr(args, "recovery_arm", "base") == "base":
+            sock = socket.create_connection((host, int(port_s)), timeout=budget_s)
+        else:
+            # the floor must be in place BEFORE the SYN exchange (see rto.rs)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(budget_s)
+            result["recovery"] = _apply_recovery_arm(sock, args)
+            sock.connect((host, int(port_s)))
     except (socket.timeout, TimeoutError):
         result["error"] = {"kind": "timeout", "message": f"connect to {args.connect} timed out"}
         return _emit(result, mode)
@@ -352,6 +451,10 @@ def run_client(args: argparse.Namespace) -> int:
     result["tcp_connect_ns"] = connect_end - connect_start
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     sock.settimeout(max(0.05, budget_s - (connect_end - t0) / 1e9))
+    if getattr(args, "recovery_arm", "base") == "base":
+        result["recovery"] = _apply_recovery_arm(sock, args)
+    else:
+        _confirm_recovery_arm(sock, result["recovery"])
     result["local_addr"] = _addr(sock, peer=False)
     result["peer_addr"] = _addr(sock, peer=True)
     if mode == "hang_client":
@@ -391,6 +494,7 @@ def run_client(args: argparse.Namespace) -> int:
             "tcp_info": _tcp_info(sock),
         }
     )
+    _restore_recovery_arm(sock, result["recovery"])
     result["timestamps"].update(
         {"first_read_ns": cs.first_read_ns, "first_write_ns": cs.first_write_ns, "handshake_end_ns": end_ns - t0}
     )
@@ -451,6 +555,8 @@ def build_parser() -> argparse.ArgumentParser:
     server.add_argument("--cert-dir", required=True)
     server.add_argument("--timeout-ms", type=int, default=30000)
     server.add_argument("--sni", default="pqbench.local")
+    server.add_argument("--recovery-arm", default="base", choices=("base", "rto_low"))
+    server.add_argument("--rto-min-us", type=int, default=8000)
     server.set_defaults(func=run_server)
     client = sub.add_parser("client")
     client.add_argument("--connect", required=True)
@@ -458,6 +564,8 @@ def build_parser() -> argparse.ArgumentParser:
     client.add_argument("--ca", required=True)
     client.add_argument("--sni", required=True)
     client.add_argument("--timeout-ms", type=int, default=15000)
+    client.add_argument("--recovery-arm", default="base", choices=("base", "rto_low"))
+    client.add_argument("--rto-min-us", type=int, default=8000)
     client.set_defaults(func=run_client)
     lg = sub.add_parser("list-groups")
     lg.set_defaults(func=run_list_groups)

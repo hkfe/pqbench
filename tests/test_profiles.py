@@ -17,6 +17,7 @@ from pqbench.profiles import (
     CertProfile,
     KexConfig,
     NetworkProfile,
+    RecoveryArm,
     TrialConfig,
 )
 
@@ -26,9 +27,12 @@ from pqbench.profiles import (
 
 
 def test_kex_config_values_match_core_cli_spelling() -> None:
-    assert [k.value for k in KexConfig] == ["classical", "hybrid", "pq_only"]
+    assert [k.value for k in KexConfig] == ["classical", "hybrid", "pq_only", "pq_only_1024"]
     assert KexConfig("pq_only") is KexConfig.PQ_ONLY
     assert str(KexConfig.PQ_ONLY) == "pq_only"  # StrEnum: usable directly as argv
+    # pq_only_1024 follows the same underscore spelling; clap would otherwise say `pq-only-1024`
+    assert KexConfig("pq_only_1024") is KexConfig.PQ_ONLY_1024
+    assert str(KexConfig.PQ_ONLY_1024) == "pq_only_1024"
 
 
 def test_cert_profile_values() -> None:
@@ -39,9 +43,11 @@ def test_group_names_and_codepoints() -> None:
     assert KEX_GROUP_NAMES[KexConfig.CLASSICAL] == "X25519"
     assert KEX_GROUP_NAMES[KexConfig.HYBRID] == "X25519MLKEM768"
     assert KEX_GROUP_NAMES[KexConfig.PQ_ONLY] == "MLKEM768"
+    assert KEX_GROUP_NAMES[KexConfig.PQ_ONLY_1024] == "MLKEM1024"
     assert KEX_CODEPOINTS[KexConfig.CLASSICAL] == 0x001D == 29
     assert KEX_CODEPOINTS[KexConfig.HYBRID] == 0x11EC == 4588
     assert KEX_CODEPOINTS[KexConfig.PQ_ONLY] == 0x0201 == 513
+    assert KEX_CODEPOINTS[KexConfig.PQ_ONLY_1024] == 0x0202 == 514
     with pytest.raises(TypeError):
         KEX_CODEPOINTS[KexConfig.CLASSICAL] = 1  # type: ignore[index]  # read-only mapping
 
@@ -150,10 +156,40 @@ def test_invalid_profiles_raise_value_error(kwargs: dict, match: str) -> None:
         NetworkProfile(**kwargs)
 
 
-@pytest.mark.parametrize("mtu", [1400, 9000, 1500.5, 0])
-def test_mtu_other_than_1500_rejected_with_explanation(mtu: float) -> None:
-    with pytest.raises(ValueError, match="1500"):
+@pytest.mark.parametrize("mtu", [1279, 1501, 9000, 0, -1])
+def test_mtu_outside_the_supported_range_is_rejected_with_explanation(mtu: int) -> None:
+    """1280 (IPv6 minimum link MTU) .. 1500 (Ethernet) is the supported axis; outside it is an error."""
+    with pytest.raises(ValueError, match=r"\[1280, 1500\]"):
+        NetworkProfile(20, mtu=mtu)
+
+
+@pytest.mark.parametrize("mtu", [1500.5, 1399.5])
+def test_non_integer_mtu_is_rejected(mtu: float) -> None:
+    with pytest.raises(ValueError, match="mtu must be an integer"):
         NetworkProfile(20, mtu=mtu)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("mtu", [1280, 1360, 1400, 1450, 1500])
+def test_every_mtu_on_the_supported_axis_is_accepted_and_keys_a_distinct_profile(mtu: int) -> None:
+    """The MTU is the primary variable of the packet-boundary experiment, so it must key its own block."""
+    profile = NetworkProfile(20, loss_pct=1.0, mtu=mtu)
+    assert profile.mtu == mtu and isinstance(profile.mtu, int)
+    assert profile.profile_id != NetworkProfile(20, loss_pct=1.0, mtu=1500).profile_id or mtu == 1500
+
+
+def test_mss_arithmetic_and_segment_prediction() -> None:
+    """``advertised_mss = mtu - 40`` (the SYN option), ``effective_mss = mtu - 52`` (timestamps on)."""
+    from pqbench.profiles import advertised_mss, effective_mss, segments_for
+
+    assert advertised_mss(1500) == 1460 and effective_mss(1500) == 1448
+    assert advertised_mss(1280) == 1240 and effective_mss(1280) == 1228
+    # the measured ClientHello sizes on this machine, against the predicted crossing points
+    sparrow, falcon, osprey, condor = 220, 1372, 1404, 1756
+    assert [segments_for(sparrow, m) for m in (1500, 1450, 1400, 1360, 1280)] == [1, 1, 1, 1, 1]
+    assert [segments_for(osprey, m) for m in (1500, 1450, 1400, 1360, 1280)] == [1, 2, 2, 2, 2]
+    assert [segments_for(falcon, m) for m in (1500, 1450, 1400, 1360, 1280)] == [1, 1, 2, 2, 2]
+    assert segments_for(condor, 1500) == 2, "ML-KEM-1024 splits even at Ethernet MTU"
+    assert segments_for(0, 1500) == 0
 
 
 def test_jitter_equal_to_latency_allowed_and_zero_profile_allowed() -> None:
@@ -234,8 +270,13 @@ def _config(**overrides: object) -> TrialConfig:
 def test_trial_config_keys_and_cert_dir() -> None:
     cfg = _config()
     pid = cfg.profile.profile_id
-    assert cfg.cell_key == (pid, "hybrid", "ecdsa_p256", 2)
-    assert cfg.trial_key == (pid, "hybrid", "ecdsa_p256", 2, 7)
+    # the recovery arm is part of the cell key (schema v3); the default is the control
+    assert cfg.cell_key == (pid, "hybrid", "ecdsa_p256", 2, "base")
+    assert cfg.trial_key == (pid, "hybrid", "ecdsa_p256", 2, "base", 7)
+    low = _config(recovery_arm="rto_low")
+    assert low.recovery_arm is RecoveryArm.RTO_LOW
+    assert low.cell_key == (pid, "hybrid", "ecdsa_p256", 2, "rto_low")
+    assert low.trial_key != cfg.trial_key, "the two arms of a cell are different trials"
     assert cfg.cert_dir(Path("/fixtures/certs")) == Path("/fixtures/certs/ecdsa_p256/depth2")
     assert cfg.cert_dir(Path("/fixtures/certs")) / "ca.pem" == Path("/fixtures/certs/ecdsa_p256/depth2/ca.pem")
 

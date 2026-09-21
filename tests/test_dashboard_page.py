@@ -52,7 +52,10 @@ REQUIRED_IDS: Final[tuple[str, ...]] = (
 )
 
 #: Categorical slots 1-3, light then dark (== ``pqbench.codenames`` colours).
-SERIES_HEXES: Final[tuple[str, ...]] = ("#2a78d6", "#eb6834", "#1baf7a", "#3987e5", "#d95926", "#199e70")
+SERIES_HEXES: Final[tuple[str, ...]] = (
+    "#2a78d6", "#eb6834", "#1baf7a", "#eda100",  # light: categorical palette slots 1-4
+    "#3987e5", "#d95926", "#199e70", "#c98500",  # dark: the same four slots
+)
 
 #: Status palette; never themed, only ever paired with an icon or a word.
 STATUS_HEXES: Final[tuple[str, ...]] = ("#0ca30c", "#fab219", "#ec835a", "#d03b3b")

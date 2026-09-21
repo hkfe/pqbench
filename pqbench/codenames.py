@@ -1,4 +1,4 @@
-"""Display codenames, colours and descriptions of the three key-exchange configs.
+"""Display codenames, colours and descriptions of the four key-exchange configs.
 
 The canonical config names ``classical | hybrid | pq_only`` stay in YAML, CLI
 arguments, ``trials.kex_group``, CSV columns and every JSON key; a codename is a
@@ -6,10 +6,12 @@ arguments, ``trials.kex_group``, CSV columns and every JSON key; a codename is a
 description: the figures (:mod:`pqbench.analysis.plots`), the dashboard JSON and
 the dashboard page all read :data:`CODENAMES` and never carry a copy.
 
-Colours are categorical slots 1-3 of the data-viz reference palette (validated
+Colours are categorical slots 1-4 of the data-viz reference palette (validated
 all-pairs on light and dark surfaces), assigned in the FIXED order
-classical = slot 1, hybrid = slot 2, pq_only = slot 3 -- never cycled or
-re-ranked, so the same config wears the same hue in every chart.  ``group_name``
+classical = slot 1, hybrid = slot 2, pq_only = slot 3, pq_only_1024 = slot 4 --
+never cycled or re-ranked, so the same config wears the same hue in every chart,
+and a config added later takes the NEXT free slot rather than re-ranking the
+ones already published.  ``group_name``
 and ``codepoint`` are derived from :mod:`pqbench.profiles` (``KEX_GROUP_NAMES`` /
 ``KEX_CODEPOINTS``), so the two modules cannot disagree; :mod:`pqbench.profiles`
 imports only the standard library, so there is no import cycle.
@@ -35,11 +37,12 @@ __all__ = [
     "ordered_configs",
 ]
 
-#: Categorical palette slots 1..3 as ``(light, dark)`` hex pairs; index ``slot - 1``.
+#: Categorical palette slots 1..4 as ``(light, dark)`` hex pairs; index ``slot - 1``.
 PALETTE_SLOTS: Final[tuple[tuple[str, str], ...]] = (
     ("#2a78d6", "#3987e5"),  # slot 1, blue
     ("#eb6834", "#d95926"),  # slot 2, orange
     ("#1baf7a", "#199e70"),  # slot 3, aqua
+    ("#eda100", "#c98500"),  # slot 4, amber
 )
 
 #: Middle dot (U+00B7) between label and group in :func:`label_for`.
@@ -69,6 +72,14 @@ _SPEC: Final[tuple[tuple[KexConfig, str, int, str], ...]] = (
         3,
         "pure post-quantum key exchange; this codename is unrelated to the FN-DSA/Falcon signature scheme.",
     ),
+    (
+        KexConfig.PQ_ONLY_1024,
+        "Condor",
+        4,
+        "pure post-quantum key exchange at the largest ML-KEM parameter set; its 1568-byte "
+        "encapsulation key makes it the only config whose ClientHello needs two segments at a "
+        "1500-byte MTU.",
+    ),
 )
 
 
@@ -77,15 +88,15 @@ class Codename:
     """Display identity of one key-exchange config (field order is part of the contract)."""
 
     config: str
-    """``"classical" | "hybrid" | "pq_only"`` (== ``trials.kex_group``)."""
+    """``"classical" | "hybrid" | "pq_only" | "pq_only_1024"`` (== ``trials.kex_group``)."""
     label: str
-    """``"Sparrow" | "Osprey" | "Falcon"``."""
+    """``"Sparrow" | "Osprey" | "Falcon" | "Condor"``."""
     group_name: str
     """IANA named-group string, from :data:`pqbench.profiles.KEX_GROUP_NAMES`."""
     codepoint: int
     """TLS NamedGroup codepoint, from :data:`pqbench.profiles.KEX_CODEPOINTS`."""
     slot: int
-    """Categorical palette slot 1..3, FIXED per config, never re-ranked."""
+    """Categorical palette slot 1..4, FIXED per config, never re-ranked."""
     color_light: str
     """``#rrggbb`` for light surfaces."""
     color_dark: str
@@ -117,7 +128,8 @@ def _validate_slot_order(codenames: Mapping[str, Codename]) -> None:
     """Reject a mapping whose slots are not exactly ``1, 2, 3, ...`` in iteration order.
 
     The order is the contract that keeps colours fixed per config across every chart;
-    a table that cycles, skips or re-ranks a slot is a programming error.
+    a table that cycles, skips or re-ranks a slot is a programming error.  A config added later
+    therefore takes the next free slot and leaves every published colour alone.
     """
     slots = [codename.slot for codename in codenames.values()]
     if slots != list(range(1, len(slots) + 1)):
@@ -157,11 +169,11 @@ def _build_codenames() -> Mapping[str, Codename]:
 
 
 CODENAMES: Final[Mapping[str, Codename]] = _build_codenames()
-"""config name -> :class:`Codename`, keys in the fixed slot order ``classical, hybrid, pq_only``."""
+"""config name -> :class:`Codename`, in the fixed slot order ``classical, hybrid, pq_only, pq_only_1024``."""
 
 
 def ordered_configs() -> tuple[str, ...]:
-    """``("classical", "hybrid", "pq_only")`` -- the fixed slot order (== ``tuple(CODENAMES)``)."""
+    """``("classical", "hybrid", "pq_only", "pq_only_1024")`` -- the fixed slot order."""
     return tuple(CODENAMES)
 
 

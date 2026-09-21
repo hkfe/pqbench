@@ -42,7 +42,10 @@ from matplotlib.lines import Line2D
 
 from pqbench.analysis.queries import (
     CELL_FIELDS,
+    CONTROL_ARM,
     PERCENTILE_METHOD,
+    ArmKey,
+    ArmQueries,
     ConditionKey,
     ConditionQueries,
     MetricSamples,
@@ -51,22 +54,24 @@ from pqbench.analysis.queries import (
     histogram,
     summarize,
 )
-from pqbench.codenames import CODENAMES, figure_label
+from pqbench.codenames import CODENAMES, figure_label, ordered_configs
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from pqbench.storage.repository import ResultRepository
 
 LOG = logging.getLogger(__name__)
 
+#: Marker per config, in the same FIXED slot order as :func:`~pqbench.codenames.ordered_configs`.
+KEX_MARKERS: Final[Mapping[str, str]] = MappingProxyType(
+    {"classical": "o", "hybrid": "s", "pq_only": "^", "pq_only_1024": "D"}
+)
+
 KEX_STYLE: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
-    {
-        "classical": (CODENAMES["classical"].color_light, "o"),
-        "hybrid": (CODENAMES["hybrid"].color_light, "s"),
-        "pq_only": (CODENAMES["pq_only"].color_light, "^"),
-    }
+    {name: (CODENAMES[name].color_light, KEX_MARKERS[name]) for name in ordered_configs()}
 )
 """kex config name -> (colour, marker); the colour is the config's fixed light-surface palette
-slot from :data:`pqbench.codenames.CODENAMES`, so the same hue marks the same group in every figure."""
+slot from :data:`pqbench.codenames.CODENAMES`, so the same hue marks the same group in every figure.
+Derived from :func:`~pqbench.codenames.ordered_configs`, so adding a config cannot leave it stale."""
 
 CERT_LINESTYLE: Final[Mapping[str, str]] = MappingProxyType({"ecdsa_p256": "-", "mldsa44": "--"})
 """cert profile -> line style (solid ECDSA, dashed ML-DSA)."""
@@ -95,6 +100,32 @@ FIGURES: Final[tuple[str, ...]] = (
     "fig5_tail_latency",
 )
 """File stems, in :meth:`Plotter.render_all` order."""
+
+ARM_FIGURE: Final[str] = "fig6_recovery_arms"
+"""File stem of the recovery-arm comparison.
+
+Deliberately NOT in :data:`FIGURES`: it only says something about a run that executed more than
+one ``recovery_arm``, so ``render_all`` does not produce it and the five SPEC figures stay untouched.
+``pqbench analyse --arms`` (or :meth:`Plotter.recovery_arm_comparison`) renders it.
+"""
+
+ARM_CSV_HEADER: Final[tuple[str, ...]] = (
+    "figure",
+    "recovery_arm",
+    "latency_ms",
+    "loss_pct",
+    "cert_profile",
+    "metric",
+    "statistic",
+    "value",
+    "n",
+)
+"""Tidy CSV columns of :data:`ARM_FIGURE` (its own header: the arm split has its own key columns)."""
+
+ARM_STYLE: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
+    {CONTROL_ARM: ("#4c4c4c", "o"), "rto_low": ("#d62728", "s")}
+)
+"""``{arm: (colour, marker)}``; the control is grey, the intervention red."""
 
 CSV_HEADER: Final[tuple[str, ...]] = (
     "figure",
@@ -223,6 +254,36 @@ class CsvRow:
             value=value,
             n=n,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class ArmCsvRow:
+    """One tidy record of the recovery-arm CSV (:data:`ARM_CSV_HEADER`)."""
+
+    figure: str
+    key: ArmKey
+    metric: str
+    statistic: str
+    value: float
+    n: int
+
+    def record(self) -> dict[str, str]:
+        """The row as ``csv.DictWriter`` expects it (floats formatted ``.6g``)."""
+        return {
+            "figure": self.figure,
+            "recovery_arm": self.key.recovery_arm,
+            "latency_ms": _fmt(self.key.latency_ms),
+            "loss_pct": _fmt(self.key.loss_pct),
+            "cert_profile": self.key.cert_profile,
+            "metric": self.metric,
+            "statistic": self.statistic,
+            "value": _fmt(self.value),
+            "n": str(self.n),
+        }
+
+    def sort_key(self) -> tuple[Any, ...]:
+        """Byte-stable ordering by the key columns."""
+        return (*self.key.sort_key(), self.metric, self.statistic)
 
 
 class Plotter:
@@ -667,6 +728,132 @@ class Plotter:
             self.packet_count_distribution(run_id, loss_pct=loss_pct),
             self.tail_latency(run_id),
         ]
+
+    # -- recovery-arm comparison (opt-in; not part of render_all) --------------------------------
+
+    def recovery_arm_comparison(self, run_id: int, *, cert_profile: str | None = None) -> FigureOutput:
+        """Compare the recovery arms of one run: handshake time, and the two incidence rates.
+
+        Three panels, x = configured RTT, one line per (arm x loss cell):
+
+        1. median handshake time (bars p25-p75) -- does the intervention help?
+        2. retransmission incidence (% of trials with a non-zero ``tcpi_total_retrans``) -- the
+           run-#1 headline quantity, so the arms are comparable with it;
+        3. SPURIOUS retransmission incidence (% with a non-zero ``tcpi_dsack_dups``) -- the safety
+           check.  A lower floor that only trades real retransmissions for spurious ones is no
+           improvement, and this panel is what rules that out.  The 0 %-loss cells are the control:
+           run #1 measured zero retransmissions there, so any bar above zero at 0 % loss is harm.
+
+        ``cert_profile=None`` draws every profile present.  CSV statistics: p25/p50/p75 of
+        ``handshake_ms`` plus ``retransmitted_pct`` / ``spurious_pct`` / ``rto_fired_pct``.
+        """
+        name = ARM_FIGURE
+        arms = ArmQueries(self._repository_for_arms())
+        table = arms.table(run_id, HANDSHAKE_METRIC)
+        incidences = {kind: arms.incidence(run_id, kind) for kind in ("retransmitted", "spurious", "rto_fired")}
+        if cert_profile is not None:
+            table = {k: v for k, v in table.items() if k.cert_profile == cert_profile}
+            incidences = {
+                kind: {k: v for k, v in rows.items() if k.cert_profile == cert_profile}
+                for kind, rows in incidences.items()
+            }
+        present_arms = sorted({k.recovery_arm for k in table}, key=lambda a: (a != CONTROL_ARM, a))
+        rows: list[ArmCsvRow] = []
+        with matplotlib.rc_context(RC):
+            fig = Figure(figsize=(11.0, 4.2), layout="constrained")
+            axes = fig.subplots(1, 3, squeeze=False)[0]
+            plotted: list[np.ndarray] = []
+            for arm in present_arms:
+                colour, marker = ARM_STYLE.get(arm, FALLBACK_STYLE)
+                for cert, linestyle in _cert_linestyles(sorted({k.cert_profile for k in table})):
+                    for loss in sorted({k.loss_pct for k in table}):
+                        keys = sorted(
+                            (k for k in table if k.recovery_arm == arm and k.cert_profile == cert and k.loss_pct == loss),
+                            key=lambda k: k.latency_ms,
+                        )
+                        if not keys:
+                            continue
+                        xs = np.asarray([k.latency_ms for k in keys], dtype=np.float64)
+                        summaries = [table[k] for k in keys]
+                        p25, p50, p75 = _percentile_arrays(summaries, ("p25", "p50", "p75"))
+                        label = f"{arm} {cert} {loss:g}%"
+                        axes[0].errorbar(
+                            xs, p50, yerr=_yerr(p50, p25, p75), fmt=marker + linestyle, color=colour,
+                            ms=5, lw=1.5, capsize=3, label=label,
+                        )
+                        plotted.extend((p25, p50, p75))
+                        for key, summary in zip(keys, summaries, strict=True):
+                            rows.extend(
+                                ArmCsvRow(name, key, metric="handshake_ms", statistic=stat,
+                                          value=summary.statistic(stat), n=summary.n)
+                                for stat in ("p25", "p50", "p75")
+                            )
+                        for ax, kind in ((axes[1], "retransmitted"), (axes[2], "spurious")):
+                            cells = [incidences[kind].get(k) for k in keys]
+                            ys = np.asarray(
+                                [math.nan if c is None else c.percent for c in cells], dtype=np.float64
+                            )
+                            ax.plot(xs, ys, marker + linestyle, color=colour, ms=5, lw=1.5, label=label)
+                        for kind, rows_by_key in incidences.items():
+                            for key in keys:
+                                cell = rows_by_key.get(key)
+                                if cell is not None:
+                                    rows.append(
+                                        ArmCsvRow(name, key, metric=f"{kind}_pct", statistic="incidence",
+                                                  value=cell.percent, n=cell.n)
+                                    )
+            axes[0].set_ylabel("handshake time (ms): median, bars p25-p75")
+            axes[1].set_ylabel("trials with a retransmission (%)")
+            axes[2].set_ylabel("trials with a SPURIOUS retransmission (%)")
+            for ax, title in zip(
+                axes,
+                ("handshake time", "retransmission incidence", "spurious (DSACK) incidence"),
+                strict=True,
+            ):
+                ax.set_xlabel("configured RTT (ms)")
+                ax.set_title(title)
+            _apply_log_y(axes[:1], plotted)
+            axes[2].set_ylim(bottom=0.0)
+            _figure_legend(fig, axes)
+            floors = arms.applied_floors_us(run_id)
+            floor_note = "; ".join(
+                f"{arm}: {'/'.join(str(v) for v in sorted(floors[arm]))} us" for arm in sorted(floors)
+            )
+            fig.suptitle(
+                f"Recovery arms, run {run_id}"
+                + (f" -- TCP_RTO_MIN_US read back: {floor_note}" if floor_note else "")
+            )
+            _footnote(fig)
+            if not rows:
+                _annotate_empty(
+                    axes[0],
+                    f"run {run_id} has no multi-arm data"
+                    if arms.available
+                    else "this data source cannot serve arm-split rows",
+                )
+            return self._write_arms(name, fig, rows)
+
+    def _repository_for_arms(self) -> Any:
+        """The row source the arm queries read from (the repository the plotter was built on)."""
+        return getattr(self._queries, "_repository", self._queries)
+
+    def _write_arms(self, name: str, fig: Figure, rows: Sequence[ArmCsvRow]) -> FigureOutput:
+        """:meth:`_write` for the arm figure, which has its own CSV header."""
+        self._out_dir.mkdir(parents=True, exist_ok=True)
+        png = self._out_dir / f"{name}.png"
+        svg = self._out_dir / f"{name}.svg"
+        csv_path = self._out_dir / f"{name}.csv"
+        fig.savefig(png, dpi=self._dpi)
+        fig.savefig(svg, metadata={"Date": None})
+        ordered = sorted(rows, key=ArmCsvRow.sort_key)
+        with csv_path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=ARM_CSV_HEADER)
+            writer.writeheader()
+            for row in ordered:
+                writer.writerow(row.record())
+        if not rows:
+            LOG.warning("%s has no data rows (empty figure and header-only CSV written to %s)", name, self._out_dir)
+        return FigureOutput(name=name, png=png, svg=svg, csv=csv_path, rows=len(rows))
 
     # -- output ------------------------------------------------------------------------------
 

@@ -20,7 +20,7 @@ import pytest
 
 from pqbench.capture import CapturedPacket, CaptureProcessStats, CaptureSummary
 from pqbench.commands import CommandError, CommandRunner, SubprocessRunner
-from pqbench.profiles import CertProfile, KexConfig, NetworkProfile, TrialConfig
+from pqbench.profiles import SUPPORTED_MTU, CertProfile, KexConfig, NetworkProfile, RecoveryArm, TrialConfig
 from pqbench.runner import (
     READY_RE,
     CoreOutputError,
@@ -170,10 +170,33 @@ def test_argv_builders_follow_design_order(tmp_path: Path) -> None:
     client = runner.client_argv(cfg, 38121)
     cert_dir = tmp_path / "certs" / "mldsa44" / "depth3"
     assert server == ["ip", "netns", "exec", "ns_server", "/abs/pqbench-core", "server", "--bind", "10.0.0.2:0",
-                      "--kex", "pq_only", "--cert-dir", str(cert_dir), "--timeout-ms", "20000", "--sni", "pqbench.local"]
+                      "--kex", "pq_only", "--cert-dir", str(cert_dir), "--timeout-ms", "20000", "--sni", "pqbench.local",
+                      "--recovery-arm", "base", "--rto-min-us", "8000"]
     assert client == ["ip", "netns", "exec", "ns_client", "/abs/pqbench-core", "client", "--connect", "10.0.0.2:38121",
-                      "--kex", "pq_only", "--ca", str(cert_dir / "ca.pem"), "--sni", "pqbench.local", "--timeout-ms", "20000"]
+                      "--kex", "pq_only", "--ca", str(cert_dir / "ca.pem"), "--sni", "pqbench.local", "--timeout-ms", "20000",
+                      "--recovery-arm", "base", "--rto-min-us", "8000"]
     assert "pq-only" not in " ".join(server)  # clap value name is pq_only, underscore
+
+
+def test_argv_builders_pass_the_recovery_arm_to_both_processes(tmp_path: Path) -> None:
+    """Both peers must run the SAME arm with the SAME floor: a floor on one side measures neither."""
+    runner = TrialRunner(SubprocessRunner(), _NamespacedEnv(), Path("/abs/pqbench-core"), tmp_path / "certs",
+                         tmp_path / "pcaps", timeout_s=20.0, rto_min_us=12_000)
+    assert runner.rto_min_us == 12_000
+    low = TrialConfig(NetworkProfile(50.0), KexConfig.HYBRID, CertProfile.MLDSA44, 1, 0, False, False,
+                      recovery_arm=RecoveryArm.RTO_LOW)
+    for argv in (runner.server_argv(low, 0), runner.client_argv(low, 38121)):
+        assert argv[argv.index("--recovery-arm") + 1] == "rto_low"
+        assert argv[argv.index("--rto-min-us") + 1] == "12000"
+        assert "rto-low" not in " ".join(argv)  # the CLI spelling is rto_low, underscore
+    base = TrialConfig(NetworkProfile(50.0), KexConfig.HYBRID, CertProfile.MLDSA44, 1, 0, False, False)
+    for argv in (runner.server_argv(base, 0), runner.client_argv(base, 38121)):
+        assert argv[argv.index("--recovery-arm") + 1] == "base"
+    # an unusable floor is rejected at construction, not three hours into a sweep
+    for bad in (0, 200_001):
+        with pytest.raises(ValueError, match="rto_min_us"):
+            TrialRunner(SubprocessRunner(), _NamespacedEnv(), Path("/abs/core"), tmp_path / "c",
+                        tmp_path / "p", rto_min_us=bad)
 
 
 def test_argv_loopback_with_interpreter(tmp_path: Path, fake_core_path: Path) -> None:
@@ -652,3 +675,26 @@ def test_real_binary_loopback_trial(tmp_path: Path, core_binary_or_skip: Path, c
     assert outcome.client.client_hello_bytes is not None and 150 <= outcome.client.client_hello_bytes <= 300
     assert outcome.client.server_flight_bytes == outcome.server.server_flight_bytes
     assert os.path.isabs(str(core_binary_or_skip))
+
+
+# ------------------------------------------------------------------- the pcap analyzer's MTU
+
+
+def test_analyzer_is_built_for_the_link_mtu_not_a_hard_coded_1500(tmp_path: Path) -> None:
+    """MTU_OVERSIZE (frame > mtu + 14) and MSS_MISMATCH (SYN MSS != mtu - 40) are only correct for
+    the MTU the veths actually carry, and the MTU is a sweep axis."""
+
+    @dataclass(frozen=True)
+    class _EnvWithMtu(_NamespacedEnv):
+        mtu: int = 1400
+
+    # explicit argument wins
+    runner = TrialRunner(SubprocessRunner(), _NamespacedEnv(), Path("/abs/core"), tmp_path / "c",
+                         tmp_path / "p", mtu=1280)
+    assert runner._analyzer.mtu == 1280 and runner._mtu == 1280
+    # otherwise the namespace's CURRENT MTU (set_mtu ran before the runner factory)
+    runner = TrialRunner(SubprocessRunner(), _EnvWithMtu(), Path("/abs/core"), tmp_path / "c", tmp_path / "p")
+    assert runner._analyzer.mtu == 1400
+    # a stand-in without an MTU falls back to the default rather than crashing
+    runner = TrialRunner(SubprocessRunner(), _NamespacedEnv(), Path("/abs/core"), tmp_path / "c", tmp_path / "p")
+    assert runner._analyzer.mtu == SUPPORTED_MTU == 1500

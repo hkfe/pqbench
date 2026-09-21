@@ -52,7 +52,17 @@ from pqbench.netns import (
     RttVerdict,
     RttVerifier,
 )
-from pqbench.profiles import CertProfile, KexConfig, NetworkProfile, TrialConfig
+from pqbench.profiles import (
+    DEFAULT_RTO_MIN_US,
+    RTO_MIN_US_RANGE,
+    SUPPORTED_MTU,
+    CertProfile,
+    KexConfig,
+    NetworkProfile,
+    RecoveryArm,
+    TrialConfig,
+    effective_mss,
+)
 from pqbench.runner import TrialOutcome, TrialRunner
 from pqbench.storage.models import PacketRecord, ProfileVerification, Trial
 from pqbench.storage.repository import ResultRepository
@@ -80,9 +90,9 @@ MIN_TRIALS_FOR_CAPTURE_FRACTION = 20
 
 _YAML_KEYS: frozenset[str] = frozenset(
     {
-        "latencies_ms", "jitter_ms", "losses_pct", "mtu", "bandwidth_mbit", "kex_configs", "cert_profiles",
+        "latencies_ms", "jitter_ms", "losses_pct", "mtu", "mtus", "bandwidth_mbit", "kex_configs", "cert_profiles",
         "chain_depths", "repetitions", "warmup", "capture_packets", "pcap", "rtt_tolerance", "trial_timeout_s",
-        "loss_probe", "notes",
+        "loss_probe", "notes", "recovery_arms", "rto_min_us",
     }
 )
 
@@ -140,11 +150,22 @@ class SweepConfig:
     latencies_ms: tuple[float, ...]
     jitter_ms: tuple[float, ...] = (0.0,)
     losses_pct: tuple[float, ...] = (0.0,)
-    mtu: int = 1500
+    #: Single-MTU shorthand and the PRIMARY MTU of the run.  Derived from :attr:`mtus` when that is
+    #: given, so the two can never disagree.
+    mtu: int = SUPPORTED_MTU
+    #: The MTU axis of the grid.  Empty means "just :attr:`mtu`", so every existing config keeps its
+    #: exact meaning.  More than one value makes the MTU a swept variable: each MTU gets its own
+    #: ``profile_id`` and therefore its own profile blocks, netem setup and RTT verification.
+    mtus: tuple[int, ...] = ()
     bandwidth_mbit: float | None = None
     kex_configs: tuple[KexConfig, ...] = (KexConfig.CLASSICAL, KexConfig.HYBRID, KexConfig.PQ_ONLY)
     cert_profiles: tuple[CertProfile, ...] = (CertProfile.ECDSA_P256, CertProfile.MLDSA44)
     chain_depths: tuple[int, ...] = (1,)
+    #: comparative recovery arms; the default is the single control arm, so every existing config
+    #: keeps its exact meaning.  Arms are part of the cross product AND of the per-profile shuffle.
+    recovery_arms: tuple[RecoveryArm, ...] = (RecoveryArm.BASE,)
+    #: ``--rto-min-us`` handed to both ``pqbench-core`` processes (the ``rto_low`` arm's floor)
+    rto_min_us: int = DEFAULT_RTO_MIN_US
     repetitions: int = 100
     warmup: int = 10
     capture_packets: bool = False  # store per-packet rows in `packets` (SPEC §4.4 opt-in); requires pcap
@@ -162,8 +183,15 @@ class SweepConfig:
         set_(self, "chain_depths", _int_tuple("chain_depths", self.chain_depths))
         set_(self, "kex_configs", tuple(KexConfig(k) for k in _str_tuple("kex_configs", self.kex_configs)))
         set_(self, "cert_profiles", tuple(CertProfile(c) for c in _str_tuple("cert_profiles", self.cert_profiles)))
+        set_(self, "recovery_arms", tuple(RecoveryArm(a) for a in _str_tuple("recovery_arms", self.recovery_arms)))
         if isinstance(self.mtu, bool) or not isinstance(self.mtu, int):
             raise ValueError("mtu must be an integer")
+        set_(self, "mtus", _int_tuple("mtus", self.mtus) if self.mtus else (self.mtu,))
+        if len(set(self.mtus)) != len(self.mtus):
+            raise ValueError(f"mtus contains duplicates: {list(self.mtus)}")
+        # `mtus` wins so `mtu` is always one of the MTUs actually swept; `load` rejects a YAML that
+        # sets both to conflicting values rather than silently preferring one.
+        set_(self, "mtu", self.mtus[0])
         if self.bandwidth_mbit is not None:
             if isinstance(self.bandwidth_mbit, bool) or not isinstance(self.bandwidth_mbit, (int, float)):
                 raise ValueError("bandwidth_mbit must be a number or null")
@@ -184,6 +212,18 @@ class SweepConfig:
             raise ValueError("kex_configs contains duplicates")
         if len(set(self.cert_profiles)) != len(self.cert_profiles):
             raise ValueError("cert_profiles contains duplicates")
+        if len(set(self.recovery_arms)) != len(self.recovery_arms):
+            raise ValueError("recovery_arms contains duplicates")
+        if isinstance(self.rto_min_us, bool) or not isinstance(self.rto_min_us, int):
+            raise ValueError("rto_min_us must be an integer")
+        low, high = RTO_MIN_US_RANGE
+        if not low <= self.rto_min_us <= high:
+            # Outside this range setsockopt(TCP_RTO_MIN_US) returns EINVAL, which FAILS every
+            # rto_low trial: catch it at config load, not three hours into the sweep.
+            raise ValueError(
+                f"rto_min_us must be within [{low}, {high}] us -- the kernel refuses anything "
+                f"below two jiffies or above net.ipv4.tcp_rto_min_us (got {self.rto_min_us})"
+            )
         if any(v < 0 for v in self.latencies_ms):
             raise ValueError("latencies_ms must be >= 0")
         if any(v < 0 for v in self.jitter_ms):
@@ -211,8 +251,10 @@ class SweepConfig:
             raise ValueError("capture_packets: true requires pcap: true (per-packet rows come from the pcap)")
         set_(self, "loss_probe", bool(self.loss_probe))
         set_(self, "notes", "" if self.notes is None else str(self.notes))
-        # the profile validation (mtu == 1500, bandwidth) must fail at load time, not mid-sweep
-        NetworkProfile(self.latencies_ms[0], 0.0, 0.0, self.mtu, self.bandwidth_mbit)
+        # the profile validation (MTU range, bandwidth) must fail at load time, not mid-sweep --
+        # for EVERY MTU on the axis, not just the first
+        for mtu in self.mtus:
+            NetworkProfile(self.latencies_ms[0], 0.0, 0.0, mtu, self.bandwidth_mbit)
 
     @classmethod
     def load(cls, path: Path) -> SweepConfig:
@@ -228,6 +270,11 @@ class SweepConfig:
             raise ValueError(f"{path}: unknown keys {sorted(unknown)}; allowed: {sorted(_YAML_KEYS)}")
         if "latencies_ms" not in data:
             raise ValueError(f"{path}: latencies_ms is required")
+        if "mtus" in data and "mtu" in data and data["mtu"] not in (data["mtus"] or []):
+            raise ValueError(
+                f"{path}: mtu ({data['mtu']!r}) is not in mtus ({data['mtus']!r}); set one or the other, "
+                "or make mtu the first element of mtus"
+            )
         kwargs: dict[str, Any] = dict(data)
         if "rtt_tolerance" in kwargs and kwargs["rtt_tolerance"] is not None:
             tol = kwargs["rtt_tolerance"]
@@ -244,13 +291,17 @@ class SweepConfig:
             raise ValueError(f"{path}: {exc}") from exc
 
     def profiles(self) -> list[NetworkProfile]:
-        """``product(latencies, jitter, losses)`` as profiles; impossible combinations are skipped with a warning."""
+        """``product(latencies, jitter, losses, mtus)`` as profiles; impossible combinations are skipped with a warning."""
         out: list[NetworkProfile] = []
-        for latency, jitter, loss in itertools.product(self.latencies_ms, self.jitter_ms, self.losses_pct):
+        for latency, jitter, loss, mtu in itertools.product(
+            self.latencies_ms, self.jitter_ms, self.losses_pct, self.mtus
+        ):
             try:
-                out.append(NetworkProfile(latency, jitter, loss, self.mtu, self.bandwidth_mbit))
+                out.append(NetworkProfile(latency, jitter, loss, mtu, self.bandwidth_mbit))
             except ValueError as exc:
-                _LOG.warning("skipping profile latency=%g jitter=%g loss=%g: %s", latency, jitter, loss, exc)
+                _LOG.warning(
+                    "skipping profile latency=%g jitter=%g loss=%g mtu=%d: %s", latency, jitter, loss, mtu, exc
+                )
         return out
 
     def to_dict(self) -> dict[str, Any]:
@@ -260,10 +311,13 @@ class SweepConfig:
             "jitter_ms": list(self.jitter_ms),
             "losses_pct": list(self.losses_pct),
             "mtu": self.mtu,
+            "mtus": list(self.mtus),
             "bandwidth_mbit": self.bandwidth_mbit,
             "kex_configs": [k.value for k in self.kex_configs],
             "cert_profiles": [c.value for c in self.cert_profiles],
             "chain_depths": list(self.chain_depths),
+            "recovery_arms": [a.value for a in self.recovery_arms],
+            "rto_min_us": self.rto_min_us,
             "repetitions": self.repetitions,
             "warmup": self.warmup,
             "capture_packets": self.capture_packets,
@@ -342,8 +396,8 @@ class CellProfile:
 
 
 def _default_cell(kex: str, cert: str, depth: int) -> CellProfile:
-    base_frames = {"classical": 7, "hybrid": 9, "pq_only": 9}.get(kex, 9)
-    base_flight = {"classical": 1300, "hybrid": 2400, "pq_only": 2400}.get(kex, 2400)
+    base_frames = {"classical": 7, "hybrid": 9, "pq_only": 9, "pq_only_1024": 10}.get(kex, 9)
+    base_flight = {"classical": 1300, "hybrid": 2400, "pq_only": 2400, "pq_only_1024": 2900}.get(kex, 2400)
     if cert == "mldsa44":
         # ML-DSA-44: ~5.5 KB and ~3 payload segments more per certificate (signature + public key)
         return CellProfile(base_frames + 3 * depth, base_flight + 5500 * depth, 0.003)
@@ -361,10 +415,21 @@ DEFAULT_CELL_PROFILES: Final[Mapping[tuple[str, str, int], CellProfile]] = Mappi
 )
 
 
-def trial_seconds(rtt_ms: float, loss_pct: float, cell: CellProfile, fixed_s: float) -> dict[str, float]:
-    """pcap-analysis.md §7.2: ``fixed + network + loss`` seconds for one trial."""
+def trial_seconds(
+    rtt_ms: float, loss_pct: float, cell: CellProfile, fixed_s: float, mtu: int = SUPPORTED_MTU
+) -> dict[str, float]:
+    """pcap-analysis.md §7.2: ``fixed + network + loss`` seconds for one trial.
+
+    ``mtu`` sizes the MSS: a smaller MTU means more segments per flight, hence a larger initial
+    window cost and more frames exposed to loss, so the estimate must not assume Ethernet.
+    """
     rtt, p = rtt_ms / 1000.0, loss_pct / 100.0
-    extra_rtts = max(0, math.ceil(cell.server_flight_bytes / (IW_SEGMENTS * MSS)) - 1)
+    mss = effective_mss(mtu)
+    extra_rtts = max(0, math.ceil(cell.server_flight_bytes / (IW_SEGMENTS * mss)) - 1)
+    # frames scale with the MSS: a flight that needed `data_frames` at MSS 1448 needs more below it
+    cell = CellProfile(
+        max(cell.data_frames, math.ceil(cell.data_frames * MSS / mss)), cell.server_flight_bytes, cell.crypto_s
+    )
     t_net = rtt + rtt * (1 + extra_rtts) + rtt / 2 + cell.crypto_s
     t_rec = rtt + max(rtt / 2, RTO_MIN_S)
     t_loss = p * (2 * SYN_RTO_S + cell.data_frames * t_rec)
@@ -419,14 +484,15 @@ class SweepPlanner:
             parts.append("unavailable cert profiles dropped: " + ", ".join(c.value for c in self.dropped_certs))
         return "; ".join(parts)
 
-    def cells(self) -> list[tuple[NetworkProfile, KexConfig, CertProfile, int]]:
-        """Cross product profile × kex × cert × depth in config order (no repetitions)."""
+    def cells(self) -> list[tuple[NetworkProfile, KexConfig, CertProfile, int, RecoveryArm]]:
+        """Cross product profile × kex × cert × depth × recovery arm in config order (no repetitions)."""
         return [
-            (profile, kex, cert, depth)
+            (profile, kex, cert, depth, arm)
             for profile in self._config.profiles()
             for kex in self._kex
             for cert in self._certs
             for depth in self._config.chain_depths
+            for arm in self._config.recovery_arms
         ]
 
     def plan(self, seed: int | None) -> list[TrialConfig]:
@@ -444,24 +510,28 @@ class SweepPlanner:
         cfg = self._config
         profiles = cfg.profiles()
 
-        blocks: list[list[tuple[NetworkProfile, KexConfig, CertProfile, int]]] = []
+        blocks: list[list[tuple[NetworkProfile, KexConfig, CertProfile, int, RecoveryArm]]] = []
         for profile in profiles:
+            # The arms are INTERLEAVED inside a profile block, not run one after the other: the
+            # block is shuffled as a whole, so machine drift over the block's wall-clock cannot
+            # land on one arm and not the other.  That interleaving is the point of the design.
             block = [
-                (profile, kex, cert, depth)
+                (profile, kex, cert, depth, arm)
                 for kex in self._kex
                 for cert in self._certs
                 for depth in cfg.chain_depths
+                for arm in cfg.recovery_arms
                 for _ in range(cfg.repetitions)
             ]
             rng.shuffle(block)
             blocks.append(block)
         order = rng.sample(range(len(blocks)), len(blocks))
 
-        counters: dict[tuple[str, str, str, int], int] = {}
+        counters: dict[tuple[str, str, str, int, str], int] = {}
         plan: list[TrialConfig] = []
         for block_index in order:
-            for profile, kex, cert, depth in blocks[block_index]:
-                key = (profile.profile_id, kex.value, cert.value, depth)
+            for profile, kex, cert, depth, arm in blocks[block_index]:
+                key = (profile.profile_id, kex.value, cert.value, depth, arm.value)
                 idx = counters.get(key, 0)
                 counters[key] = idx + 1
                 plan.append(
@@ -470,6 +540,7 @@ class SweepPlanner:
                         kex_config=kex,
                         cert_profile=cert,
                         chain_depth=depth,
+                        recovery_arm=arm,
                         repetition_index=idx,
                         is_warmup=idx < cfg.warmup,
                         # per-trial "run tcpdump" decision; the packets-table opt-in stays on SweepConfig
@@ -493,7 +564,9 @@ class SweepPlanner:
         for trial in plan:
             key = (trial.kex_config.value, trial.cert_profile.value, trial.chain_depth)
             cell = cells.get(key) or _default_cell(*key)
-            parts = trial_seconds(trial.profile.latency_ms, trial.profile.loss_pct, cell, per_trial_overhead_s)
+            parts = trial_seconds(
+                trial.profile.latency_ms, trial.profile.loss_pct, cell, per_trial_overhead_s, trial.profile.mtu
+            )
             fixed += parts["fixed"]
             network += parts["network"]
             loss += parts["loss"]
@@ -669,6 +742,12 @@ class SweepExecutor:
         prewarm: bool = False,
     ) -> None:
         cfg = self._config
+        # The MTU is a sweep axis, and `profile_id` includes it, so a block boundary is also an MTU
+        # boundary.  Apply it BEFORE netem is attached: `set_mtu` verifies the read-back with
+        # `NamespaceManager.verify()`, which insists on `qdisc == noqueue`.
+        applied_mtu = ns.set_mtu(profile.mtu)
+        if applied_mtu != profile.mtu:  # pragma: no cover - set_mtu raises rather than returning wrong
+            raise SweepAborted(f"MTU_NOT_APPLIED {profile.label()}: veths carry {applied_mtu}, want {profile.mtu}")
         with self._netem_factory(ns, profile) as netem:
             verifier = self._rtt_verifier_factory(ns)
             # Two ping-based checks with deliberately different failure policies.  The RTT check is
@@ -965,6 +1044,33 @@ def _construct(cls: type, values: dict[str, Any]) -> Any:
     return cls(**{k: v for k, v in values.items() if k in names})
 
 
+def _first_recovery_error(client: Any, server: Any) -> str | None:
+    """The first recovery-arm ``setsockopt`` failure either peer reported, tagged with the role.
+
+    A non-NULL value means the arm did NOT run as configured: ``pqbench-core`` fails such a trial
+    outright (exit 2, ``config``) rather than silently measuring the control, so this column
+    should be NULL for every stored trial and is a query away from proving it.
+    """
+    for role, result in (("client", client), ("server", server)):
+        error = result.recovery_error if result is not None else None
+        if error:
+            return f"{role}: {error}"
+    return None
+
+
+def _recovery_late_set(client: Any, server: Any) -> bool | None:
+    """Whether EITHER peer had to install its floor after the SYN exchange (``None``: neither ran).
+
+    Linux seeds the RTT-variance term the floor bounds from the SYN/SYN-ACK sample, so a floor
+    installed only afterwards barely moves the RTO.  ``pqbench-core`` installs it before that
+    (listener-side on the server, pre-connect on the client) and sets this flag if it ever had to
+    fall back; it must be 0 for every ``rto_low`` trial of a clean run.
+    """
+    flags = [r.recovery.get("late_set") for r in (client, server) if r is not None]
+    present = [bool(f) for f in flags if f is not None]
+    return any(present) if present else None
+
+
 def build_trial(
     run_id: int,
     config: TrialConfig,
@@ -1011,6 +1117,7 @@ def build_trial(
         "kex_codepoint": client.kex_codepoint if client else None,
         "cert_profile": config.cert_profile.value,
         "chain_depth": config.chain_depth,
+        "recovery_arm": config.recovery_arm.value,
         "repetition_index": config.repetition_index,
         "is_warmup": config.is_warmup,
         "tcp_connect_ns": client.tcp_connect_ns if client else None,
@@ -1064,6 +1171,24 @@ def build_trial(
         "client_tcpi_snd_mss": (client.tcp_info or {}).get("snd_mss") if client else None,
         "client_tcpi_snd_cwnd": (client.tcp_info or {}).get("snd_cwnd") if client else None,
         "client_tcpi_rtt_us": (client.tcp_info or {}).get("rtt_us") if client else None,
+        # The recovery arm's evidence.  `*_rto_min_us` is the floor READ BACK off each socket, so a
+        # row proves the floor its handshake actually ran with instead of what the CLI asked for.
+        "client_rto_min_us": client.rto_min_us if client else None,
+        "server_rto_min_us": server.rto_min_us if server else None,
+        "recovery_error": _first_recovery_error(client, server),
+        "recovery_late_set": _recovery_late_set(client, server),
+        # tcpi_rto: the EFFECTIVE timeout at the end of the handshake -- the proof the arm changed
+        # TCP's behaviour, not merely a socket option (~204000 us base vs ~12000 us rto_low).
+        "client_tcpi_rto_us": (client.tcp_info or {}).get("rto_us") if client else None,
+        "server_tcpi_rto_us": (server.tcp_info or {}).get("rto_us") if server else None,
+        # Safety: retransmissions the peer D-SACKed as duplicates, i.e. SPURIOUS ones.
+        "client_tcpi_dsack_dups": (client.tcp_info or {}).get("dsack_dups") if client else None,
+        "server_tcpi_dsack_dups": (server.tcp_info or {}).get("dsack_dups") if server else None,
+        # Mechanism: how many retransmission TIMEOUTS fired, and how long was spent waiting in them.
+        "client_tcpi_total_rto": (client.tcp_info or {}).get("total_rto") if client else None,
+        "server_tcpi_total_rto": (server.tcp_info or {}).get("total_rto") if server else None,
+        "client_tcpi_total_rto_time_ms": (client.tcp_info or {}).get("total_rto_time_ms") if client else None,
+        "server_tcpi_total_rto_time_ms": (server.tcp_info or {}).get("total_rto_time_ms") if server else None,
         "netem_pkts_c2s": _delta(netem_after, netem_before, 0, "packets"),
         "netem_drops_c2s": _delta(netem_after, netem_before, 0, "drops"),
         "netem_pkts_s2c": _delta(netem_after, netem_before, 1, "packets"),

@@ -15,6 +15,7 @@ use crate::config::{HandshakeConfig, build_client_config};
 use crate::counting::CountingStream;
 use crate::error::PqbenchError;
 use crate::result::{Role, TrialResult, ns, unix_now_ns};
+use crate::rto::{self, RecoveryArm};
 use crate::tcpinfo::read_tcp_info;
 use crate::transport::Transport;
 
@@ -38,6 +39,25 @@ impl ClientHandshaker {
                 "--sni must be a DNS name, got IP literal {sni}"
             ))),
         }
+    }
+
+    /// The configuration error to fail the trial with when the arm did not take effect.
+    ///
+    /// An `rto_low` row that silently ran at the kernel default would poison the comparison, so a
+    /// refused `setsockopt` is a hard failure (exit 2, `config`), never a degraded measurement.
+    fn arm_failure(&self, result: &TrialResult) -> Option<PqbenchError> {
+        if !result.recovery.failed() {
+            return None;
+        }
+        let message = result
+            .recovery
+            .error
+            .clone()
+            .unwrap_or_else(|| "TCP_RTO_MIN_US is not readable".to_string());
+        Some(PqbenchError::Config(format!(
+            "recovery arm {}: {message}",
+            self.config.recovery_arm.as_str()
+        )))
     }
 }
 
@@ -68,11 +88,32 @@ impl Handshaker for ClientHandshaker {
             rustls::ClientConnection::new(cfg, server_name).map_err(PqbenchError::config_tls)?;
 
         // 3. TCP connect, measured separately, bounded by what is left of the trial budget.
+        //    The `rto_low` arm needs its floor installed BEFORE the SYN exchange (that is where
+        //    Linux takes the connection's first RTT sample, and the floor bounds the variance term
+        //    it seeds -- see `rto`), so that arm creates the socket itself. `base` keeps
+        //    `TcpStream::connect_timeout` untouched: the control is the code that ran before.
         let connect_start = Instant::now();
         result.timestamps.connect_start_ns = Some(ns(connect_start - t0));
-        let tcp = match TcpStream::connect_timeout(&self.connect, remaining_budget(t0, timeout)) {
-            Ok(s) => s,
-            Err(e) => return Ok(result.fail(&PqbenchError::from_io(e, timeout))),
+        let tcp = if self.config.recovery_arm == RecoveryArm::Base {
+            match TcpStream::connect_timeout(&self.connect, remaining_budget(t0, timeout)) {
+                Ok(s) => s,
+                Err(e) => return Ok(result.fail(&PqbenchError::from_io(e, timeout))),
+            }
+        } else {
+            match rto::connect_with_floor(
+                &self.connect,
+                remaining_budget(t0, timeout),
+                self.config.rto_min_us,
+            ) {
+                Ok((s, info)) => {
+                    result.recovery = info;
+                    if let Some(e) = self.arm_failure(&result) {
+                        return Ok(result.fail(&e));
+                    }
+                    s
+                }
+                Err(e) => return Ok(result.fail(&PqbenchError::from_io(e, timeout))),
+            }
         };
         let connect_end = Instant::now();
         result.timestamps.connect_end_ns = Some(ns(connect_end - t0));
@@ -94,6 +135,17 @@ impl Handshaker for ClientHandshaker {
         result.local_addr = tcp.local_addr().ok().map(|a| a.to_string());
         result.peer_addr = tcp.peer_addr().ok().map(|a| a.to_string());
         let fd = tcp.as_raw_fd();
+        // Confirm the arm on the socket the handshake will run on, before any TLS byte moves, and
+        // record the floor IT reports (step 6 puts the default back). On `base` this is one
+        // read-only getsockopt and nothing else, so no socket state changes on the control arm.
+        if self.config.recovery_arm == RecoveryArm::Base {
+            result.recovery = rto::apply(fd, RecoveryArm::Base, self.config.rto_min_us);
+        } else {
+            rto::confirm(fd, &mut result.recovery);
+        }
+        if let Some(e) = self.arm_failure(&result) {
+            return Ok(result.fail(&e));
+        }
         // A dup of the socket to shut it down after the stream is boxed.
         let control = tcp.try_clone().ok();
         let counting = CountingStream::new(tcp, t0);
@@ -111,6 +163,10 @@ impl Handshaker for ClientHandshaker {
         result.timestamps.first_read_ns = snap.first_read_ns;
         record_negotiation(&mut result, &conn);
         result.tcp_info = read_tcp_info(fd);
+        // Put the kernel default back before anything downstream (the close, and every byte
+        // after it) can be affected by the arm. Read AFTER tcp_info so `rto_us` is the value
+        // the handshake actually ran with.
+        rto::restore(fd, &mut result.recovery);
         if let Err(e) = hs {
             // Keep whatever was measured (partial byte counts are informative on failure) and
             // close gracefully so the peer sees our alert rather than a reset.

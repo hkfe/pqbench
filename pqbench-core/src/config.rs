@@ -10,14 +10,16 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::error::PqbenchError;
+use crate::rto::RecoveryArm;
 
 /// SNI sent by the client and baked into the leaf certificate.
 pub const DEFAULT_SNI: &str = "pqbench.local";
 /// Name of the crypto provider reported in every JSON output.
 pub const PROVIDER_NAME: &str = "aws-lc-rs";
 
-/// The three key-exchange configurations under study. CLI spelling is `pq_only`
-/// (underscore), NOT clap's default `pq-only`.
+/// The four key-exchange configurations under study. CLI spelling is `pq_only`
+/// (underscore), NOT clap's default `pq-only`; `pq_only_1024` follows the same rule (serde's
+/// `snake_case` would render the variant as `pq_only1024`, so both names are spelled out).
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, clap::ValueEnum, serde::Serialize, serde::Deserialize,
 )]
@@ -32,18 +34,31 @@ pub enum KeyExchangeConfig {
     /// MLKEM768 (0x0201) — pure post-quantum.
     #[value(name = "pq_only")]
     PqOnly,
+    /// MLKEM1024 (0x0202) — pure post-quantum at the largest ML-KEM parameter set. Its
+    /// encapsulation key is 1568 B (FIPS 203) against ML-KEM-768's 1184 B, which pushes the
+    /// ClientHello past one 1448-byte MSS on a 1500-MTU link: the only config in this set that
+    /// occupies two client-to-server segments.
+    #[value(name = "pq_only_1024")]
+    #[serde(rename = "pq_only_1024")]
+    PqOnly1024,
 }
 
 impl KeyExchangeConfig {
     /// Every config, in canonical order.
-    pub const ALL: [KeyExchangeConfig; 3] = [Self::Classical, Self::Hybrid, Self::PqOnly];
+    pub const ALL: [KeyExchangeConfig; 4] = [
+        Self::Classical,
+        Self::Hybrid,
+        Self::PqOnly,
+        Self::PqOnly1024,
+    ];
 
-    /// The config name: `classical` | `hybrid` | `pq_only`.
+    /// The config name: `classical` | `hybrid` | `pq_only` | `pq_only_1024`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Classical => "classical",
             Self::Hybrid => "hybrid",
             Self::PqOnly => "pq_only",
+            Self::PqOnly1024 => "pq_only_1024",
         }
     }
 
@@ -53,6 +68,7 @@ impl KeyExchangeConfig {
             Self::Classical => 0x001d,
             Self::Hybrid => 0x11ec,
             Self::PqOnly => 0x0201,
+            Self::PqOnly1024 => 0x0202,
         }
     }
 
@@ -62,6 +78,7 @@ impl KeyExchangeConfig {
             Self::Classical => "X25519",
             Self::Hybrid => "X25519MLKEM768",
             Self::PqOnly => "MLKEM768",
+            Self::PqOnly1024 => "MLKEM1024",
         }
     }
 
@@ -151,6 +168,12 @@ pub struct HandshakeConfig {
     /// Validated DNS name.
     pub sni: String,
     pub timeout: Duration,
+    /// Which comparative recovery arm this trial runs (see [`crate::rto`]). [`RecoveryArm::Base`]
+    /// is the control: it performs no `setsockopt` at all.
+    pub recovery_arm: RecoveryArm,
+    /// The `TCP_RTO_MIN_US` floor the `rto_low` arm installs, in microseconds. Ignored by
+    /// [`RecoveryArm::Base`].
+    pub rto_min_us: u32,
 }
 
 /// Load the CA root(s) from `ca_pem` and build a TLS 1.3-only `ClientConfig` offering exactly
@@ -423,10 +446,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `pq_only_1024` is the reason the packet-boundary study has a config that splits at Ethernet
+    /// MTU: 1568-byte encapsulation key (FIPS 203) vs ML-KEM-768's 1184.
     #[test]
-    fn listing_contains_three_configs_and_probes_profiles() {
+    fn pq_only_1024_maps_to_mlkem1024_and_spells_itself_with_underscores() {
+        let c = KeyExchangeConfig::PqOnly1024;
+        assert_eq!(c.as_str(), "pq_only_1024");
+        assert_eq!(c.expected_codepoint(), 0x0202);
+        assert_eq!(c.expected_group_name(), "MLKEM1024");
+        assert_eq!(c.to_possible_value().unwrap().get_name(), "pq_only_1024");
+        assert_eq!(
+            KeyExchangeConfig::from_str("pq_only_1024", false).unwrap(),
+            c
+        );
+        // clap's kebab default and serde's naive snake_case of `PqOnly1024` must both be refused.
+        assert!(KeyExchangeConfig::from_str("pq-only-1024", false).is_err());
+        assert!(KeyExchangeConfig::from_str("pq_only1024", false).is_err());
+        assert_eq!(serde_json::to_string(&c).unwrap(), "\"pq_only_1024\"");
+        assert_eq!(
+            serde_json::from_str::<KeyExchangeConfig>("\"pq_only_1024\"").unwrap(),
+            c
+        );
+        assert_eq!(
+            KeyExchangeConfig::from_codepoint(0x0202),
+            Some(KeyExchangeConfig::PqOnly1024)
+        );
+        // the existing three are unchanged, byte for byte
+        assert_eq!(
+            KeyExchangeConfig::ALL
+                .map(KeyExchangeConfig::as_str)
+                .to_vec(),
+            vec!["classical", "hybrid", "pq_only", "pq_only_1024"]
+        );
+        assert_eq!(
+            KeyExchangeConfig::ALL[..3]
+                .iter()
+                .map(|c| c.expected_codepoint())
+                .collect::<Vec<_>>(),
+            vec![0x001d, 0x11ec, 0x0201]
+        );
+    }
+
+    #[test]
+    fn listing_contains_every_config_and_probes_profiles() {
         let l = list_groups();
-        assert_eq!(l.configs.len(), 3);
+        assert_eq!(l.configs.len(), KeyExchangeConfig::ALL.len());
         assert!(l.configs.iter().all(|c| c.available));
         assert!(l.groups.len() >= 3);
         let hybrid = l
@@ -440,6 +504,10 @@ mod tests {
         assert!(l.cert_profiles[0].available);
         let json = serde_json::to_string(&l).unwrap();
         assert!(json.contains("\"config_name\":\"pq_only\""));
+        assert!(json.contains("\"config_name\":\"pq_only_1024\""));
+        let mlkem1024 = l.groups.iter().find(|g| g.name == "MLKEM1024").unwrap();
+        assert_eq!(mlkem1024.config_name, Some("pq_only_1024"));
+        assert_eq!(mlkem1024.codepoint_hex, "0x0202");
         assert!(!json.contains('\n'));
     }
 }

@@ -9,6 +9,7 @@ mod counting;
 mod error;
 mod handshake;
 mod result;
+mod rto;
 mod tcpinfo;
 mod transport;
 
@@ -24,6 +25,7 @@ use crate::config::{CertProfile, DEFAULT_SNI, HandshakeConfig, KeyExchangeConfig
 use crate::error::PqbenchError;
 use crate::handshake::{ClientHandshaker, Handshaker, ServerHandshaker};
 use crate::result::{Role, TrialResult};
+use crate::rto::{DEFAULT_RTO_MIN_US, RecoveryArm};
 use crate::transport::TcpTransport;
 
 #[derive(Parser, Debug)]
@@ -66,6 +68,15 @@ struct ServerArgs {
     /// Recorded in the result (the server does not need it).
     #[arg(long, default_value = DEFAULT_SNI)]
     sni: String,
+    /// Comparative recovery arm: `base` (control, the socket is left alone) or `rto_low`
+    /// (lower TCP_RTO_MIN_US for the handshake only, then restore the default).
+    #[arg(long, value_enum, default_value_t = RecoveryArm::Base)]
+    recovery_arm: RecoveryArm,
+    /// The TCP_RTO_MIN_US floor the `rto_low` arm installs, in microseconds (ignored by `base`).
+    /// The kernel rounds up to a whole jiffy and refuses anything below two of them (8 ms at
+    /// CONFIG_HZ=250) or above net.ipv4.tcp_rto_min_us.
+    #[arg(long, default_value_t = DEFAULT_RTO_MIN_US, value_parser = clap::value_parser!(u32).range(1..=200_000))]
+    rto_min_us: u32,
 }
 
 #[derive(Args, Debug)]
@@ -85,6 +96,15 @@ struct ClientArgs {
     /// Whole-trial budget: connect + handshake + close (must be >= 1).
     #[arg(long, default_value_t = 15_000, value_parser = clap::value_parser!(u64).range(1..))]
     timeout_ms: u64,
+    /// Comparative recovery arm: `base` (control, the socket is left alone) or `rto_low`
+    /// (lower TCP_RTO_MIN_US for the handshake only, then restore the default).
+    #[arg(long, value_enum, default_value_t = RecoveryArm::Base)]
+    recovery_arm: RecoveryArm,
+    /// The TCP_RTO_MIN_US floor the `rto_low` arm installs, in microseconds (ignored by `base`).
+    /// The kernel rounds up to a whole jiffy and refuses anything below two of them (8 ms at
+    /// CONFIG_HZ=250) or above net.ipv4.tcp_rto_min_us.
+    #[arg(long, default_value_t = DEFAULT_RTO_MIN_US, value_parser = clap::value_parser!(u32).range(1..=200_000))]
+    rto_min_us: u32,
 }
 
 #[derive(Args, Debug)]
@@ -165,6 +185,8 @@ fn main() {
                     kex: a.kex,
                     sni: a.sni.clone(),
                     timeout: Duration::from_millis(a.timeout_ms),
+                    recovery_arm: a.recovery_arm,
+                    rto_min_us: a.rto_min_us,
                 },
                 cert_dir: a.cert_dir,
                 transport: Box::new(TcpTransport),
@@ -183,6 +205,8 @@ fn main() {
                     kex: a.kex,
                     sni: a.sni.clone(),
                     timeout: Duration::from_millis(a.timeout_ms),
+                    recovery_arm: a.recovery_arm,
+                    rto_min_us: a.rto_min_us,
                 },
                 ca: a.ca,
                 transport: Box::new(TcpTransport),
@@ -358,6 +382,8 @@ mod tests {
                 kex: KeyExchangeConfig::Classical,
                 sni: DEFAULT_SNI.to_string(),
                 timeout: Duration::from_millis(500),
+                recovery_arm: RecoveryArm::Base,
+                rto_min_us: DEFAULT_RTO_MIN_US,
             },
             ca: PathBuf::from("/nonexistent/pqbench/ca.pem"),
             transport: Box::new(Stub),
@@ -374,6 +400,148 @@ mod tests {
         assert_eq!(r.transport, "stub");
         assert_eq!(r.error.as_ref().unwrap().kind, "config");
         assert_eq!(r.exit_code(), 2);
+    }
+
+    /// The `--recovery-arm` / `--rto-min-us` plumbing: both subcommands default to the control,
+    /// the CLI spelling is `rto_low` (underscore, like `pq_only`), and both values land on the
+    /// `HandshakeConfig` the handshaker is built from.
+    #[test]
+    fn cli_recovery_arm_plumbing() {
+        // defaults on both subcommands
+        for argv in [
+            vec![
+                "pqbench-core",
+                "client",
+                "--connect",
+                "10.0.0.2:4433",
+                "--kex",
+                "hybrid",
+                "--ca",
+                "/x/ca.pem",
+            ],
+            vec![
+                "pqbench-core",
+                "server",
+                "--bind",
+                "10.0.0.2:0",
+                "--kex",
+                "hybrid",
+                "--cert-dir",
+                "/certs",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let (arm, us) = match cli.cmd {
+                Cmd::Client(a) => (a.recovery_arm, a.rto_min_us),
+                Cmd::Server(a) => (a.recovery_arm, a.rto_min_us),
+                _ => panic!("wrong subcommand"),
+            };
+            assert_eq!(arm, RecoveryArm::Base, "the default arm is the control");
+            assert_eq!(us, DEFAULT_RTO_MIN_US);
+            assert_eq!(DEFAULT_RTO_MIN_US, 8_000);
+        }
+
+        let cli = Cli::try_parse_from([
+            "pqbench-core",
+            "client",
+            "--connect",
+            "10.0.0.2:4433",
+            "--kex",
+            "hybrid",
+            "--ca",
+            "/x/ca.pem",
+            "--recovery-arm",
+            "rto_low",
+            "--rto-min-us",
+            "12000",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Cmd::Client(a) => {
+                assert_eq!(a.recovery_arm, RecoveryArm::RtoLow);
+                assert_eq!(a.rto_min_us, 12_000);
+                // and it reaches the handshaker's config unchanged
+                let h = ClientHandshaker {
+                    connect: a.connect,
+                    config: HandshakeConfig {
+                        kex: a.kex,
+                        sni: a.sni.clone(),
+                        timeout: Duration::from_millis(a.timeout_ms),
+                        recovery_arm: a.recovery_arm,
+                        rto_min_us: a.rto_min_us,
+                    },
+                    ca: a.ca,
+                    transport: Box::new(TcpTransport),
+                };
+                assert_eq!(h.config.recovery_arm, RecoveryArm::RtoLow);
+                assert_eq!(h.config.rto_min_us, 12_000);
+            }
+            _ => panic!(),
+        }
+
+        let cli = Cli::try_parse_from([
+            "pqbench-core",
+            "server",
+            "--bind",
+            "10.0.0.2:0",
+            "--kex",
+            "hybrid",
+            "--cert-dir",
+            "/certs",
+            "--recovery-arm",
+            "rto_low",
+            "--rto-min-us",
+            "8000",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Cmd::Server(a) => {
+                assert_eq!(a.recovery_arm, RecoveryArm::RtoLow);
+                assert_eq!(a.rto_min_us, 8_000);
+            }
+            _ => panic!(),
+        }
+
+        // clap's kebab default must NOT be accepted (the DB and JSON spell it with an underscore)
+        for bad in ["rto-low", "low", ""] {
+            assert!(
+                Cli::try_parse_from([
+                    "pqbench-core",
+                    "client",
+                    "--connect",
+                    "1.2.3.4:1",
+                    "--kex",
+                    "hybrid",
+                    "--ca",
+                    "x",
+                    "--recovery-arm",
+                    bad,
+                ])
+                .is_err(),
+                "--recovery-arm {bad:?} must be rejected"
+            );
+        }
+        // 0 us is not a floor; 200001 us is above net.ipv4.tcp_rto_min_us and can never be set
+        for bad in ["0", "200001"] {
+            let err = Cli::try_parse_from([
+                "pqbench-core",
+                "server",
+                "--bind",
+                "1.2.3.4:0",
+                "--kex",
+                "hybrid",
+                "--cert-dir",
+                "x",
+                "--rto-min-us",
+                bad,
+            ])
+            .unwrap_err();
+            assert_eq!(
+                err.exit_code(),
+                2,
+                "--rto-min-us {bad} must be a usage error"
+            );
+        }
     }
 
     #[test]

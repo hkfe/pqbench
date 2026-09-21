@@ -144,6 +144,17 @@ def _synthetic_trial_values(
     values: dict[str, Any] = {
         "trial_id": None,
         "run_id": run_id,
+        # schema v3: this fixture is a single-arm (control) run; the arm comparison has its own
+        # fixtures, so the shared synthetic grid stays exactly the size every assertion assumes.
+        "recovery_arm": "base",
+        "client_rto_min_us": 200_000,
+        "server_rto_min_us": 200_000,
+        "client_tcpi_dsack_dups": 0,
+        "server_tcpi_dsack_dups": 0,
+        "client_tcpi_total_rto": retrans,
+        "server_tcpi_total_rto": 0,
+        "client_tcpi_total_rto_time_ms": 200 * retrans,
+        "server_tcpi_total_rto_time_ms": 0,
         "profile_id": profile.profile_id,
         "latency_ms": profile.latency_ms,
         "jitter_ms": profile.jitter_ms,

@@ -665,11 +665,26 @@ The self-test steps, each printed as `ok  ` or `FAIL`:
 Everything the self-test creates is torn down by context managers, including on an exception or
 Ctrl-C.
 
-### 8.3 The one gate that has never been run — read this before trusting a new dataset
+### 8.3 The measurement-validity gate — read this before trusting a new dataset
 
-`check-env --full` contains the project's **measurement-validity gate**, and **it has never been
-executed — not on this machine, not on any machine**, because it needs root and the password prompt
-was not available in the session that added it. Whoever runs it will be the first.
+`check-env --full` contains the project's **measurement-validity gate**. **It has been executed on
+this machine, under root, and it PASSED** — 1-MSS drop granularity in both directions (server→client
+20 of 21 measurable gaps single-segment, client→server 27 of 27). An earlier version of this section
+said it had never been run anywhere; that is no longer true.
+
+**Two caveats that mean you should still run it yourself.** It wrote **no log file**, and the captures
+it measured have since been overwritten (`runs/<run_id>/pcaps/` is derived from `run_id`, which
+restarts at 1 in every database — see `docs/RESULTS-CLIFF.md` §5.1), so the pass is *recorded* rather
+than re-derivable. Run it with its output captured:
+
+```bash
+sudo $(pwd)/.venv/bin/python -m pqbench check-env --full 2>&1 | tee docs/qa/check-env-full.log
+```
+
+What *is* machine-checkable without re-running it is any post-fix dataset's own guard read-back
+(`tcp_min_tso_segs=1` in both namespaces, `gso_max_segs=1` on both veth ends, `verified:true` —
+identical in all 50 of `cliff.db`'s blocks) plus zero oversized frames at every MTU. Those are
+consistent with 1-MSS granularity; neither is the direct measurement.
 
 The bug it exists to catch: `net.ipv4.tcp_min_tso_segs` defaults to **2**, so TCP hands the stack
 two-segment GSO units. The netem qdisc sits *before* those units are segmented into wire frames,
@@ -696,7 +711,11 @@ this project) is **pre-fix**: its byte-level loss ran at **≈1.63×** the confi
 removed per drop, measured over the whole run — `docs/RESULTS-RUN-1.md` §5.2), losses are
 correlated in pairs, and loss-exposure granularity is 2 segments, which roughly halves the
 harness's sensitivity to exactly the packet-count differences the project exists to measure. The
-certificate result survives that comfortably (z = 5.75); the key-exchange null does not.
+certificate result survives that comfortably (z = 5.75); the key-exchange comparison does **not**,
+and must be reported as **NOT RESOLVED** rather than as a null or as "no effect". The post-fix
+`cliff.db` answers the key-exchange question on a sharper design — `docs/RESULTS-CLIFF.md`. **The
+gate has since been executed under root and it passed** (1 MSS in both directions); it left no log,
+so re-run it with its output captured if you need the artefact.
 
 Expected `ok` line, from `docs/IMPLEMENTATION-NOTES.md`:
 
@@ -985,8 +1004,10 @@ Headline numbers from run #1, for comparison (all from the pre-fix dataset — �
 * 15,000 trials, 0 failed, 25/25 emulation blocks verified ok, 3 h 02 m 35 s (10,955 s).
 * **Key exchange** (retransmission rate from `TCP_INFO`, pooled over 3,600 measured lossy trials
   per arm): Sparrow 9.08%, Osprey 9.64% (+0.56 pp ±1.35, z = 0.81), Falcon 9.75%
-  (+0.67 pp ±1.35, z = 0.97) — **not significant**. The direction matches theory but the effect is
-  about half the harness's resolution.
+  (+0.67 pp ±1.35, z = 0.97) — **NOT RESOLVED, not "no effect"**. The direction matches theory but
+  the effect is about half the harness's resolution, and run #1 is pre-fix data whose s2c
+  sensitivity was halved besides. The post-fix `cliff.db` shows the key exchange *does* cost
+  +3.43 pp once its ClientHello crosses the MSS — `docs/RESULTS-CLIFF.md`.
 * **Certificate** (5,400 measured lossy trials per arm): ecdsa_p256 7.87% vs mldsa44 11.11%,
   **+3.24 pp ±1.10, z = 5.75 — significant**.
 * Median handshake time is identical across all three key exchanges at every latency/loss cell
@@ -1443,6 +1464,7 @@ obvious next step.
 * WSL2 memory tuning (§1.5) — never needed here.
 * The Hyper-V clock mitigations in §15.2 — precautions, not observed incidents.
 * A minimum Rust version below 1.98.1 (§4).
-* **`check-env --full` itself has never been executed — on this machine or any other** (§8.3). Its
-  step list and expected output above are read from the code and from
-  `docs/IMPLEMENTATION-NOTES.md`, not from a live run. You will be the first person to see it pass.
+* **`check-env --full`'s step list and expected output above are read from the code and from
+  `docs/IMPLEMENTATION-NOTES.md`, not transcribed from a live run** (§8.3). The gate *has* since been
+  executed under root and it passed (1 MSS in both directions), but it left no log, so the printed
+  output below is still reconstructed rather than captured. Re-run it with `tee`.

@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS trials (
   kex_group TEXT NOT NULL,                    -- CONFIG name: classical|hybrid|pq_only (spec column; see decisions)
   kex_group_name TEXT, kex_codepoint INTEGER, -- + negotiated IANA name / codepoint
   cert_profile TEXT NOT NULL, chain_depth INTEGER NOT NULL,
+  recovery_arm TEXT NOT NULL DEFAULT 'base' CHECK (recovery_arm IN ('base','rto_low')),  -- + schema v3: comparative recovery arm
   repetition_index INTEGER NOT NULL, is_warmup INTEGER NOT NULL CHECK (is_warmup IN (0,1)),
   tcp_connect_ns INTEGER, handshake_ns INTEGER, total_ns INTEGER,          -- client-side
   server_handshake_ns INTEGER, server_total_ns INTEGER,                     -- +
@@ -55,6 +56,20 @@ CREATE TABLE IF NOT EXISTS trials (
   capture_ok INTEGER, capture_issues TEXT, pcap_path TEXT,  -- + capture_ok/pcap_path NULL when not captured; capture_issues always a JSON list ('[]' when none); use capture_ok IS NULL to find un-captured trials
   tcpdump_captured INTEGER, tcpdump_received_by_filter INTEGER, tcpdump_dropped_by_kernel INTEGER,   -- +
   client_tcpi_total_retrans INTEGER, server_tcpi_total_retrans INTEGER, client_tcpi_snd_mss INTEGER, client_tcpi_snd_cwnd INTEGER, client_tcpi_rtt_us INTEGER,  -- +
+  -- + schema v3: the recovery arm's audit trail and outcome counters.  *_rto_min_us is the value
+  -- getsockopt(TCP_RTO_MIN_US) READ BACK off the socket the handshake ran on (NOT what was asked
+  -- for), so the row proves the floor it actually used.  *_tcpi_dsack_dups is the SAFETY signal:
+  -- retransmissions the peer D-SACKed as duplicates, i.e. spurious.  *_tcpi_total_rto[_time_ms] is
+  -- the mechanism outcome (timeouts fired / ms spent in RTO), as opposed to total_retrans, which
+  -- also counts fast/SACK retransmissions the floor cannot influence.  NULL = not measured.
+  client_rto_min_us INTEGER, server_rto_min_us INTEGER, recovery_error TEXT, recovery_late_set INTEGER,
+  -- tcpi_rto: the EFFECTIVE retransmission timeout each socket carried at the end of the handshake.
+  -- This is the column that proves the arm changed TCP's behaviour and not just a socket option
+  -- (measured on this kernel: ~204000 us on `base` vs ~12000 us on `rto_low` at 0 ms RTT).
+  client_tcpi_rto_us INTEGER, server_tcpi_rto_us INTEGER,
+  client_tcpi_dsack_dups INTEGER, server_tcpi_dsack_dups INTEGER,
+  client_tcpi_total_rto INTEGER, server_tcpi_total_rto INTEGER,
+  client_tcpi_total_rto_time_ms INTEGER, server_tcpi_total_rto_time_ms INTEGER,
   netem_pkts_c2s INTEGER, netem_drops_c2s INTEGER, netem_pkts_s2c INTEGER, netem_drops_s2c INTEGER, -- + deltas over the trial
   server_port INTEGER, client_port INTEGER,                                                          -- +
   started_at TEXT NOT NULL, wall_clock_ns INTEGER,                                                   -- +
@@ -62,9 +77,9 @@ CREATE TABLE IF NOT EXISTS trials (
   client_json TEXT, server_json TEXT,                                                                -- + raw TrialResult lines
   success INTEGER NOT NULL CHECK (success IN (0,1)),
   error_message TEXT,
-  UNIQUE (run_id, profile_id, kex_group, cert_profile, chain_depth, repetition_index)
+  UNIQUE (run_id, profile_id, kex_group, cert_profile, chain_depth, recovery_arm, repetition_index)  -- recovery_arm since schema v3
 );
-CREATE INDEX IF NOT EXISTS idx_trials_condition ON trials (run_id, profile_id, kex_group, cert_profile);
+CREATE INDEX IF NOT EXISTS idx_trials_condition ON trials (run_id, profile_id, kex_group, cert_profile, recovery_arm);
 CREATE TABLE IF NOT EXISTS packets (
   packet_id INTEGER PRIMARY KEY AUTOINCREMENT,
   trial_id INTEGER NOT NULL REFERENCES trials(trial_id),

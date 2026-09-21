@@ -17,6 +17,21 @@ pub struct TcpInfoSummary {
     pub rtt_us: u32,
     pub rttvar_us: u32,
     pub rto_us: u32,
+    /// `tcpi_dsack_dups`: segments the PEER reported back as duplicates via D-SACK, i.e. the
+    /// count of retransmissions that turned out to be UNNECESSARY. This is the safety
+    /// instrumentation of the `rto_low` recovery arm (see [`crate::rto`]): a lower RTO floor
+    /// that merely trades real retransmissions for spurious ones is not an improvement, and
+    /// only this counter can rule that out.
+    pub dsack_dups: Option<u32>,
+    /// `tcpi_total_rto`: how many retransmission TIMEOUTS fired on this connection — the
+    /// mechanism outcome of the arm (as opposed to `total_retrans`, which also counts
+    /// fast/SACK-driven retransmissions that the RTO floor cannot influence).
+    pub total_rto: Option<u32>,
+    /// `tcpi_total_rto_time`: milliseconds this connection spent waiting in RTO. The claim under
+    /// test is about exactly this quantity.
+    pub total_rto_time_ms: Option<u32>,
+    /// `tcpi_total_rto_recoveries`: RTO-triggered recovery episodes.
+    pub total_rto_recoveries: Option<u32>,
 }
 
 /// `getsockopt(fd, SOL_TCP, TCP_INFO)`. Returns `None` (never `Err`) on any failure so a
@@ -41,12 +56,16 @@ pub fn read_tcp_info(fd: RawFd) -> Option<TcpInfoSummary> {
     if rc != 0 {
         return None;
     }
-    // The kernel may return a shorter struct on old kernels; tcpi_total_retrans is the
-    // deepest field we read.
+    // The kernel may return a shorter struct on old kernels; tcpi_total_retrans is the deepest
+    // MANDATORY field. The recovery-arm counters below sit much deeper (they were added in 4.18
+    // and 6.9), so each is gated on its own offset and stays `None` rather than making the whole
+    // read fail — a short struct must never cost us total_retrans.
     let needed = std::mem::offset_of!(libc::tcp_info, tcpi_total_retrans) + 4;
-    if (len as usize) < needed {
+    let got = len as usize;
+    if got < needed {
         return None;
     }
+    let field = |offset: usize, size: usize| offset + size <= got;
     Some(TcpInfoSummary {
         total_retrans: info.tcpi_total_retrans,
         lost: info.tcpi_lost,
@@ -56,6 +75,17 @@ pub fn read_tcp_info(fd: RawFd) -> Option<TcpInfoSummary> {
         rtt_us: info.tcpi_rtt,
         rttvar_us: info.tcpi_rttvar,
         rto_us: info.tcpi_rto,
+        dsack_dups: field(std::mem::offset_of!(libc::tcp_info, tcpi_dsack_dups), 4)
+            .then_some(info.tcpi_dsack_dups),
+        total_rto: field(std::mem::offset_of!(libc::tcp_info, tcpi_total_rto), 2)
+            .then(|| u32::from(info.tcpi_total_rto)),
+        total_rto_time_ms: field(std::mem::offset_of!(libc::tcp_info, tcpi_total_rto_time), 4)
+            .then_some(info.tcpi_total_rto_time),
+        total_rto_recoveries: field(
+            std::mem::offset_of!(libc::tcp_info, tcpi_total_rto_recoveries),
+            2,
+        )
+        .then(|| u32::from(info.tcpi_total_rto_recoveries)),
     })
 }
 
@@ -113,6 +143,16 @@ mod tests {
         assert!(info.snd_mss > 0);
         assert!(info.snd_cwnd > 0);
         assert_eq!(info.total_retrans, 0);
+        // The recovery-arm counters must be PRESENT on this kernel (a `None` here means the
+        // safety instrumentation silently is not being collected) and zero on a fresh socket.
+        assert_eq!(info.dsack_dups, Some(0), "tcpi_dsack_dups unavailable");
+        assert_eq!(info.total_rto, Some(0), "tcpi_total_rto unavailable");
+        assert_eq!(
+            info.total_rto_time_ms,
+            Some(0),
+            "tcpi_total_rto_time unavailable"
+        );
+        assert_eq!(info.total_rto_recoveries, Some(0));
         drop(server);
     }
 

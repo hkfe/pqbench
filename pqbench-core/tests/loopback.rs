@@ -17,6 +17,12 @@ use serde_json::Value;
 
 const BIN: &str = env!("CARGO_BIN_EXE_pqbench-core");
 const SNI: &str = "pqbench.local";
+/// Must track `result::SCHEMA_VERSION` (an integration test cannot import the bin crate).
+const SCHEMA_VERSION: u32 = 2;
+/// Linux `TCP_RTO_MIN` = HZ/5; also `net.ipv4.tcp_rto_min_us`'s default.
+const DEFAULT_RTO_MIN_US: u32 = 200_000;
+/// `rto.rs::DEFAULT_RTO_MIN_US` (2 jiffies at CONFIG_HZ=250).
+const LOW_RTO_MIN_US: u32 = 8_000;
 
 fn scratch(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -56,20 +62,27 @@ struct Server {
 }
 
 fn spawn_server(kex: &str, cert_dir: &Path, timeout_ms: u64) -> Server {
+    spawn_server_with(kex, cert_dir, timeout_ms, &[])
+}
+
+fn spawn_server_with(kex: &str, cert_dir: &Path, timeout_ms: u64, extra: &[&str]) -> Server {
+    let timeout = timeout_ms.to_string();
+    let mut args: Vec<&str> = vec![
+        "server",
+        "--bind",
+        "127.0.0.1:0",
+        "--kex",
+        kex,
+        "--cert-dir",
+        cert_dir.to_str().unwrap(),
+        "--timeout-ms",
+        &timeout,
+        "--sni",
+        SNI,
+    ];
+    args.extend_from_slice(extra);
     let mut child = Command::new(BIN)
-        .args([
-            "server",
-            "--bind",
-            "127.0.0.1:0",
-            "--kex",
-            kex,
-            "--cert-dir",
-            cert_dir.to_str().unwrap(),
-            "--timeout-ms",
-            &timeout_ms.to_string(),
-            "--sni",
-            SNI,
-        ])
+        .args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -144,7 +157,7 @@ fn u(v: &Value) -> u64 {
 
 fn assert_success_pair(client: &Value, server: &Value, kex: &str, depth: u64, chain_bytes: u64) {
     for (role, v) in [("client", client), ("server", server)] {
-        assert_eq!(v["schema_version"], 1, "{role}");
+        assert_eq!(v["schema_version"], SCHEMA_VERSION, "{role}");
         assert_eq!(v["role"], role);
         assert_eq!(v["success"], true, "{role}: {v}");
         assert!(v["error"].is_null(), "{role}");
@@ -158,6 +171,12 @@ fn assert_success_pair(client: &Value, server: &Value, kex: &str, depth: u64, ch
         assert_eq!(v["cipher_suite"], "TLS13_AES_128_GCM_SHA256", "{role}");
         assert_eq!(v["handshake_kind"], "Full", "{role}");
         assert_eq!(v["sni"], SNI, "{role}");
+        // Default arm: the control. It records the floor it read but never changed it.
+        assert_eq!(v["recovery"]["arm"], "base", "{role}");
+        assert!(v["recovery"]["requested_us"].is_null(), "{role}");
+        assert!(v["recovery"]["restored_us"].is_null(), "{role}");
+        assert!(v["recovery"]["error"].is_null(), "{role}");
+        assert_eq!(v["recovery"]["applied_us"], DEFAULT_RTO_MIN_US, "{role}");
         assert_eq!(v["transport"], "tcp", "{role}");
         assert_eq!(v["cert_chain_len"], depth, "{role}");
         assert_eq!(u(&v["peer_cert_chain_bytes"]), chain_bytes, "{role}");
@@ -192,6 +211,7 @@ fn assert_success_pair(client: &Value, server: &Value, kex: &str, depth: u64, ch
         "classical" => ("X25519", 0x001d),
         "hybrid" => ("X25519MLKEM768", 0x11ec),
         "pq_only" => ("MLKEM768", 0x0201),
+        "pq_only_1024" => ("MLKEM1024", 0x0202),
         other => panic!("unknown kex {other}"),
     };
     for v in [client, server] {
@@ -260,18 +280,18 @@ fn assert_success_pair(client: &Value, server: &Value, kex: &str, depth: u64, ch
 }
 
 #[test]
-fn list_groups_reports_three_configs() {
+fn list_groups_reports_every_config() {
     let (rc, v, _) = run_json(&["list-groups"]);
     assert_eq!(rc, 0);
-    assert_eq!(v["schema_version"], 1);
+    assert_eq!(v["schema_version"], SCHEMA_VERSION);
     assert_eq!(v["provider_name"], "aws-lc-rs");
     let configs = v["configs"].as_array().unwrap();
-    assert_eq!(configs.len(), 3);
+    assert_eq!(configs.len(), 4);
     let names: Vec<&str> = configs
         .iter()
         .map(|c| c["config_name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["classical", "hybrid", "pq_only"]);
+    assert_eq!(names, ["classical", "hybrid", "pq_only", "pq_only_1024"]);
     assert!(v["groups"].as_array().unwrap().len() >= 3);
     for g in v["groups"].as_array().unwrap() {
         assert!(g["codepoint_hex"].as_str().unwrap().starts_with("0x"));
@@ -280,6 +300,10 @@ fn list_groups_reports_three_configs() {
     assert_eq!(v["cert_profiles"][0]["name"], "ecdsa_p256");
     assert_eq!(v["cert_profiles"][0]["available"], true);
 }
+
+/// TCP payload per segment on a 1500-byte-MTU link with RFC 7323 timestamps: 1500 - 20 (IPv4)
+/// - 20 (TCP) - 12 (timestamp option).  A ClientHello above this occupies two segments.
+const MSS_AT_MTU_1500: u64 = 1448;
 
 #[test]
 fn full_matrix_over_loopback() {
@@ -361,6 +385,30 @@ fn full_matrix_over_loopback() {
     assert!((1350..=1500).contains(&hybrid), "hybrid CH {hybrid}");
     if let Some(&pq) = client_hello.get("pq_only") {
         assert!(pq > classical + 1000 && pq < hybrid, "pq_only CH {pq}");
+        // Every ML-KEM-768-sized ClientHello still fits one segment at a 1500-byte MTU.
+        assert!(
+            pq <= MSS_AT_MTU_1500,
+            "pq_only CH {pq} unexpectedly exceeds one MSS"
+        );
+    }
+    // The whole point of `pq_only_1024`: ML-KEM-1024's 1568-byte encapsulation key (FIPS 203,
+    // against ML-KEM-768's 1184) pushes the ClientHello PAST one MSS even at Ethernet MTU, so it
+    // occupies TWO client-to-server segments where the other three occupy one.  Measured on this
+    // machine: 1756 B, i.e. 308 B over the 1448-byte MSS.
+    if let Some(&pq1024) = client_hello.get("pq_only_1024") {
+        assert!(
+            pq1024 > MSS_AT_MTU_1500,
+            "pq_only_1024 CH {pq1024} does not exceed one 1448-byte MSS -- the packet-boundary \
+             experiment depends on it crossing"
+        );
+        assert!(
+            (1700..=1820).contains(&pq1024),
+            "pq_only_1024 CH {pq1024} outside the expected 1756 B +- 60 B"
+        );
+        assert!(
+            pq1024 > hybrid + 300,
+            "pq_only_1024 CH {pq1024} vs hybrid {hybrid}"
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -841,4 +889,164 @@ fn gen_certs_reuses_without_force_and_records_manifest() {
     assert_eq!(rc, 2);
     assert_eq!(v["error"]["kind"], "config");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Both recovery arms run a real handshake, and the JSON proves which floor the sockets used.
+///
+/// This is the end-to-end proof of the intervention: `rto_low` lowers `TCP_RTO_MIN_US` on BOTH
+/// the connected and the accepted socket before the first TLS byte, the readback confirms the
+/// kernel took it, and `restored_us` confirms the default is back before the connection is used
+/// for anything else. `base` must be untouched.
+#[test]
+fn both_recovery_arms_handshake_over_loopback() {
+    let dir = scratch("arms");
+    gen_certs(&dir);
+    let cert_dir = dir.join("ecdsa_p256").join("depth1");
+    let ca = cert_dir.join("ca.pem");
+    let low = LOW_RTO_MIN_US.to_string();
+
+    for arm in ["base", "rto_low"] {
+        let server = spawn_server_with(
+            "classical",
+            &cert_dir,
+            10_000,
+            &["--recovery-arm", arm, "--rto-min-us", &low],
+        );
+        let connect = format!("127.0.0.1:{}", server.port);
+        let (rc, client, stderr) = run_json(&[
+            "client",
+            "--connect",
+            &connect,
+            "--kex",
+            "classical",
+            "--ca",
+            ca.to_str().unwrap(),
+            "--sni",
+            SNI,
+            "--timeout-ms",
+            "10000",
+            "--recovery-arm",
+            arm,
+            "--rto-min-us",
+            &low,
+        ]);
+        assert_eq!(rc, 0, "client failed on arm {arm}: {client} {stderr}");
+        let (srv_rc, server_json) = finish_server(server);
+        assert_eq!(srv_rc, 0, "server failed on arm {arm}: {server_json}");
+
+        for (role, v) in [("client", &client), ("server", &server_json)] {
+            let rec = &v["recovery"];
+            assert_eq!(v["success"], true, "{role} {arm}: {v}");
+            assert_eq!(rec["arm"], arm, "{role}");
+            assert!(rec["error"].is_null(), "{role} {arm}: {rec}");
+            // Both arms record the kernel default they found.
+            assert_eq!(rec["default_us"], DEFAULT_RTO_MIN_US, "{role} {arm}");
+            if arm == "base" {
+                assert!(rec["requested_us"].is_null(), "{role}");
+                assert_eq!(rec["applied_us"], DEFAULT_RTO_MIN_US, "{role}");
+                assert!(rec["restored_us"].is_null(), "{role}: base never restores");
+            } else {
+                assert_eq!(rec["requested_us"], LOW_RTO_MIN_US, "{role}");
+                // the value the handshake ACTUALLY ran with, read back off the socket
+                assert_eq!(rec["applied_us"], LOW_RTO_MIN_US, "{role}");
+                // and the default is back before the close
+                assert_eq!(rec["restored_us"], DEFAULT_RTO_MIN_US, "{role}");
+            }
+            // The floor must be in place BEFORE the SYN exchange, or it barely moves the RTO.
+            assert_eq!(
+                rec["late_set"], false,
+                "{role} {arm}: floor installed too late"
+            );
+
+            // Safety instrumentation must be present (not merely absent-and-assumed-zero), and a
+            // lossless loopback handshake must show no retransmission of any kind.
+            let info = &v["tcp_info"];
+            assert_eq!(info["dsack_dups"], 0, "{role} {arm}: spurious retransmit");
+            assert_eq!(info["total_rto"], 0, "{role} {arm}");
+            assert_eq!(info["total_rto_time_ms"], 0, "{role} {arm}");
+            assert_eq!(info["total_retrans"], 0, "{role} {arm}");
+
+            // THE evidence that the arm changed TCP and not just a socket option: the effective
+            // retransmission timeout the handshake ended with.
+            let rto_us = u(&info["rto_us"]);
+            if arm == "base" {
+                assert!(
+                    rto_us >= 200_000,
+                    "{role}: the control must keep the 200 ms floor, got {rto_us} us"
+                );
+            } else {
+                assert!(
+                    rto_us < 50_000,
+                    "{role}: rto_low must actually lower the RTO, got {rto_us} us"
+                );
+            }
+        }
+    }
+}
+
+/// A floor the kernel refuses must FAIL the trial (exit 2, `config`), never silently degrade to
+/// the default: an `rto_low` row that actually ran at 200 ms would poison the comparison.
+#[test]
+fn an_impossible_rto_floor_fails_the_trial() {
+    let dir = scratch("armbad");
+    gen_certs(&dir);
+    let cert_dir = dir.join("ecdsa_p256").join("depth1");
+    let ca = cert_dir.join("ca.pem");
+
+    // The server installs its floor on the LISTENER, before READY: an impossible floor is a
+    // configuration error that exits 2 with no READY line and never accepts a connection.
+    // 1 us rounds to a single jiffy, below the kernel's two-jiffy minimum -> EINVAL.
+    let (rc, server, _) = run_json(&[
+        "server",
+        "--bind",
+        "127.0.0.1:0",
+        "--kex",
+        "classical",
+        "--cert-dir",
+        cert_dir.to_str().unwrap(),
+        "--timeout-ms",
+        "5000",
+        "--recovery-arm",
+        "rto_low",
+        "--rto-min-us",
+        "1",
+    ]);
+    assert_eq!(rc, 2, "an unusable floor must be a config error: {server}");
+    assert_eq!(server["success"], false);
+    assert_eq!(server["error"]["kind"], "config");
+    assert!(
+        server["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("rto_low"),
+        "{server}"
+    );
+
+    // The client fails the same way, against a server that is perfectly healthy.
+    let good = spawn_server_with("classical", &cert_dir, 5_000, &["--recovery-arm", "base"]);
+    let connect = format!("127.0.0.1:{}", good.port);
+    let (rc, client, _) = run_json(&[
+        "client",
+        "--connect",
+        &connect,
+        "--kex",
+        "classical",
+        "--ca",
+        ca.to_str().unwrap(),
+        "--sni",
+        SNI,
+        "--timeout-ms",
+        "5000",
+        "--recovery-arm",
+        "rto_low",
+        "--rto-min-us",
+        "1",
+    ]);
+    assert_eq!(rc, 2, "an unusable floor must be a config error: {client}");
+    assert_eq!(client["error"]["kind"], "config");
+    assert_eq!(client["recovery"]["arm"], "rto_low");
+    assert!(client["recovery"]["applied_us"].is_null());
+    // the client never connected, so the server times out waiting -- that is exit 3, not a crash
+    let (srv_rc, _) = finish_server(good);
+    assert_eq!(srv_rc, 3);
 }

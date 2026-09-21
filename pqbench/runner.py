@@ -43,7 +43,7 @@ from pqbench.capture import (
 )
 from pqbench.commands import CommandRunner, CommandTimeout, ProcessHandle
 from pqbench.netns import NetemCounters
-from pqbench.profiles import KEX_CODEPOINTS, TrialConfig
+from pqbench.profiles import DEFAULT_RTO_MIN_US, KEX_CODEPOINTS, RTO_MIN_US_RANGE, SUPPORTED_MTU, TrialConfig
 
 _LOG = logging.getLogger("pqbench.runner")
 
@@ -148,6 +148,9 @@ class CoreResult:
     post_handshake_bytes_read: int
     post_handshake_bytes_written: int
     tcp_info: dict[str, int] | None
+    #: the ``recovery`` block of the TrialResult (schema v2): the arm the process ran and every
+    #: ``TCP_RTO_MIN_US`` value it read back off the socket.  ``{}`` for a core too old to emit it.
+    recovery: dict[str, Any]
     timestamps: dict[str, int | None]
     transport: str
     rustls_version: str
@@ -192,6 +195,8 @@ class CoreResult:
         tcp_info: dict[str, int] | None = None
         if isinstance(tcp_info_raw, dict):
             tcp_info = {str(k): v for k, v in ((k, _opt_int(v)) for k, v in tcp_info_raw.items()) if v is not None}
+        recovery_raw = data.get("recovery")
+        recovery: dict[str, Any] = dict(recovery_raw) if isinstance(recovery_raw, dict) else {}
         timestamps_raw = data.get("timestamps") or {}
         timestamps: dict[str, int | None] = {}
         if isinstance(timestamps_raw, dict):
@@ -226,6 +231,7 @@ class CoreResult:
             post_handshake_bytes_read=_opt_int(data.get("post_handshake_bytes_read")) or 0,
             post_handshake_bytes_written=_opt_int(data.get("post_handshake_bytes_written")) or 0,
             tcp_info=tcp_info,
+            recovery=recovery,
             timestamps=timestamps,
             transport=str(data.get("transport", "")),
             rustls_version=str(data.get("rustls_version", "")),
@@ -235,6 +241,25 @@ class CoreResult:
             pid=_opt_int(data.get("pid")) or 0,
             raw_json=raw,
         )
+
+    @property
+    def recovery_arm(self) -> str | None:
+        """The arm this process ran (``base`` | ``rto_low``), or ``None`` if it did not say."""
+        return _opt_str(self.recovery.get("arm"))
+
+    @property
+    def rto_min_us(self) -> int | None:
+        """``TCP_RTO_MIN_US`` as READ BACK off the socket the handshake ran on (not what was asked).
+
+        This — not ``requested_us`` — is what the dataset must record: the kernel rounds the
+        requested floor up to a whole jiffy, so the two can differ.
+        """
+        return _opt_int(self.recovery.get("applied_us"))
+
+    @property
+    def recovery_error(self) -> str | None:
+        """The ``setsockopt`` / ``getsockopt`` failure the arm hit, if any."""
+        return _opt_str(self.recovery.get("error"))
 
     @property
     def local_port(self) -> int | None:
@@ -350,10 +375,15 @@ class TrialRunner:
         sni: str = "pqbench.local",
         server_bind_port: int = 0,
         analyzer: PcapAnalyzer | None = None,
+        mtu: int | None = None,
         clock: Callable[[], float] = time.monotonic,
+        rto_min_us: int = DEFAULT_RTO_MIN_US,
     ) -> None:
         if timeout_s <= 0:
             raise ValueError("timeout_s must be > 0")
+        low, high = RTO_MIN_US_RANGE
+        if not low <= int(rto_min_us) <= high:
+            raise ValueError(f"rto_min_us must be within [{low}, {high}] us (got {rto_min_us})")
         self._runner = runner
         self._env = namespaces
         self._core = Path(core_binary)
@@ -363,8 +393,15 @@ class TrialRunner:
         self._interpreter = tuple(interpreter)
         self._sni = sni
         self._server_bind_port = int(server_bind_port)
-        self._analyzer = analyzer or PcapAnalyzer(namespaces.client_ip, namespaces.server_ip)
+        # The pcap guards (MTU_OVERSIZE: frame > mtu + 14; MSS_MISMATCH: SYN MSS != mtu - 40) are
+        # only correct for the MTU the veths actually carry, and the MTU is a sweep axis -- so the
+        # analyzer is told the link MTU rather than assuming Ethernet.  `mtu` wins, then the
+        # namespace's current MTU, then the default.
+        link_mtu = int(mtu) if mtu is not None else int(getattr(namespaces, "mtu", SUPPORTED_MTU))
+        self._analyzer = analyzer or PcapAnalyzer(namespaces.client_ip, namespaces.server_ip, mtu=link_mtu)
+        self._mtu = link_mtu
         self._clock = clock
+        self._rto_min_us = int(rto_min_us)
 
     # ------------------------------------------------------------ argv builders
 
@@ -372,6 +409,11 @@ class TrialRunner:
     def timeout_s(self) -> float:
         """Per-trial budget for the client run (also the core's ``--timeout-ms``)."""
         return self._timeout_s
+
+    @property
+    def rto_min_us(self) -> int:
+        """The ``--rto-min-us`` floor passed to both processes (only the ``rto_low`` arm uses it)."""
+        return self._rto_min_us
 
     @property
     def ready_timeout_s(self) -> float:
@@ -395,6 +437,12 @@ class TrialRunner:
             str(int(self._timeout_s * 1000)),
             "--sni",
             self._sni,
+            # Both peers must run the SAME arm: the server sends the certificate flight and the
+            # client waits for it, so a floor on only one side measures neither arm.
+            "--recovery-arm",
+            config.recovery_arm.value,
+            "--rto-min-us",
+            str(self._rto_min_us),
         ]
 
     def client_argv(self, config: TrialConfig, port: int) -> list[str]:
@@ -414,6 +462,10 @@ class TrialRunner:
             self._sni,
             "--timeout-ms",
             str(int(self._timeout_s * 1000)),
+            "--recovery-arm",
+            config.recovery_arm.value,
+            "--rto-min-us",
+            str(self._rto_min_us),
         ]
 
     def pcap_path(self, trial_index: int) -> Path:

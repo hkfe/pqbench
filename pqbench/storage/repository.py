@@ -101,6 +101,39 @@ class MetricRow(NamedTuple):
 Condition: TypeAlias = tuple[float, float, float, str, str, int]
 """``(latency_ms, loss_pct, jitter_ms, kex_group, cert_profile, chain_depth)``."""
 
+
+class ArmMetricRow(NamedTuple):
+    """One measured trial reduced to (recovery arm, network, certificate) plus the requested metrics.
+
+    The arm comparison deliberately does NOT reuse :class:`MetricRow` / ``ConditionKey``: the
+    arms experiment fixes the key exchange and the chain depth, so the only dimensions that vary
+    are the arm, the loss / RTT cell and the certificate profile.  Keeping a separate, narrower
+    row shape leaves the five SPEC figures byte-identical.
+    """
+
+    recovery_arm: str
+    latency_ms: float
+    loss_pct: float
+    cert_profile: str
+    values: dict[str, float | int | None]
+
+class BoundaryMetricRow(NamedTuple):
+    """One measured trial reduced to (MTU, kex config, network) plus the requested metrics.
+
+    The shape of the packet-boundary experiment, where the MTU is the primary variable: it moves
+    the one-segment threshold underneath a FIXED ClientHello, so the key exchange -- and therefore
+    the crypto -- is held constant while the segment count changes.  Deliberately NOT a
+    :class:`MetricRow` / ``ConditionKey``: ``ConditionKey`` has no MTU, and adding one would change
+    the shape every existing figure and CSV depends on.
+    """
+
+    mtu: int
+    kex_group: str
+    latency_ms: float
+    loss_pct: float
+    values: dict[str, float | int | None]
+
+
 RUN_STATUSES: Final[frozenset[str]] = frozenset({"running", "finished", "aborted"})
 """Every value the ``runs.status`` CHECK constraint admits (mirrors ``schema.sql``)."""
 
@@ -108,12 +141,20 @@ _FINAL_STATUSES: Final[frozenset[str]] = frozenset({"finished", "aborted"})
 """The statuses :meth:`ResultRepository.finish_run` may set; only :meth:`ResultRepository.reopen_run`
 returns a run to ``running`` (otherwise a row could carry ``finished_at`` while still ``running``)."""
 
-SCHEMA_VERSION: Final[int] = 2
+SCHEMA_VERSION: Final[int] = 3
 """Stamped into ``PRAGMA user_version`` by :meth:`ResultRepository.init_schema`.
 
 History: 1 = initial schema; 2 = ``profile_verifications.rtt_quantum_ms`` (the print resolution of
-ping's reply lines, without which the stored median/p95 cannot be read honestly -- see DESIGN §13).
-There is no migration: a v1 database must be regenerated.
+ping's reply lines, without which the stored median/p95 cannot be read honestly -- see DESIGN §13);
+3 = the comparative recovery arm.  v3 is a JUSTIFIED bump, not a convenience: ``trials.recovery_arm``
+joins the UNIQUE key, because the two arms are separate measurements of the same condition and each
+carries its own repetition indices -- without the key change the ``rto_low`` rows of a cell would
+collide with its ``base`` rows and the second arm could not be stored at all.  It also adds the
+per-trial evidence the comparison rests on (``client_/server_rto_min_us``: the floor READ BACK off
+each socket; ``*_tcpi_dsack_dups``: the spurious-retransmission safety signal; ``*_tcpi_rto_us``: the
+EFFECTIVE timeout each socket ended the handshake with, which is what proves the arm changed TCP's
+behaviour; ``*_tcpi_total_rto`` and ``*_tcpi_total_rto_time_ms``: the mechanism outcome).  There is no migration: a v1/v2 database
+must be regenerated, which is expected -- the arms experiment writes a new database.
 
 The column comparison in :meth:`ResultRepository.check_schema` is the primary compatibility
 guard: databases created before this stamp existed carry ``user_version`` 0, which is
@@ -144,6 +185,13 @@ METRIC_COLUMNS: Final[frozenset[str]] = frozenset({
     # kernel / netem counters
     "client_tcpi_total_retrans", "server_tcpi_total_retrans", "client_tcpi_snd_mss",
     "client_tcpi_snd_cwnd", "client_tcpi_rtt_us",
+    # recovery arm (schema v3): the floor read back off each socket, the spurious-retransmission
+    # safety signal, and the RTO mechanism outcome
+    "client_rto_min_us", "server_rto_min_us", "recovery_late_set",
+    "client_tcpi_rto_us", "server_tcpi_rto_us",
+    "client_tcpi_dsack_dups", "server_tcpi_dsack_dups",
+    "client_tcpi_total_rto", "server_tcpi_total_rto",
+    "client_tcpi_total_rto_time_ms", "server_tcpi_total_rto_time_ms",
     "netem_pkts_c2s", "netem_drops_c2s", "netem_pkts_s2c", "netem_drops_s2c",
     # bookkeeping
     "server_port", "client_port", "wall_clock_ns", "client_exit_code", "server_exit_code",
@@ -195,7 +243,7 @@ _SELECT_VERIFICATIONS: Final[str] = _select_sql("profile_verifications", _VERIFI
 
 _TRIAL_KEY_WHERE: Final[str] = (
     "run_id = ? AND profile_id = ? AND kex_group = ? AND cert_profile = ? "
-    "AND chain_depth = ? AND repetition_index = ?"
+    "AND chain_depth = ? AND recovery_arm = ? AND repetition_index = ?"
 )
 
 
@@ -666,23 +714,24 @@ class ResultRepository:
 
     def has_trial(self, run_id: int, key: TrialKey) -> bool:
         """Whether a trial with this key is stored for the run (success or failure alike)."""
-        profile_id, kex_group, cert_profile, chain_depth, repetition_index = key
+        profile_id, kex_group, cert_profile, chain_depth, recovery_arm, repetition_index = key
         row = self._query_one(
             f"SELECT 1 FROM trials WHERE {_TRIAL_KEY_WHERE} LIMIT 1",
-            (run_id, profile_id, str(kex_group), str(cert_profile), chain_depth, repetition_index),
+            (run_id, profile_id, str(kex_group), str(cert_profile), chain_depth,
+             str(recovery_arm), repetition_index),
         )
         return row is not None
 
     def completed_trial_keys(self, run_id: int) -> set[TrialKey]:
         """Keys of every stored trial of the run. Failures count as completed (they are data)."""
         rows = self._query(
-            "SELECT profile_id, kex_group, cert_profile, chain_depth, repetition_index "
+            "SELECT profile_id, kex_group, cert_profile, chain_depth, recovery_arm, repetition_index "
             "FROM trials WHERE run_id = ?",
             (run_id,),
         )
         return {
             (str(r["profile_id"]), str(r["kex_group"]), str(r["cert_profile"]),
-             int(r["chain_depth"]), int(r["repetition_index"]))
+             int(r["chain_depth"]), str(r["recovery_arm"]), int(r["repetition_index"]))
             for r in rows
         }
 
@@ -915,6 +964,70 @@ class ResultRepository:
             for r in rows
         ]
 
+    def fetch_arm_rows(self, run_id: int, metrics: Sequence[str]) -> list[ArmMetricRow]:
+        """Per-trial rows keyed by RECOVERY ARM, excluding warm-ups and failures.
+
+        The arm split of :meth:`fetch_metric_rows`: each row is
+        ``(recovery_arm, latency_ms, loss_pct, cert_profile, {metric: value | None})``.
+        ``metrics`` must be a subset of :data:`METRIC_COLUMNS` (``ValueError`` otherwise).
+        """
+        selected = self.validate_metrics(metrics)
+        extra = "".join(f", {m}" for m in selected)
+        sql = (
+            "SELECT recovery_arm, latency_ms, loss_pct, cert_profile" + extra +
+            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1 ORDER BY trial_id"
+        )
+        rows = self._query(sql, (run_id,))
+        return [
+            ArmMetricRow(
+                recovery_arm=str(r["recovery_arm"]),
+                latency_ms=float(r["latency_ms"]),
+                loss_pct=float(r["loss_pct"]),
+                cert_profile=str(r["cert_profile"]),
+                values={m: r[m] for m in selected},
+            )
+            for r in rows
+        ]
+
+    def fetch_boundary_rows(self, run_id: int, metrics: Sequence[str]) -> list[BoundaryMetricRow]:
+        """Per-trial rows keyed by MTU and kex config, excluding warm-ups and failures.
+
+        The packet-boundary split of :meth:`fetch_metric_rows`: each row is
+        ``(mtu, kex_group, latency_ms, loss_pct, {metric: value | None})``.  ``metrics`` must be a
+        subset of :data:`METRIC_COLUMNS` (``ValueError`` otherwise).
+        """
+        selected = self.validate_metrics(metrics)
+        extra = "".join(f", {m}" for m in selected)
+        sql = (
+            "SELECT mtu, kex_group, latency_ms, loss_pct" + extra +
+            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1 ORDER BY trial_id"
+        )
+        rows = self._query(sql, (run_id,))
+        return [
+            BoundaryMetricRow(
+                mtu=int(r["mtu"]),
+                kex_group=str(r["kex_group"]),
+                latency_ms=float(r["latency_ms"]),
+                loss_pct=float(r["loss_pct"]),
+                values={m: r[m] for m in selected},
+            )
+            for r in rows
+        ]
+
+    def mtus(self, run_id: int) -> list[int]:
+        """Distinct ``trials.mtu`` values of a run, ascending (the MTU axis actually executed)."""
+        rows = self._query("SELECT DISTINCT mtu FROM trials WHERE run_id = ? ORDER BY mtu", (run_id,))
+        return [int(r["mtu"]) for r in rows]
+
+    def recovery_arms(self, run_id: int) -> list[str]:
+        """Distinct ``trials.recovery_arm`` values of a run, control first, then sorted."""
+        rows = self._query(
+            "SELECT DISTINCT recovery_arm FROM trials WHERE run_id = ? ORDER BY recovery_arm",
+            (run_id,),
+        )
+        arms = [str(r["recovery_arm"]) for r in rows]
+        return sorted(arms, key=lambda a: (a != "base", a))
+
     def conditions(self, run_id: int) -> list[Condition]:
         """Distinct ``(latency_ms, loss_pct, jitter_ms, kex_group, cert_profile, chain_depth)`` of a run, sorted.
 
@@ -937,6 +1050,8 @@ __all__ = [
     "METRIC_COLUMNS",
     "RUN_STATUSES",
     "SCHEMA_VERSION",
+    "ArmMetricRow",
+    "BoundaryMetricRow",
     "Condition",
     "DatabaseBusyError",
     "DatabaseMissingError",

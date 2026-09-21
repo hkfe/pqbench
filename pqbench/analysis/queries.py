@@ -18,6 +18,7 @@ that and additionally requires ``capture_ok = 1`` for pcap-derived metrics.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -25,6 +26,9 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
 import numpy as np
+
+from pqbench.codenames import ordered_configs
+from pqbench.profiles import effective_mss, segments_for
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, keeps this module importable standalone
     from pqbench.storage.repository import ResultRepository
@@ -488,6 +492,352 @@ class ConditionQueries:
         return MetricSamples(metric, unit, groups)
 
 
+# ------------------------------------------------------------------ recovery-arm comparison
+
+
+CONTROL_ARM: Final[str] = "base"
+"""The control arm's name (``trials.recovery_arm``); it sorts first everywhere."""
+
+#: The per-trial columns the arm comparison reads: the client-side handshake duration, the floor
+#: read back off each socket, the RTO mechanism counters and the spurious-retransmission signal.
+ARM_METRICS: Final[tuple[str, ...]] = (
+    "handshake_ns",
+    "client_rto_min_us",
+    "server_rto_min_us",
+    "client_tcpi_rto_us",
+    "server_tcpi_rto_us",
+    "client_tcpi_total_retrans",
+    "server_tcpi_total_retrans",
+    "client_tcpi_total_rto",
+    "server_tcpi_total_rto",
+    "client_tcpi_total_rto_time_ms",
+    "server_tcpi_total_rto_time_ms",
+    "client_tcpi_dsack_dups",
+    "server_tcpi_dsack_dups",
+)
+
+#: ``{name: (column, ...)}`` -- an incidence is counted when ANY of the columns is > 0 on a trial.
+#: ``retransmitted`` is the run-#1 headline quantity; ``spurious`` is the safety check that decides
+#: whether a lower floor is an improvement or merely a different failure mode.
+ARM_INCIDENCE_COLUMNS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+    {
+        "retransmitted": ("client_tcpi_total_retrans", "server_tcpi_total_retrans"),
+        "rto_fired": ("client_tcpi_total_rto", "server_tcpi_total_rto"),
+        "spurious": ("client_tcpi_dsack_dups", "server_tcpi_dsack_dups"),
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ArmKey:
+    """One cell of the arm comparison: recovery arm x network x certificate profile.
+
+    Deliberately NOT a :class:`ConditionKey`: the arms sweep fixes the key exchange and the chain
+    depth, so adding the arm to ``ConditionKey`` would change the shape every existing figure and
+    CSV depends on for no gain.
+    """
+
+    recovery_arm: str
+    latency_ms: float
+    loss_pct: float
+    cert_profile: str
+
+    def label(self) -> str:
+        """``"20ms/1% mldsa44 rto_low"`` -- the cell, the certificate and the arm."""
+        return f"{self.latency_ms:g}ms/{self.loss_pct:g}% {self.cert_profile} {self.recovery_arm}"
+
+    def sort_key(self) -> tuple[float, float, str, int, str]:
+        """Network, certificate, then arm with the control first."""
+        return (
+            self.latency_ms,
+            self.loss_pct,
+            self.cert_profile,
+            0 if self.recovery_arm == CONTROL_ARM else 1,
+            self.recovery_arm,
+        )
+
+    def paired_with(self, recovery_arm: str) -> ArmKey:
+        """The same cell in another arm (how a pair of arms is compared)."""
+        return dataclasses.replace(self, recovery_arm=recovery_arm)
+
+
+@dataclass(frozen=True, slots=True)
+class Incidence:
+    """How often something happened in one cell: ``hits`` of ``n`` trials."""
+
+    n: int
+    hits: int
+
+    @property
+    def fraction(self) -> float:
+        """``hits / n``, or NaN for an empty cell (never a silent 0)."""
+        return math.nan if self.n == 0 else self.hits / self.n
+
+    @property
+    def percent(self) -> float:
+        """:attr:`fraction` in percent."""
+        return self.fraction * 100.0
+
+
+class ArmQueries:
+    """Split one run by ``trials.recovery_arm``: percentiles, incidences and the applied floors.
+
+    Reads through ``fetch_arm_rows``; a source without that method (an older repository or a test
+    stand-in) yields empty results rather than raising, so a figure over a single-arm run simply
+    says it has no data.
+    """
+
+    def __init__(self, repository: ResultRepository | Any) -> None:
+        self._repository = repository
+
+    @property
+    def available(self) -> bool:
+        """Whether the underlying source can serve arm-split rows at all."""
+        return callable(getattr(self._repository, "fetch_arm_rows", None))
+
+    def rows(self, run_id: int, metrics: Sequence[str] = ARM_METRICS) -> list[Any]:
+        """The arm-split rows of the run (``[]`` when the source cannot serve them)."""
+        fetch = getattr(self._repository, "fetch_arm_rows", None)
+        return [] if fetch is None else list(fetch(run_id, list(metrics)))
+
+    def arms(self, run_id: int) -> list[str]:
+        """Arms present in the run, control first (from the rows, so it never over-reports)."""
+        seen = {str(row[0]) for row in self.rows(run_id, ["handshake_ns"])}
+        return sorted(seen, key=lambda a: (a != CONTROL_ARM, a))
+
+    def samples(self, run_id: int, metric: str = "handshake_ns") -> dict[ArmKey, np.ndarray]:
+        """Per-cell samples of one metric (``*_ns`` converted to float ms), cells sorted."""
+        _, scale = _output_name_and_scale(metric)
+        buckets: dict[ArmKey, list[float]] = {}
+        for row in self.rows(run_id, [metric]):
+            key = _arm_key(row)
+            value = _scaled(row[4].get(metric), scale)
+            if value is None or not math.isfinite(value):
+                continue
+            buckets.setdefault(key, []).append(value)
+        return {k: np.asarray(buckets[k], dtype=np.float64) for k in sorted(buckets, key=ArmKey.sort_key)}
+
+    def table(self, run_id: int, metric: str = "handshake_ns") -> dict[ArmKey, Summary]:
+        """Percentile summary of one metric per cell."""
+        return {key: summarize(sample) for key, sample in self.samples(run_id, metric).items()}
+
+    def incidence(self, run_id: int, kind: str = "retransmitted") -> dict[ArmKey, Incidence]:
+        """Per cell: how many trials had a non-zero counter of ``kind`` (see :data:`ARM_INCIDENCE_COLUMNS`).
+
+        A trial counts as a hit when EITHER peer's counter is > 0.  Trials where every requested
+        counter is NULL are excluded from ``n``: an unmeasured trial is not evidence of absence.
+        """
+        if kind not in ARM_INCIDENCE_COLUMNS:
+            raise ValueError(f"unknown incidence {kind!r}; expected one of {sorted(ARM_INCIDENCE_COLUMNS)}")
+        columns = ARM_INCIDENCE_COLUMNS[kind]
+        counts: dict[ArmKey, list[int]] = {}
+        for row in self.rows(run_id, columns):
+            present = [row[4].get(column) for column in columns]
+            if all(value is None for value in present):
+                continue
+            hit = any(value is not None and float(value) > 0 for value in present)
+            bucket = counts.setdefault(_arm_key(row), [0, 0])
+            bucket[0] += 1
+            bucket[1] += int(hit)
+        return {
+            key: Incidence(n=counts[key][0], hits=counts[key][1])
+            for key in sorted(counts, key=ArmKey.sort_key)
+        }
+
+    def applied_floors_us(self, run_id: int) -> dict[str, set[int]]:
+        """``{arm: {every TCP_RTO_MIN_US value read back off a socket in that arm}}``.
+
+        The dataset's own proof that the arm did what it says: the control must show only the
+        kernel default and ``rto_low`` only the configured floor.  More than one value in an arm
+        says the run is not what its configuration claims.
+        """
+        floors: dict[str, set[int]] = {}
+        for row in self.rows(run_id, ["client_rto_min_us", "server_rto_min_us"]):
+            bucket = floors.setdefault(str(row[0]), set())
+            for column in ("client_rto_min_us", "server_rto_min_us"):
+                value = row[4].get(column)
+                if value is not None:
+                    bucket.add(int(value))
+        return floors
+
+
+# ------------------------------------------------------------ packet-boundary comparison
+
+
+#: The per-trial columns the boundary comparison reads.  Everything needed to check the mechanism
+#: end to end is already stored: the ClientHello size, the MSS the sender actually used, how many
+#: client-to-server data segments the handshake took, whether anything was retransmitted, and
+#: whether recovery was timer-driven (``*_total_rto``) or fast/SACK (retransmits without an RTO).
+BOUNDARY_METRICS: Final[tuple[str, ...]] = (
+    "client_hello_bytes",
+    "client_tcpi_snd_mss",
+    "syn_mss",
+    "data_packet_count_c2s",
+    "packet_count_c2s",
+    "retransmit_count",
+    "handshake_ns",
+    "client_tcpi_total_retrans",
+    "server_tcpi_total_retrans",
+    "client_tcpi_total_rto",
+    "server_tcpi_total_rto",
+    "capture_ok",
+)
+
+#: ``{name: (column, ...)}`` -- an incidence is counted when ANY column is > 0 on the trial.
+#: ``retransmitted`` is the headline; ``rto_fired`` is the same quantity restricted to
+#: TIMER-driven recovery, which is what the ClientHello hypothesis is actually about.
+BOUNDARY_INCIDENCE_COLUMNS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+    {
+        "retransmitted": ("client_tcpi_total_retrans", "server_tcpi_total_retrans"),
+        "rto_fired": ("client_tcpi_total_rto", "server_tcpi_total_rto"),
+        "pcap_retransmit": ("retransmit_count",),
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class BoundaryKey:
+    """One cell of the boundary comparison: MTU x key exchange x network.
+
+    The MTU is first because it is the swept variable: the same ClientHello is measured on either
+    side of the one-segment threshold, so the key exchange (and therefore the crypto) is a control
+    rather than a confound.
+    """
+
+    mtu: int
+    kex_group: str
+    latency_ms: float
+    loss_pct: float
+
+    def label(self) -> str:
+        """``"mtu1400 hybrid 20ms/1%"`` -- the link, the key exchange and the network cell."""
+        return f"mtu{self.mtu} {self.kex_group} {self.latency_ms:g}ms/{self.loss_pct:g}%"
+
+    def sort_key(self) -> tuple[int, int, str, float, float]:
+        """MTU descending (1500 first, the unsplit control), then config slot order, then network."""
+        order = ordered_configs()
+        slot = order.index(self.kex_group) if self.kex_group in order else len(order)
+        return (-self.mtu, slot, self.kex_group, self.latency_ms, self.loss_pct)
+
+
+class BoundaryQueries:
+    """Split one run by MTU and key exchange: sizes, segment counts and recovery incidences.
+
+    Reads through ``fetch_boundary_rows``; a source without that method (an older repository or a
+    test stand-in) yields empty results rather than raising, so an analysis over a single-MTU run
+    simply says it has no data.
+    """
+
+    def __init__(self, repository: ResultRepository | Any) -> None:
+        self._repository = repository
+
+    @property
+    def available(self) -> bool:
+        """Whether the underlying source can serve MTU-split rows at all."""
+        return callable(getattr(self._repository, "fetch_boundary_rows", None))
+
+    def rows(self, run_id: int, metrics: Sequence[str] = BOUNDARY_METRICS) -> list[Any]:
+        """The MTU-split rows of the run (``[]`` when the source cannot serve them)."""
+        fetch = getattr(self._repository, "fetch_boundary_rows", None)
+        return [] if fetch is None else list(fetch(run_id, list(metrics)))
+
+    def mtus(self, run_id: int) -> list[int]:
+        """MTUs present in the run, descending (1500 -- the unsplit control -- first)."""
+        return sorted({int(row[0]) for row in self.rows(run_id, ["client_hello_bytes"])}, reverse=True)
+
+    def samples(self, run_id: int, metric: str = "data_packet_count_c2s") -> dict[BoundaryKey, np.ndarray]:
+        """Per-cell samples of one metric (``*_ns`` converted to float ms), cells sorted."""
+        _, scale = _output_name_and_scale(metric)
+        buckets: dict[BoundaryKey, list[float]] = {}
+        for row in self.rows(run_id, [metric]):
+            value = _scaled(row[4].get(metric), scale)
+            if value is None or not math.isfinite(value):
+                continue
+            buckets.setdefault(_boundary_key(row), []).append(value)
+        return {k: np.asarray(buckets[k], dtype=np.float64) for k in sorted(buckets, key=BoundaryKey.sort_key)}
+
+    def table(self, run_id: int, metric: str = "data_packet_count_c2s") -> dict[BoundaryKey, Summary]:
+        """Percentile summary of one metric per cell."""
+        return {key: summarize(sample) for key, sample in self.samples(run_id, metric).items()}
+
+    def incidence(self, run_id: int, kind: str = "retransmitted") -> dict[BoundaryKey, Incidence]:
+        """Per cell: how many trials had a non-zero counter of ``kind``.
+
+        A trial counts as a hit when EITHER peer's counter is > 0.  Trials where every requested
+        counter is NULL are excluded from ``n``: an unmeasured trial is not evidence of absence.
+        """
+        if kind not in BOUNDARY_INCIDENCE_COLUMNS:
+            raise ValueError(f"unknown incidence {kind!r}; expected one of {sorted(BOUNDARY_INCIDENCE_COLUMNS)}")
+        columns = BOUNDARY_INCIDENCE_COLUMNS[kind]
+        counts: dict[BoundaryKey, list[int]] = {}
+        for row in self.rows(run_id, columns):
+            present = [row[4].get(column) for column in columns]
+            if all(value is None for value in present):
+                continue
+            hit = any(value is not None and float(value) > 0 for value in present)
+            bucket = counts.setdefault(_boundary_key(row), [0, 0])
+            bucket[0] += 1
+            bucket[1] += int(hit)
+        return {key: Incidence(n=counts[key][0], hits=counts[key][1]) for key in sorted(counts, key=BoundaryKey.sort_key)}
+
+    def timer_driven(self, run_id: int) -> dict[BoundaryKey, Incidence]:
+        """Per cell: of the trials that retransmitted AT ALL, how many had an RTO fire.
+
+        This is the hypothesis's actual claim.  Fast retransmit needs three duplicate ACKs, which
+        needs data after the gap; a one- or two-segment ClientHello cannot produce them, so its
+        recovery must fall to the timer.  ``n`` counts only trials that retransmitted, so a cell
+        with no loss is empty (NaN) rather than a misleading 0.
+        """
+        retrans = BOUNDARY_INCIDENCE_COLUMNS["retransmitted"]
+        rto = BOUNDARY_INCIDENCE_COLUMNS["rto_fired"]
+        counts: dict[BoundaryKey, list[int]] = {}
+        for row in self.rows(run_id, (*retrans, *rto)):
+            present = [row[4].get(c) for c in (*retrans, *rto)]
+            if all(v is None for v in present):
+                continue
+            had_retrans = any(row[4].get(c) is not None and float(row[4][c]) > 0 for c in retrans)
+            if not had_retrans:
+                continue
+            had_rto = any(row[4].get(c) is not None and float(row[4][c]) > 0 for c in rto)
+            bucket = counts.setdefault(_boundary_key(row), [0, 0])
+            bucket[0] += 1
+            bucket[1] += int(had_rto)
+        return {key: Incidence(n=counts[key][0], hits=counts[key][1]) for key in sorted(counts, key=BoundaryKey.sort_key)}
+
+    def client_hello_segments(self, run_id: int) -> dict[BoundaryKey, dict[str, float]]:
+        """Per cell: the measured ClientHello size, the MSS in force, and the predicted segments.
+
+        ``segments_measured`` is the p50 ``data_packet_count_c2s`` from the pcap (what the wire
+        did); ``segments_predicted`` is ``ceil(client_hello_bytes / effective_mss(mtu))`` (what the
+        arithmetic says).  The two disagreeing is the signal that the emulation is not doing what
+        the configuration claims.
+        """
+        out: dict[BoundaryKey, dict[str, float]] = {}
+        sizes = self.table(run_id, "client_hello_bytes")
+        mss = self.table(run_id, "client_tcpi_snd_mss")
+        segments = self.table(run_id, "data_packet_count_c2s")
+        for key in sorted(sizes, key=BoundaryKey.sort_key):
+            hello = sizes[key].p50
+            out[key] = {
+                "client_hello_bytes": hello,
+                "snd_mss": mss[key].p50 if key in mss else math.nan,
+                "effective_mss": float(effective_mss(key.mtu)),
+                "segments_predicted": float(segments_for(round(hello), key.mtu)) if math.isfinite(hello) else math.nan,
+                "segments_measured": segments[key].p50 if key in segments else math.nan,
+            }
+        return out
+
+
+def _boundary_key(row: Any) -> BoundaryKey:
+    """``(mtu, kex_group, latency_ms, loss_pct, values)`` -> :class:`BoundaryKey`."""
+    return BoundaryKey(int(row[0]), str(row[1]), float(row[2]), float(row[3]))
+
+
+def _arm_key(row: Any) -> ArmKey:
+    """``(recovery_arm, latency_ms, loss_pct, cert_profile, values)`` -> :class:`ArmKey`."""
+    return ArmKey(str(row[0]), float(row[1]), float(row[2]), str(row[3]))
+
+
 def adapt_row(raw: Any) -> tuple[ConditionKey, Mapping[str, Any]]:
     """Normalise one ``fetch_metric_rows`` row into ``(ConditionKey, {metric: value})``.
 
@@ -562,7 +912,13 @@ def _equal(a: Any, b: Any) -> bool:
 
 
 __all__ = [
+    "ARM_INCIDENCE_COLUMNS",
+    "ARM_METRICS",
     "BYTES_TOTAL_METRIC",
+    "CONTROL_ARM",
+    "ArmKey",
+    "ArmQueries",
+    "Incidence",
     "CAPTURE_OK_COLUMN",
     "CELL_FIELDS",
     "CONDITION_FIELDS",

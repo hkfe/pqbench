@@ -1693,3 +1693,92 @@ def test_measure_loss_records_the_resolution_too() -> None:
     runner.expect(argv, FakeResponse(stdout=PING_200MS_REAL_SHAPE))
     m = make_verifier(runner).measure_loss()
     assert m.quantum_ms == 1.0 and m.order_statistics_consistent and m.loss_pct == 0.0
+
+
+# --------------------------------------------------------------------------------------
+# set_mtu: the MTU is a sweep axis (the packet-boundary experiment)
+# --------------------------------------------------------------------------------------
+
+
+def _script_mtu_change(runner: FakeRunner, before: int, after: int) -> None:
+    """Read-backs that report ``before`` once per device, then ``after`` for the rest of the test."""
+    for ns, dev, mac in (("ns_client", "veth-c", CLIENT_MAC), ("ns_server", "veth-s", SERVER_MAC)):
+        runner.expect(
+            NetnsCommands.link_show_json(ns, dev),
+            FakeResponse(stdout=link_json(dev, mac, mtu=before)),
+            times=1,
+        )
+    for ns, dev, mac in (("ns_client", "veth-c", CLIENT_MAC), ("ns_server", "veth-s", SERVER_MAC)):
+        runner.expect(NetnsCommands.link_show_json(ns, dev), FakeResponse(stdout=link_json(dev, mac, mtu=after)))
+    script_healthy_namespace(runner)
+
+
+def test_set_mtu_changes_both_ends_and_verifies_the_read_back() -> None:
+    """A block boundary is also an MTU boundary; a wrong MTU silently applied invalidates the block."""
+    runner = FakeRunner()
+    _script_mtu_change(runner, 1500, 1400)
+    with make_manager(runner) as ns:
+        assert ns.mtu == 1500
+        before = len(runner.calls)
+        assert ns.set_mtu(1400) == 1400
+        issued = [c for c in runner.calls[before:] if "mtu" in c and c[:2] == ("ip", "-n")]
+        assert issued == [
+            ("ip", "-n", "ns_client", "link", "set", "dev", "veth-c", "mtu", "1400"),
+            ("ip", "-n", "ns_server", "link", "set", "dev", "veth-s", "mtu", "1400"),
+        ], "both ends, or the two directions disagree about the MSS"
+        assert ns.mtu == 1400 and ns.spec.mtu == 1400
+        # the read-back went through verify(), so the new MTU was confirmed off the devices
+        assert ("ip", "-n", "ns_client", "-j", "link", "show", "dev", "veth-c") in runner.calls[before:]
+
+
+def test_set_mtu_reverifies_even_when_the_mtu_does_not_change() -> None:
+    runner = FakeRunner()
+    script_healthy_namespace(runner)
+    with make_manager(runner) as ns:
+        before = len(runner.calls)
+        assert ns.set_mtu(1500) == 1500
+        after = runner.calls[before:]
+        assert not [c for c in after if "mtu" in c and c[:2] == ("ip", "-n")], "no-op must not rewrite the MTU"
+        assert ("ip", "-n", "ns_server", "-j", "link", "show", "dev", "veth-s") in after, "but it must re-verify"
+
+
+def test_set_mtu_raises_when_the_device_reports_a_different_mtu() -> None:
+    """The failure mode this guard exists for: the write is accepted but the device keeps the old MTU."""
+    runner = FakeRunner()
+    _script_mtu_change(runner, 1500, 1500)  # the change never takes
+    with make_manager(runner) as ns:
+        with pytest.raises(NetnsError, match="mtu 1500 != 1400"):
+            ns.set_mtu(1400)
+
+
+@pytest.mark.parametrize("mtu", [1279, 1501, 0, -1, 9000])
+def test_set_mtu_rejects_anything_outside_the_supported_range(mtu: int) -> None:
+    runner = FakeRunner()
+    script_healthy_namespace(runner)
+    with make_manager(runner) as ns:
+        with pytest.raises(NetnsError, match=r"\[1280, 1500\]"):
+            ns.set_mtu(mtu)
+
+
+def test_set_mtu_outside_the_namespace_context_is_an_error() -> None:
+    runner = FakeRunner()
+    script_healthy_namespace(runner)
+    manager = make_manager(runner)
+    with pytest.raises(NetnsError, match="entered NamespaceManager"):
+        manager.set_mtu(1400)
+
+
+@pytest.mark.parametrize("mtu", [1280, 1360, 1400, 1450, 1500])
+def test_manager_accepts_every_mtu_on_the_axis_at_construction(mtu: int) -> None:
+    runner = FakeRunner()
+    _script_mtu_change(runner, mtu, mtu)
+    with make_manager(runner, mtu=mtu) as ns:
+        assert ns.mtu == mtu and ns.spec.mtu == mtu
+    create = runner.assert_called(["ip", "link", "add"])
+    assert create.count(str(mtu)) == 2, "the MTU is passed for BOTH ends at creation"
+
+
+@pytest.mark.parametrize("mtu", [1279, 1501, 9000])
+def test_manager_rejects_an_out_of_range_mtu_at_construction(mtu: int) -> None:
+    with pytest.raises(NetnsError, match=r"\[1280, 1500\]"):
+        make_manager(FakeRunner(), mtu=mtu)

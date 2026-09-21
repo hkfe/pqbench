@@ -1,0 +1,147 @@
+# pqbench "cliff" grid -- the PACKET-BOUNDARY experiment.
+#
+# ---------------------------------------------------------------------------------------------
+# THE HYPOTHESIS
+# ---------------------------------------------------------------------------------------------
+# The ClientHello is the only flight in a TLS 1.3 handshake where EVERY packet loss costs a
+# retransmission TIMEOUT.  Fast retransmit needs three duplicate ACKs; three duplicate ACKs need
+# data arriving after the gap; a one- or two-segment ClientHello can never produce that, so its
+# recovery always falls to the timer (RTO_min, 200 ms on this kernel).  Post-quantum key shares
+# inflate the ClientHello, and once it crosses one MSS it occupies TWO segments -- doubling the
+# exposure to that worst-case recovery path.
+#
+# ---------------------------------------------------------------------------------------------
+# WHY THE MTU IS THE VARIABLE AND NOT THE KEY EXCHANGE
+# ---------------------------------------------------------------------------------------------
+# Comparing a bigger key exchange against a smaller one (ML-KEM-1024 vs ML-KEM-768) confounds
+# "bigger ClientHello" with "different parameter set": different key-generation cost, different
+# encapsulation cost, different server flight.  Sweeping the MTU instead moves the one-segment
+# THRESHOLD underneath a FIXED ClientHello.  The crypto is then held perfectly constant -- the same
+# binary, the same group, the same key share, byte for byte -- and the only thing that changes is
+# how many segments the link cuts it into.  Any effect is therefore attributable to the packet
+# boundary and to nothing else.
+#
+# It is also deployment-realistic rather than a laboratory curiosity: WireGuard/IPsec paths run
+# ~1400, PPPoE 1492, the IPv6 minimum link MTU is 1280, and plenty of mobile paths sit below 1500.
+#
+# The certificate is FIXED to ecdsa_p256 at chain depth 1 for the same reason: holding the
+# signature constant keeps the server flight small and identical across every cell, so the
+# client-to-server segment count is the only thing varying.
+#
+# ---------------------------------------------------------------------------------------------
+# MEASURED SIZES ON THIS MACHINE (from the binary, not from arithmetic)
+# ---------------------------------------------------------------------------------------------
+#   Sparrow  classical  X25519          220 B
+#   Falcon   pq_only    MLKEM768       1372 B
+#   Osprey   hybrid     X25519MLKEM768 1404 B
+#   (Condor  pq_only_1024 MLKEM1024    1756 B -- already two segments at MTU 1500; not in this
+#    grid, because it is the confounded comparison this experiment exists to avoid.)
+#
+# Effective MSS = MTU - 52 (20 IPv4 + 20 TCP + 12 RFC 7323 timestamp).  The table below is MEASURED,
+# not predicted: taken from real handshakes in an unprivileged network namespace with the same
+# segmentation pinning the sweep applies (tcp_min_tso_segs=1 + gso_max_segs=1 + tso/gso off), with
+# the segment sizes read off the capture.  `client_tcpi_snd_mss` came back as exactly MTU - 52 and
+# the SYN's advertised MSS as exactly MTU - 40 in all 20 cells.
+#
+#   MTU   MSS    Sparrow(220)  Falcon(1372)      Osprey(1404)
+#   1500  1448   1  [220]      1  [1372]         1  [1404]        <- control: nothing splits
+#   1450  1398   1  [220]      1  [1372]         2  [1398, 6]     <- OSPREY CROSSES HERE
+#   1400  1348   1  [220]      2  [1348, 24]     2  [1348, 56]    <- FALCON CROSSES HERE
+#   1360  1308   1  [220]      2  [1308, 64]     2  [1308, 96]
+#   1280  1228   1  [220]      2  [1228, 144]    2  [1228, 176]   <- IPv6 floor; Sparrow STILL 1
+#
+# (Condor / pq_only_1024, 1756 B, measured 2 [1448, 308] at MTU 1500 -- it is already split before
+# the sweep starts, which is why it belongs to a different experiment.)
+#
+# NOTE the shape of the split: Osprey at MTU 1450 is 1398 + SIX bytes.  The hypothesis does not need
+# the second segment to be large -- it needs it to EXIST, because the retransmission timer is what
+# recovers it either way.
+#
+# Sparrow is the NEGATIVE CONTROL: 220 B cannot split at any MTU this grid tests, so whatever the
+# MTU does to Sparrow is the harness's own MTU sensitivity and must be subtracted from the rest.
+#
+# ---------------------------------------------------------------------------------------------
+# WHAT CONFIRMS IT / WHAT REFUTES IT
+# ---------------------------------------------------------------------------------------------
+# CONFIRMED if, holding loss fixed and comparing a config against ITSELF across the crossing:
+#   * `data_packet_count_c2s` steps up by exactly one at the predicted MTU (and `client_hello_bytes`
+#     and `client_tcpi_snd_mss` confirm the size and the MSS that produced it), AND
+#   * the fraction of handshakes that retransmit rises materially at that same MTU, AND
+#   * recovery stays overwhelmingly TIMER-driven (`client_tcpi_total_rto` > 0 on nearly every
+#     retransmitting trial; fast retransmit essentially absent), AND
+#   * Sparrow shows no such step at any MTU.
+#
+# REFUTED if any of:
+#   * the segment count steps but the retransmission fraction does not follow;
+#   * Sparrow moves as much as the post-quantum configs (then the effect is the MTU change itself,
+#     or an emulation artefact, not the ClientHello);
+#   * a material share of retransmitting trials recover by FAST retransmit rather than by timer
+#     (then the "no duplicate ACKs are possible" premise is wrong on this stack);
+#   * the step appears at an MTU other than the predicted crossing (then the real MSS is not
+#     MTU - 52 and the arithmetic above needs redoing before anything is concluded).
+#
+# Query it with pqbench.analysis.queries.BoundaryQueries: `client_hello_segments()` for the sizes,
+# the MSS and predicted-vs-measured segments; `incidence("retransmitted")` for the loss cost; and
+# `timer_driven()` for the timer-vs-fast-retransmit split, per (MTU, kex, network) cell.
+
+# --------------------------------------------------------------------------------------------
+# THE GRID
+# --------------------------------------------------------------------------------------------
+
+# The PRIMARY VARIABLE.  Each MTU gets its own profile_id, hence its own profile block, its own
+# netem setup, its own per-block RTT verification and its own MTU read-back check on both veth
+# ends before any trial of the block runs.
+mtus: [1500, 1450, 1400, 1360, 1280]
+
+# Target ROUND-TRIP time per profile, in ms (netem installs latency_ms/2 on EACH veth egress).
+# Only TWO points, deliberately: the hypothesis is about packet boundaries and loss recovery, not
+# about latency, and every extra latency point multiplies the whole grid.  20 ms is the
+# deployment-realistic regional RTT and keeps each trial cheap.  100 ms is the guard: it brings the
+# RTT within one factor of RTO_min (200 ms) instead of ten, so if the effect were really a latency
+# artefact rather than a boundary effect, the two points would disagree.
+latencies_ms: [20, 100]
+
+# No jitter: it would blur the retransmission classification this experiment reads.
+jitter_ms: [0]
+
+# PER-DIRECTION loss.  0 is the CONTROL -- without it there is no baseline for "how often does a
+# handshake retransmit when nothing is dropped", and the segment-count step would have nothing to
+# be compared against.
+losses_pct: [0, 0.5, 1, 2, 5]
+
+bandwidth_mbit: null
+
+# All three EXISTING key exchanges, so the crypto is unchanged from run #1 and Sparrow can serve as
+# the negative control.  pq_only_1024 (Condor) is deliberately ABSENT: it would reintroduce the
+# algorithm confound this design removes.
+kex_configs: [classical, hybrid, pq_only]
+
+# FIXED certificate: the signature must not vary, or the server flight varies with it and the
+# client-to-server segment count is no longer the only independent variable.
+cert_profiles: [ecdsa_p256]
+chain_depths: [1]
+
+# 150 cells (5 MTU x 2 latency x 5 loss x 3 kex); 30 handshakes each, 5 of them discarded warm-ups,
+# so 25 MEASURED trials per cell = 3750 measured of 4500 total.  Sized by the cap, not by taste:
+# run #1 measured 15,000 trials in 182 min (~82 trials/min) on this machine, so 4500 trials is
+# ~55 min, and `--dry-run` puts the pessimistic high bound at 84 min -- both under the 90-minute
+# budget.  25 measured trials resolves a retransmission fraction to roughly +-10 pp, which is
+# enough to see a DOUBLING of the exposed segment count but nowhere near enough for a few-pp
+# claim: read the MTU step, not the decimals.  The unit of evidence here is the step, and the
+# per-trial segment count (`data_packet_count_c2s`) is deterministic, not statistical.
+repetitions: 30
+warmup: 5
+
+# The packet-level evidence IS the experiment: `data_packet_count_c2s` (how many segments the
+# ClientHello really became) and `retransmit_count` both come from the pcap.
+pcap: true
+# Per-packet rows are not needed: every column this hypothesis reads is a per-trial column.
+capture_packets: false
+
+rtt_tolerance: {abs_ms: 2.0, rel: 0.10}
+trial_timeout_s: 20
+# netem's own drop counters cross-checked per block; the MTU changes between blocks, so the
+# evidence that the emulation still behaves after each change is worth the ~12 s per lossy block.
+loss_probe: true
+
+notes: "cliff: MTU sweep 1500-1280 with fixed ecdsa_p256/depth1 -- isolates the ClientHello packet boundary from the key-exchange algorithm"

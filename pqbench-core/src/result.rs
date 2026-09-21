@@ -3,6 +3,7 @@
 
 use crate::config::KeyExchangeConfig;
 use crate::error::PqbenchError;
+use crate::rto::RecoveryInfo;
 use crate::tcpinfo::TcpInfoSummary;
 
 /// Version strings baked in by `build.rs` from `Cargo.lock`.
@@ -14,7 +15,13 @@ pub const RCGEN_VERSION: &str = env!("PQBENCH_RCGEN_VERSION");
 /// This crate's version.
 pub const PQBENCH_CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// JSON schema version of `TrialResult`, `list-groups` and `manifest.json`.
-pub const SCHEMA_VERSION: u32 = 1;
+///
+/// History: 1 = initial schema; 2 = the comparative recovery arm — `recovery`
+/// (`crate::rto::RecoveryInfo`: the arm plus every `TCP_RTO_MIN_US` value read back off the
+/// socket) and four new `tcp_info` counters (`dsack_dups`, `total_rto`, `total_rto_time_ms`,
+/// `total_rto_recoveries`) without which a lower RTO floor cannot be told apart from a lower
+/// floor that merely manufactures spurious retransmissions.
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// The key-exchange group the two peers agreed on.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -85,6 +92,8 @@ pub struct TrialResult {
     pub post_handshake_bytes_read: u64,
     pub post_handshake_bytes_written: u64,
     pub tcp_info: Option<TcpInfoSummary>,
+    /// Which recovery arm ran and what the socket's RTO floor actually was (schema v2).
+    pub recovery: RecoveryInfo,
     pub timestamps: Timestamps,
     pub transport: String,
     pub rustls_version: String,
@@ -132,6 +141,7 @@ impl TrialResult {
             post_handshake_bytes_read: 0,
             post_handshake_bytes_written: 0,
             tcp_info: None,
+            recovery: RecoveryInfo::base(),
             timestamps: Timestamps {
                 epoch_start_ns,
                 ..Timestamps::default()
@@ -218,6 +228,7 @@ mod tests {
         "post_handshake_bytes_read",
         "post_handshake_bytes_written",
         "tcp_info",
+        "recovery",
         "timestamps",
         "transport",
         "rustls_version",
@@ -251,6 +262,12 @@ mod tests {
         assert!(v["error"].is_null());
         assert!(v["tcp_connect_ns"].is_null());
         assert!(v["tcp_info"].is_null());
+        // The recovery block is always present: a trial that never reached a socket is still a
+        // `base`-arm trial, and the dataset must say so rather than leave the arm unknown.
+        assert_eq!(v["recovery"]["arm"], "base");
+        assert!(v["recovery"]["requested_us"].is_null());
+        assert!(v["recovery"]["applied_us"].is_null());
+        assert!(v["recovery"]["error"].is_null());
         assert_eq!(v["timestamps"]["epoch_start_ns"], 42);
         assert!(v["timestamps"]["ready_ns"].is_null());
         assert_eq!(v["read_calls"], 0);

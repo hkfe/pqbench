@@ -1,16 +1,19 @@
 # pqbench — post-quantum TLS 1.3 handshake benchmark harness
 
-`pqbench` measures the **network delivery cost** of post-quantum key exchange in TLS 1.3. A
-post-quantum ClientHello (X25519MLKEM768: one 1216-byte key share) no longer fits in a single
-packet, and ML-DSA certificate chains push the server's first flight past the initial congestion
-window. The harness quantifies exactly what that costs across a grid of emulated network
-conditions (RTT × loss), with **packet boundaries preserved end to end**:
+`pqbench` measures the **network delivery cost** of post-quantum cryptography in TLS 1.3. A
+post-quantum ClientHello (X25519MLKEM768: one 1216-byte key share) is 1404 bytes — it *just* fits
+one segment at MTU 1500, and stops fitting below MTU 1456; and ML-DSA certificate chains grow the
+server's first flight from ~750 B to ~7.8 kB at depth 1, and past the 14,480-byte initial congestion
+window at depth 3. Both are **structural** boundaries rather than smooth costs, which is the thing
+this harness is built to find: it quantifies what they cost across a grid of emulated network
+conditions (**MTU** × RTT × loss), with **packet boundaries preserved end to end**:
 
 * a Rust core (`pqbench-core`, rustls 0.23 + aws-lc-rs) that performs exactly **one** handshake per
   process and prints a JSON `TrialResult` with nanosecond timings and wire-byte counters;
 * a Python orchestrator (`pqbench`) that builds two Linux network namespaces joined by a veth pair
-  (MTU 1500, offloads off), shapes both ends with `netem`, verifies the emulation with `ping`,
-  captures every trial with `tcpdump`, stores everything in SQLite and renders the figures;
+  (**configurable MTU, 1280–1500**, offloads off, one segment per skb), shapes both ends with
+  `netem`, verifies the emulation with `ping`, captures every trial with `tcpdump`, stores everything
+  in SQLite and renders the figures;
 * a read-only live dashboard (`pqbench watch`, §3.2) that serves progress, the emulation
   verdicts and three charts from the results database while the sweep runs.
 
@@ -22,25 +25,62 @@ before changing anything. This README is the operator's guide.
 
 ---
 
-## Status (2026-09-21)
+## Status (2026-09-21, evening)
 
-**Run #1 is complete: 15,000 trials, zero failures, 25/25 emulation blocks verified, 3 h 02 m 35 s
-(10,955 s), in `results.db` as `run_id 1`.** Its two headline results point in opposite directions.
-The **certificate** result is significant: an ML-DSA-44 chain raises the probability that a handshake
-retransmits on a lossy link from 7.87 % to 11.11 % — **+3.24 pp ±1.10, z = 5.75** — because the
-server's first flight grows from 2 to 6 wire data frames. The **key-exchange** result is **not**
-significant: Sparrow 9.08 %, Osprey +0.56 pp (z = 0.81), Falcon +0.67 pp (z = 0.97), because all three
-ClientHellos still fit one 1448-byte segment and the post-quantum key exchange adds only *one*
-server-to-client frame — a predicted ~+0.8–1.4 pp against the harness's ±1.35 pp resolution.
-**Run #1 is pre-fix data.** A measurement-validity bug found *after* the run — `net.ipv4.tcp_min_tso_segs`
-defaults to 2, so one netem drop removed two consecutive segments (measured over the whole run:
-1.625 MSS removed per drop, server→client) — roughly halves the harness's sensitivity to exactly that
-one-frame difference. The certificate verdict survives it; the key-exchange null does **not**, and must
-be read as *unresolved*, never as *no effect*. The fix is implemented (`pqbench/netns.py`) and gated in
-`check-env --full`, but **that gate has never been executed on any machine** — it needs root. Run it
-before trusting any new dataset; a corrected re-run costs about three hours. Full detail:
-**`docs/RESULTS-RUN-1.md`** (verdicts, caveats, §5 the validity threat) and **`docs/HANDOFF.md`**
-(state and next actions).
+**Three datasets exist. A fourth sweep is in flight.** Start at **`docs/HANDOFF.md`** for state and
+ordered next actions, and **`docs/STRIPE-YOUNG-SCIENTIST.md`** for what is being claimed and why.
+
+**1. `results.db` — run #1, the full grid, and a second aborted run.** `run_id 1`: 15,000 trials,
+zero failures, 25/25 emulation blocks verified, 3 h 02 m 35 s. `run_id 2`: a post-fix partial,
+**aborted** by Ctrl-C at 4,033 trials, 7 lossy cells only, never analysed. **Every query against
+`results.db` must filter by `run_id`** or it pools two different measurement regimes. Run #1's two
+headline results point in opposite directions. The **certificate** result is significant: an
+ML-DSA-44 chain raises the probability that a handshake retransmits on a lossy link from 7.87 % to
+11.11 % — **+3.24 pp ±1.10, z = 5.75** — because the server's first flight grows from 2 to 6 wire data
+frames. The **key-exchange** result is **NOT RESOLVED**: Sparrow 9.08 %, Osprey +0.56 pp (z = 0.81),
+Falcon +0.67 pp (z = 0.97), at this grid's fixed MTU of 1500 where all three ClientHellos still fit
+one 1448-byte segment.
+
+> **Run #1 is pre-fix data, and this must be said wherever run #1 is cited.** A measurement-validity
+> bug found *after* the run — `net.ipv4.tcp_min_tso_segs` defaults to 2, so one netem drop removed two
+> consecutive segments (measured over the whole run: **1.625 MSS removed per drop**, server→client) —
+> roughly halves the harness's sensitivity to exactly that one-frame difference. The certificate
+> verdict (~4 segments) survives it comfortably. The key-exchange comparison (~1 segment) sits exactly
+> in the range the artefact could mask, so it must be read as **NOT RESOLVED**, never as *no effect*.
+
+**2. `cliff.db` — the MTU/packet-boundary experiment, post-fix. The project's strongest result.**
+4,500 trials in 56 m 58 s, one failed warm-up, 50/50 blocks verified, certificate held constant so
+the key exchange is the only thing varying. Measured ClientHellos are **220 B (Sparrow) / 1372 B
+(Falcon) / 1404 B (Osprey)** against an effective MSS of **MTU − 52**; Osprey splits below MTU
+**1456**, Falcon below **1424**, Sparrow never. Pooling on **split state** rather than MTU: a
+two-segment post-quantum ClientHello raises the retransmission rate from **8.50 % to 11.93 %,
++3.43 pp (CI ±2.80, z 2.25 pooled / 2.40 unpooled)**, while the classical control over the identical
+MTU range moves **−0.75 pp** — difference-in-differences **+4.18 pp**. The cost is a **retransmission
+timeout**, because the ClientHello is the one flight in the handshake that cannot fast-retransmit
+(measured: 0 of 69 client→server losses produced a duplicate ACK, against 30 of 72 server→client,
+z 6.04); that timeout is **224 ms at 20 ms RTT and 304 ms at 100 ms**, not the 200 ms floor usually
+quoted. **So the key exchange is not free — it is free above a threshold and costs several percentage
+points below it, and the threshold sits inside ordinary VPN, tunnel and mobile MTUs.** Full
+write-up with every query: **`docs/RESULTS-CLIFF.md`**.
+
+**3. `results-arms.db` — the optimisation experiment. RUNNING RIGHT NOW.** 10,000 trials, hybrid
+only, two interleaved arms: `base` (today's behaviour, byte-for-byte unchanged) and `rto_low`
+(TCP's retransmission-timeout floor lowered from 200 ms to 8 ms **for the duration of the handshake
+only**, then restored). **It is a latency benchmark: do not `cargo build`, `cargo test`, `pytest` or
+start any load generator while it runs** — that has already contaminated a run once. No result from
+it is reported anywhere yet, and its zero-loss safety cells have not been read.
+
+**The segmentation fix is implemented (`pqbench/netns.py`), gated in `check-env --full`, and the gate
+has been executed under root and PASSED** — 1 MSS in both directions. It wrote no log file, and the
+captures it measured have since been overwritten (see below), so the pass is *recorded* rather than
+re-derivable; re-running it with `2>&1 | tee` is `docs/HANDOFF.md`'s action 7.
+
+> **Known provenance defect.** `runs/<run_id>/pcaps/` is derived from `run_id`, and `run_id` restarts
+> at 1 in every database — so run #1, `cliff.db` and `results-arms.db` all claim the same filenames,
+> and **the arms run has overwritten `cliff.db`'s 4,500 captures.** Pcap-*derived columns* in the
+> database are unaffected (computed at capture time) and no published number changes, but nothing
+> packet-level can be re-derived from those runs. Make the capture directory unique per database
+> before the next sweep.
 
 ---
 
@@ -48,22 +88,25 @@ before trusting any new dataset; a corrected re-run costs about three hours. Ful
 
 | document | what it is | who should read it |
 |---|---|---|
-| `docs/HANDOFF.md` | project state, the verdicts in three sentences, the research situation, seven ordered next actions with exact commands, fourteen gotchas | **start here** — anyone, human or AI, picking the project up cold |
-| `docs/RESULTS-RUN-1.md` | run #1's findings and verdicts, every number re-derived from `results.db` with a provenance tag, per-cell tables, the pre-fix validity threat in full | anyone who wants to cite, review or re-derive a result |
+| `docs/HANDOFF.md` | project state, all three datasets with an explicit can-support / cannot-support verdict each, the research situation, eleven ordered next actions with exact commands, twenty-four gotchas | **start here** — anyone, human or AI, picking the project up cold |
+| `docs/STRIPE-YOUNG-SCIENTIST.md` | **the competition entry's argument**: the question, a seven-link attackable chain of reasoning, the evidence for each link with its statistics, the optimisation and its pre-registered success/failure criteria, an eight-row prior-art table with what each source leaves open, and ten stated limitations | a judge, a supervisor, or anyone who wants to know what is claimed as novel and where to attack it |
+| `docs/RESULTS-CLIFF.md` | `cliff.db`'s findings: seven verdicts, the crossing points, the split-state test with its classical placebo, the fast-retransmit failure measured directly, the recovery-mode decomposition, five threats to validity, and a query appendix so every number can be re-derived | anyone who wants to cite, review or re-derive **the project's strongest result** |
+| `docs/RESULTS-RUN-1.md` | run #1's findings and verdicts, every number re-derived from `results.db` with a provenance tag, per-cell tables, the pre-fix validity threat in full | anyone who wants to cite, review or re-derive a run-#1 result |
+| `docs/MLKEM768-BOTTLENECKS.md` | the bottleneck survey: which widely-repeated ML-KEM performance claims are REAL, CONDITIONAL, FOLKLORE or actually about ML-DSA — each with its source and, where possible, a local control. §3.2 holds the authoritative run-#1 time budget | **read before repeating any number about post-quantum cost**, including your own |
 | `docs/SETUP-WSL.md` | the long form of §1–§3 below: zero-to-sweep on Windows 11 + WSL2, with a 17-entry troubleshooting section built from the real failures | anyone building the reference environment from nothing |
 | `docs/SETUP-MACOS.md` | what a Mac can and cannot do (the Rust core does **not** compile on macOS as shipped), and four ways to get a real sweep run from one | Mac users, and anyone choosing where to run the corrected re-run |
 | `docs/SPEC.md` | the original brief: what was asked for, the environment mandate, the §1.1 kernel gate | anyone questioning *why* something is the way it is |
 | `docs/DESIGN.md` | **the contracts.** Every interface, CLI shape and DB column, plus §13's 31-entry decisions log | anyone changing code — the design wins when code and design disagree |
 | `docs/IMPLEMENTATION-NOTES.md` | every deviation from the design and every bug found and fixed, with the evidence | anyone debugging, or wondering whether a surprise is already known |
-| `docs/RESEARCH-DIRECTION.md` | prior art, why a measurement study alone is not a contribution, and the HS-RTO / FLARE-minimal proposals | anyone planning the next phase of work |
+| `docs/RESEARCH-DIRECTION.md` | prior art, why a measurement study alone is not a contribution, the FEC post-mortem, and the HS-RTO / FLARE-minimal proposals. **Its §1 and §4 are partly superseded — it opens with a banner saying which parts and why** | anyone planning the next phase of work |
 | `docs/research/netns-netem.md` | namespace + veth + netem mechanics, including the §11 self-test the root check implements | anyone touching `netns.py` or the emulation |
 | `docs/research/pcap-analysis.md` | the pcap analysis approach and the duration model | anyone touching `capture.py` or the duration estimates |
 | `docs/research/rust-api.md` | rustls / aws-lc-rs API notes gathered before the build | anyone touching `pqbench-core` |
 | `docs/DASHBOARD-DESIGN.md` | the `pqbench watch` page design | anyone changing the dashboard |
 | `docs/DEPENDENCIES.md` | every apt, cargo and pip dependency at the exact version verified on the reference machine | anyone reproducing the environment |
 
-`data/README.md` describes the shipped dataset (`data/run1-results.db.gz`, 4.8 MB) and the tidy CSVs
-behind the smoke figures.
+`data/README.md` describes the shipped datasets (`data/run1-results.db.gz`, 4.8 MB, and
+`data/cliff-results.db.gz`, 1.5 MB) and the tidy CSVs behind the smoke figures.
 
 ---
 
@@ -234,6 +277,19 @@ repetitions = **15,000 trials** (`chain_depths: [1]`; set `[1, 2, 3]` for the ch
 recovery 0.33 h, per-profile setup 0.05 h. The estimate is printed (and re-estimated as the sweep
 progresses) before anything runs.
 
+Four sweep grids ship with the repository:
+
+| config | grid | what it is for |
+|---|---|---|
+| `sweep.yaml` | latency {0,20,50,100,200} × loss {0,0.5,1,2,5} × 3 kex × 2 certs × depth 1 × 100 reps, `mtu: 1500` | the SPEC §5 default grid, 15,000 trials, ≈3 h. Produced run #1 |
+| `sweep-cliff.yaml` | `mtus: [1500,1450,1400,1360,1280]` × latency {20,100} × loss {0,0.5,1,2,5} × 3 kex × **`cert_profiles: [ecdsa_p256]`** × 30 reps | the MTU/packet-boundary experiment, 4,500 trials, ≈57 min. Holds the certificate constant so the key exchange is the only thing varying. Produced `cliff.db` |
+| `sweep-arms.yaml` | `recovery_arms: [base, rto_low]`, `rto_min_us: 8000`, full latency/loss grid × **`kex_configs: [hybrid]`** × 2 certs × 100 reps | the optimisation experiment, 10,000 trials, ≈1.9 h. The two arms are interleaved and shuffled inside every netem block, so machine drift cannot land on one arm only |
+| `sweep-smoke.yaml` | 3 RTTs × 2 kex × 1 cert × 5 reps | the 30-trial end-to-end check, ≈25 s (§2.2) |
+
+`mtu` (a scalar) and `mtus` (a list) are both accepted; `MTU_RANGE = (1280, 1500)`. **The effective
+data MSS is MTU − 52, not MTU − 40** — TCP timestamps take 12 bytes — while the SYN advertises
+MTU − 40. Getting that wrong moves every crossing point.
+
 Two YAML keys govern packet data (both are printed in the `plan:` line):
 
 | key | default | effect |
@@ -392,6 +448,12 @@ separately (`server_*` columns) and never mixed into figures.
 | `retransmit_count` | retransmissions seen in the pcap (a lower bound: the tap is after the client egress qdisc, so netem-dropped frames never appear); `client_tcpi_total_retrans` / `server_tcpi_total_retrans` (from `TCP_INFO`) and `netem_drops_*` are the authoritative counts |
 | `client_hello_record_bytes`, `server_flight_payload_bytes` | the same two flights measured independently from the pcap; a mismatch flags `FLIGHT_MISMATCH` |
 | `measured_rtt_ms` | ping **median** of the profile block (p95/min/mdev alongside) vs `configured_rtt_ms` |
+| `mtu`, `syn_mss` | the link MTU of the profile, and the MSS the SYN advertised (MTU − 40). The *data* MSS is `client_tcpi_snd_mss` = MTU − 52 |
+| `dup_ack_count` | duplicate ACKs seen in the pcap — the fast-retransmit evidence. Zero on a ClientHello loss by construction, which is the mechanism `docs/RESULTS-CLIFF.md` measures |
+| `recovery_arm` | `base` or `rto_low` (schema v3). `base` performs **no** `setsockopt` at all |
+| `client_rto_min_us`, `server_rto_min_us` | the RTO floor **read back** off the socket, so the row proves the floor it ran with rather than asserting it. A floor the kernel refuses fails the trial |
+| `client_tcpi_rto_us`, `*_tcpi_total_rto`, `*_tcpi_total_rto_time_ms` | the effective RTO and the timer counters. **`tcpi_total_rto` is mostly a SYN-phase counter** — see `docs/RESULTS-CLIFF.md` §3.6 before using it as a timer-vs-fast discriminator |
+| `client_tcpi_dsack_dups`, `server_tcpi_dsack_dups` | the **safety signal** for the recovery arms: run #1 saw zero retransmissions in its 0 %-loss cells, so any D-SACKed duplicate in a zero-loss cell means an aggressive timer is causing harm |
 | `is_warmup` | the first `warmup` executions of each cell in shuffled execution order; kept in the DB, excluded from every statistic |
 | `success`, `error_kind`, `error_message` | `error_kind ∈ config, io, tls, timeout, hello_retry_request, kex_mismatch, protocol, emulation:<CODE>` |
 
@@ -421,10 +483,17 @@ column and JSON key.
 | **Sparrow** | `classical` | X25519 | `0x001d` | `#2a78d6` / `#3987e5` |
 | **Osprey** | `hybrid` | X25519MLKEM768 | `0x11ec` | `#eb6834` / `#d95926` |
 | **Falcon** | `pq_only` | MLKEM768 | `0x0201` | `#1baf7a` / `#199e70` |
+| **Condor** | `pq_only_1024` | MLKEM1024 | `0x0202` | `#eda100` / `#c98500` |
 
 Falcon here is the pure post-quantum *key exchange* (ML-KEM-768) and has nothing to do with the
 FN-DSA/Falcon signature scheme. The colour is fixed per configuration in every chart, so the same
-hue always means the same key exchange.
+hue always means the same key exchange — palette slots are assigned once and never re-ranked, so a
+configuration added later takes the next free slot.
+
+**Condor is deliberately excluded from every experiment.** It was added late, and its 1568-byte
+encapsulation key makes its ClientHello two segments even at MTU 1500 — which would confound
+*algorithm* with *size*, the exact confound the MTU sweep exists to break. Adding it to a grid
+without saying so would invalidate the boundary result.
 
 ---
 
@@ -433,16 +502,19 @@ hue always means the same key exchange.
 | path | content |
 |---|---|
 | `results.db` / `smoke.db` | SQLite: `runs`, `trials`, `packets` (opt-in via `capture_packets`), `profile_verifications`; `runs.capture_point` is `veth-c-post-qdisc`, or `none` when the run had `pcap: false` |
-| `runs/<run_id>/pcaps/trial-<n>.pcap` | one nanosecond-precision pcap per captured trial (`pcap: true`, the default): ~9 KB each as measured on run #1 (138 MB for the 15,000-trial default grid; budget 0.5 GB, the planning upper bound); safe to delete once analysed |
+| `runs/<run_id>/pcaps/trial-<n>.pcap` | one nanosecond-precision pcap per captured trial (`pcap: true`, the default): ~9 KB each as measured on run #1 (138 MB for the 15,000-trial default grid; budget 0.5 GB, the planning upper bound); safe to delete once analysed. **⚠ This path is derived from `run_id`, and `run_id` restarts at 1 in every database, so different experiments collide here — `cliff.db`'s captures have already been overwritten by `results-arms.db`. Pass `--pcap-dir` a per-database path, or check the file mtimes before trusting a capture.** |
 | `figures/**` | PNG + SVG + CSV per figure |
 | `fixtures/certs/<profile>/depth<N>/{ca.pem,chain.pem,leaf.pem,leaf.key}` + `manifest.json` | generated certificate chains (depth N = N certificates sent; root never sent) |
 | `*.calibration.json`, `calibration.json` | duration-model calibration from the smoke run |
 
 `Makefile` targets: `venv` (`SYS_PYTHON=python3.11` to pick the interpreter that creates `.venv`),
 `build-core`, `test-core`, `certs`, `test`, `check-env`, `check-env-full`, `smoke`, `sweep`
-(`CONFIG=`, `DB=`), `sweep-dry-run`, `analyse` (`RUN_ID=`, `OUT=`), `list-runs`, `watch`
-(`DB=`, `PORT=`) and `watch-demo` for the live dashboard of §3.2, `clean`. Tests: `make test` (Python, no root needed; loopback functional tests of the real
-binary run when it is built) and `make test-core` (cargo test + clippy + fmt).
+(`CONFIG=`, `DB=`), `sweep-dry-run`, `analyse` / `analyze` (`RUN_ID=`, `OUT=`), `list-runs`, `watch`
+(`DB=`, `PORT=`), `watch-lan` and `watch-demo` for the live dashboard of §3.2, `clean`. Tests:
+`make test` (Python, no root needed; loopback functional tests of the real
+binary run when it is built) and `make test-core` (cargo test + clippy + fmt). **Never run either
+while a sweep is in progress** — this machine's whole purpose is latency measurement, and a build or
+a test suite alongside a sweep contaminates it.
 
 ---
 

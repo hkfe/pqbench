@@ -15,7 +15,8 @@ jitter_ms: [0]
 # End-to-end round-trip loss is ~2x: 100*(1-(1-p/100)^2), recorded alongside as loss_pct_e2e_roundtrip.
 losses_pct: [0, 0.5, 1, 2, 5]
 
-# MTU of both veth ends. Only 1500 is supported in this build (the packet-boundary study assumes Ethernet MTU).
+# MTU of both veth ends. 1280 (IPv6 minimum link MTU) .. 1500 (Ethernet) are supported; use the `mtus` key
+# instead to sweep the MTU as a variable (see sweep-cliff.yaml). This grid holds it at Ethernet.
 mtu: 1500
 
 # Optional netem rate limit in Mbit/s (null = unlimited; jitter > 0 automatically adds `rate 1gbit` as a reorder guard).

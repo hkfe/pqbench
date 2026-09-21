@@ -29,6 +29,7 @@
   --s1: #2a78d6;
   --s2: #eb6834;
   --s3: #1baf7a;
+  --s4: #eda100;
   --good: #0ca30c;
   --warning: #fab219;
   --serious: #ec835a;
@@ -57,6 +58,7 @@
     --s1: #3987e5;
     --s2: #d95926;
     --s3: #199e70;
+    --s4: #c98500;
     --good-text: #0ca30c;
     --track: #184f95;
   }
@@ -75,6 +77,7 @@
   --s1: #3987e5;
   --s2: #d95926;
   --s3: #199e70;
+  --s4: #c98500;
   --good-text: #0ca30c;
   --track: #184f95;
 }
@@ -401,8 +404,8 @@ svg text.axis-title { fill: var(--muted); font-size: 11px; }
   var NBHY = "\u2011";                 /* non-breaking hyphen ("warm-up") */
   var MSG_NO_CELLS = "no measured trials yet (warm-ups only)";
   var MSG_NO_FILTER = "no data for this filter";
-  var CONFIG_ORDER = ["classical", "hybrid", "pq_only"];
-  var SLOT_TOKEN = { 1: "--s1", 2: "--s2", 3: "--s3" };
+  var CONFIG_ORDER = ["classical", "hybrid", "pq_only", "pq_only_1024"];
+  var SLOT_TOKEN = { 1: "--s1", 2: "--s2", 3: "--s3", 4: "--s4" };
 
   /* Chart A's two metrics.  A post-quantum handshake sends more packets, so
      under loss it is likelier to lose one and wait out a retransmission

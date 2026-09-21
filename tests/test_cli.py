@@ -1544,3 +1544,34 @@ def test_drop_granularity_gate_is_part_of_the_root_selftest() -> None:
     assert 'for direction in ("s2c", "c2s")' in gate  # both directions are asserted
     assert "PacketCapture" in gate and "NetemController" in gate
     assert cli.SELFTEST_GAP_LOSS_PCT > 0 and cli.SELFTEST_GAP_BYTES >= 1 << 20
+
+
+def test_pq_only_1024_is_optional_never_required() -> None:
+    """ML-KEM-1024 follows the pq_only precedent: recorded and skipped, never a fatal error."""
+    profiles = importlib.import_module("pqbench.profiles")
+    manifest = {"profiles": {"ecdsa_p256": {"available": True, "reason": None}}}
+    full_grid = Namespace(
+        kex_configs=[
+            profiles.KexConfig.CLASSICAL,
+            profiles.KexConfig.HYBRID,
+            profiles.KexConfig.PQ_ONLY,
+            profiles.KexConfig.PQ_ONLY_1024,
+        ],
+        cert_profiles=[profiles.CertProfile.ECDSA_P256],
+    )
+    assert "pq_only_1024" not in cli.REQUIRED_KEX_CONFIGS
+    assert "pq_only_1024" in cli.KEX_CONFIG_NAMES
+    # a provider without MLKEM1024: dropped and recorded, exit code untouched
+    env = Namespace(kex_available={"classical": True, "hybrid": True, "pq_only": True, "pq_only_1024": False})
+    avail = cli.determine_availability(env, manifest, full_grid, dry_run=False)
+    assert avail.kex == ("classical", "hybrid", "pq_only")
+    assert avail.notes == ("kex dropped (unavailable in provider): pq_only_1024",)
+    # both optional configs missing: both recorded, still not an error
+    env = Namespace(kex_available={"classical": True, "hybrid": True, "pq_only": False, "pq_only_1024": False})
+    avail = cli.determine_availability(env, manifest, full_grid, dry_run=False)
+    assert avail.kex == ("classical", "hybrid")
+    assert avail.notes == ("kex dropped (unavailable in provider): pq_only, pq_only_1024",)
+    # available: it stays in the grid, in canonical order
+    env = Namespace(kex_available=dict.fromkeys(cli.KEX_CONFIG_NAMES, True))
+    avail = cli.determine_availability(env, manifest, full_grid, dry_run=False)
+    assert avail.kex == ("classical", "hybrid", "pq_only", "pq_only_1024") and avail.notes == ()

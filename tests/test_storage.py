@@ -129,8 +129,8 @@ def full_trial(run_id: int) -> Trial:
             values[f.name] = f"{f.name}_v"
     values.update(
         run_id=run_id, profile_id=PROFILE_B, kex_group="pq_only", cert_profile="mldsa44",
-        chain_depth=3, repetition_index=42, is_warmup=False, success=True, mtu=1500,
-        pcap_path="runs/1/pcaps/trial-000042.pcap",
+        chain_depth=3, recovery_arm="rto_low", repetition_index=42, is_warmup=False, success=True,
+        mtu=1500, pcap_path="runs/1/pcaps/trial-000042.pcap",
     )
     return Trial(**values)
 
@@ -211,7 +211,7 @@ class TestSchema:
         assert repo.table_names() == ["packets", "profile_verifications", "runs", "trials"]
 
     def test_init_schema_stamps_schema_version(self, repo: ResultRepository, db_path: Path) -> None:
-        assert SCHEMA_VERSION == 2  # 2 added profile_verifications.rtt_quantum_ms
+        assert SCHEMA_VERSION == 3  # 2 added rtt_quantum_ms; 3 added the recovery arm (see the constant)
         assert repo.schema_version() == SCHEMA_VERSION
         repo.init_schema()  # idempotent: the stamp stays
         assert repo.schema_version() == SCHEMA_VERSION
@@ -321,7 +321,9 @@ class TestSchema:
 
     def test_composite_index_exists_with_spec_columns(self, repo: ResultRepository) -> None:
         assert "idx_trials_condition" in repo.index_names("trials")
-        assert repo.index_columns("idx_trials_condition") == ["run_id", "profile_id", "kex_group", "cert_profile"]
+        assert repo.index_columns("idx_trials_condition") == [
+            "run_id", "profile_id", "kex_group", "cert_profile", "recovery_arm",
+        ]
         assert "idx_packets_trial" in repo.index_names("packets")
         assert repo.index_columns("idx_packets_trial") == ["trial_id", "sequence"]
 
@@ -497,8 +499,8 @@ class TestTrials:
         assert trial.is_warmup is True and trial.success is False
         assert trial.capture_issues == ("X",)
         assert trial.pcap_path == "a/b.pcap"
-        assert trial.cell_key == (PROFILE_A, "hybrid", "ecdsa_p256", 1)
-        assert trial.trial_key == (PROFILE_A, "hybrid", "ecdsa_p256", 1, 0)
+        assert trial.cell_key == (PROFILE_A, "hybrid", "ecdsa_p256", 1, "base")
+        assert trial.trial_key == (PROFILE_A, "hybrid", "ecdsa_p256", 1, "base", 0)
 
     def test_json_fields_reject_bare_strings(self, run_id: int) -> None:
         # a bare str must neither explode into one item per character nor be accepted as a 1-tuple
@@ -520,7 +522,7 @@ class TestTrials:
         assert not repo.in_transaction
         with ResultRepository(db_path) as other:
             assert other.count_trials(run_id) == 1
-            assert other.completed_trial_keys(run_id) == {(PROFILE_A, "hybrid", "ecdsa_p256", 1, 0)}
+            assert other.completed_trial_keys(run_id) == {(PROFILE_A, "hybrid", "ecdsa_p256", 1, "base", 0)}
 
     def test_unique_violation_raises_and_connection_stays_usable(self, repo: ResultRepository, run_id: int) -> None:
         repo.insert_trial(make_trial(run_id))
@@ -546,8 +548,11 @@ class TestTrials:
         assert repo.completed_trial_keys(run_id) == trial_keys([ok, failed, warm])
         assert repo.has_trial(run_id, failed.trial_key)
         assert repo.has_trial(run_id, warm.trial_key)
-        assert not repo.has_trial(run_id, (PROFILE_A, "hybrid", "ecdsa_p256", 1, 3))
-        assert not repo.has_trial(run_id, (PROFILE_A, "classical", "ecdsa_p256", 1, 0))
+        assert not repo.has_trial(run_id, (PROFILE_A, "hybrid", "ecdsa_p256", 1, "base", 3))
+        # the same cell in the OTHER arm is a DIFFERENT trial: without recovery_arm in the key the
+        # two arms of a cell would collide on the UNIQUE constraint (schema v3)
+        assert not repo.has_trial(run_id, (PROFILE_A, "hybrid", "ecdsa_p256", 1, "rto_low", 0))
+        assert not repo.has_trial(run_id, (PROFILE_A, "classical", "ecdsa_p256", 1, "base", 0))
         other_run = repo.create_run(make_run())
         assert repo.completed_trial_keys(other_run) == set()
         assert not repo.has_trial(other_run, ok.trial_key)

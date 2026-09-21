@@ -6,6 +6,38 @@ feasibility audit, and (e) four independently generated candidate contributions,
 adversarially reviewed. One primary direction is named. The other three are not fallbacks;
 one narrowed piece of one of them is.
 
+> ### ⚠ PARTLY SUPERSEDED — read this before quoting §1 or §4.
+>
+> This document was written mid-run-1 and its empirical framing has since been overtaken twice.
+>
+> **1. Its numbers are partial-run.** §1, §2's budget note and §4 quote the first 9,501 clean trials:
+> hybrid +0.29 pp (z = 0.21), pure PQ +0.96 pp (z = 0.68), certificate +4.71 pp (z = 4.15), 2,160
+> zero-loss trials. The **finished** run gives **+0.56 pp (z = 0.81)**, **+0.67 pp (z = 0.97)**,
+> **+3.24 pp (z = 5.75)** and **2,700** zero-loss trials. Quote `docs/RESULTS-RUN-1.md`, not these.
+>
+> **2. Its central conclusion — "the key exchange is free" — is no longer defensible, for two
+> independent reasons.** First, run 1 is **pre-fix data**: `net.ipv4.tcp_min_tso_segs` defaulted to 2,
+> so one netem drop removed 1.625 MSS on average, which roughly halves sensitivity to exactly the
+> one-segment difference the key exchange makes. Run 1's key-exchange comparison must therefore be
+> reported as **NOT RESOLVED**, never as "no effect", "free", "statistically indistinguishable" or "a
+> publishable negative result". Second, `cliff.db` (post-fix, certificate held constant, MTU swept)
+> shows the key exchange is **not** free: once a post-quantum ClientHello crosses the MSS the
+> retransmission rate rises **+3.43 pp (8.50 % → 11.93 %)** while the classical control over the same
+> MTU range stays flat (−0.75 pp), difference-in-differences **+4.18 pp**. The crossing happens below
+> MTU 1456 (hybrid) and 1424 (pure ML-KEM) — inside ordinary VPN, tunnel and mobile MTUs. See
+> **`docs/RESULTS-CLIFF.md`**.
+>
+> **Every sentence in §1 and §4 that reads "the key exchange has no network effect" should be read as
+> "at MTU 1500, on a harness with halved sensitivity, no effect was resolved."** The clause "even a
+> 1,404-byte post-quantum ClientHello still fits one 1,448-byte segment" is the true and load-bearing
+> part — it is a statement **about MTU 1500 specifically**, and `cliff.db` is what happens when you
+> move the MTU.
+>
+> **What in this document still stands, and is why it is still in the reading order:** the prior-art
+> survey (§2.3, §5.2), the FEC post-mortem and its in-order-delivery argument, the harness feasibility
+> audit, the thin-stream dead end, and the adversarial review's scores. The current state of the
+> project is in `docs/HANDOFF.md`; the competition argument is in `docs/STRIPE-YOUNG-SCIENTIST.md`.
+
 ---
 
 ## 1. Where the project stands
@@ -14,8 +46,11 @@ The harness works and it has already produced a real, coherent result: across 9,
 trials in 18 of 25 (latency x loss) cells, the median TLS 1.3 handshake is *exactly one RTT*
 for all 30 (latency x kex x cert) combinations, there are zero HelloRetryRequests, and the
 three key exchanges — X25519, X25519MLKEM768, MLKEM768 — are statistically indistinguishable
-everywhere (hybrid +0.29 pp on retransmission rate, z=0.21; pure PQ +0.96 pp, z=0.68), because
-even a 1,404-byte post-quantum ClientHello still fits one 1,448-byte segment. What *is*
+**at this grid's fixed MTU of 1500, on a harness whose sensitivity was later found to be halved**
+(hybrid +0.29 pp on retransmission rate, z=0.21; pure PQ +0.96 pp, z=0.68 — **NOT RESOLVED, not a
+null**; see the banner above), because
+even a 1,404-byte post-quantum ClientHello still fits one 1,448-byte segment. *Lower the MTU and it
+does not: `cliff.db` measures +3.43 pp once the ClientHello splits.* What *is*
 significant is the certificate: ecdsa_p256 10.63% of lossy handshakes retransmit versus
 mldsa44 15.34% (+4.71 pp, z=4.15), 16 versus 24 packets, and the penalty when it lands is one
 retransmission timeout — measured to be `SRTT + max(2*SRTT, 200 ms)` to within 3-5% across a
@@ -24,7 +59,9 @@ retransmission timeout — measured to be `SRTT + max(2*SRTT, 200 ms)` to within
 medians. **The original plan — a forward-error-correction layer for the key exchange, slotted
 in behind `trait Transport` — is no longer justified, and for two independent reasons.** First,
 the problem it targets does not exist: the key-exchange flights never cross the initial
-congestion window and never move the median or the loss rate. Second, and more damagingly, the
+congestion window and never move the median. *(They do move the loss rate — but only below the MTU
+at which the ClientHello splits, which FEC would not have helped either; `docs/RESULTS-CLIFF.md`.)*
+Second, and more damagingly, the
 mechanism could not have worked even if the problem had existed: parity bytes written into the
 same TCP byte stream travel *behind* the hole they repair, and TCP's in-order delivery will not
 hand them to the peer's transport until the missing bytes have themselves been retransmitted —
@@ -253,8 +290,9 @@ justifies the Rust route over a 20-line Python shortcut.
 
 **Grid.** latency {0,20,50,100,200} x per-direction loss {0,1,2,5}% plus the 0% no-harm cells x
 cert {ecdsa_p256, mldsa44} x chain_depth {1,3} x arms, kex fixed to `x25519mlkem768` for the
-main pass (justified by the measured null: +0.29 pp, z=0.21 — say it, drop it, and free 3x the
-reps), with one small kex-crossed confirmation block at 50 ms to rule out an interaction.
+main pass (justified **not** by a "measured null" — run 1's key-exchange comparison is NOT RESOLVED,
+see the banner — but by hybrid being what browsers actually ship, which frees 3x the reps for the
+second arm), with one small kex-crossed confirmation block at 50 ms to rule out an interaction.
 `chain_depth: 3` is one YAML line, has **zero** trials in any existing DB, and is the only
 configuration whose flight (14,761-15,849 B) crosses the initial window (14,480 B) — so it is
 both a generality test and the only place a *median* effect should appear.
@@ -379,15 +417,21 @@ Nothing is wasted; it changes role.
    Paquin/Stebila/Tamvada), not as discovery. Three groups have published "certificate not key
    exchange, tail not median" with an almost identical netns+veth+netem methodology. Leading with
    it as new is the fastest way to lose a reviewer.
-3. **The publishable negative result, on its own**: *with standardised ML-KEM and ML-DSA, the
-   key exchange is free and the signature is not.* Concretely — identical medians for X25519,
-   X25519MLKEM768 and MLKEM768 at every one of 18 cells; no measurable retransmission effect
-   (+0.29 pp, z=0.21 hybrid; +0.96 pp, z=0.68 pure PQ) against a +4.71 pp, z=4.15 certificate
-   effect; and a mechanical explanation rather than a correlation (all three ClientHellos fit one
-   1,448-byte segment; the key exchange adds 2 packets to a ~15-packet exchange while the
-   certificate adds 8). This is a clean, useful, citable "stop worrying about the KEM" result,
-   and it is worth a short paper or a thesis chapter by itself. It is also the honest framing of
-   why the FEC plan was abandoned.
+3. ~~**The publishable negative result, on its own**: *with standardised ML-KEM and ML-DSA, the
+   key exchange is free and the signature is not.*~~ **WITHDRAWN — this was the document's biggest
+   mistake and it is left here rather than deleted so nobody re-derives it.** Two things killed it.
+   *(a)* Run 1 is **pre-fix**: at 1.625 MSS removed per netem drop the harness could not resolve a
+   one-segment difference, so its key-exchange comparison is **NOT RESOLVED**, and a "publishable
+   negative result" built on an unresolved null is not publishable. *(b)* `cliff.db` then **falsified
+   the claim outright**: hold the certificate constant, sweep the MTU, and the key exchange costs
+   **+3.43 pp (z = 2.40) once its ClientHello crosses the MSS**, against a flat classical control
+   (−0.75 pp) — difference-in-differences **+4.18 pp**. What survives is the *conditional*: at MTU
+   1500 all three ClientHellos fit one 1,448-byte segment and the KEM costs nothing measurable, while
+   the certificate costs +3.24 pp (z = 5.75). **That conditional is the result — and "it depends on
+   the path MTU, and here is the crossing point" is a far stronger paper than "stop worrying about the
+   KEM" ever was.** See `docs/RESULTS-CLIFF.md` and `docs/STRIPE-YOUNG-SCIENTIST.md` §3.3. The FEC
+   plan's abandonment does **not** depend on this item: it stands on the in-order-delivery argument in
+   §1, which is about mechanism and not about effect size.
 4. **The genuinely unpublished piece of the measurement work** is the per-trial pcap attribution
    of *which* loss-recovery mechanism fires on a post-quantum authentication flight, the
    finding that the penalty unit is one first-RTO of `SRTT + max(2*SRTT, 200 ms)` (fitted to

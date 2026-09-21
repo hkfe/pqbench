@@ -21,3 +21,6 @@ calibration.json
 !data/*.gz
 !data/**/*.csv
 !data/README.md
+
+# local backups
+*.db.bak
