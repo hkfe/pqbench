@@ -2055,3 +2055,36 @@ depend on it, so I7 writes it from the storage contract).
       What remains unverified on real hardware: the whole-crate link, and whether
       `TCP_CONNECTION_INFO` succeeds on a loopback socket at run time (if it fails the block is
       `null`, which the tests accept).
+33. **A browser-size ClientHello is the minimal hello plus a constant ALPN filler
+    (`client_hello_extra_bytes` / `pqbench-core client --client-hello-extra N`).** Real browsers send
+    ~1.7 kB PQ ClientHellos (GREASE, ECH GREASE, ALPN, a second key share, …), so this rig's minimal
+    1,372–1,404 B hello never splits at MTU 1500 while Chrome's always does (HANDOFF §8, limitation 3 of
+    the entry). The padding reproduces the one property that matters to this harness — **the hello's
+    byte size, hence its TCP segment count** — and deliberately nothing else:
+    * **Mechanism:** `N` bytes of ALPN protocol names (`alpn_filler` in `config.rs`: 4-byte extension
+      header + 2-byte list length + entries of 1 + len bytes, 1 ≤ len ≤ 255), proved exact for every
+      `N` in [8, 8192] by a unit test and on the wire by `client_hello_extra_pads_by_exactly_n_bytes`
+      (`client_hello_bytes` grows by exactly N for classical, hybrid and pq_only). The server has no
+      ALPN configured, so it ignores the names and no protocol is negotiated. rustls exposes no
+      padding extension (RFC 7685), which is why ALPN carries the bytes.
+    * **The same N for every kex config**, so §13.6 still holds: configs differ only by the key share.
+      Browser semantics (ECH, GREASE values, two key shares) are **not** emulated; a padded hello is
+      browser-*sized*, not browser-*shaped*. Say so wherever it is quoted.
+    * **N = 0 is byte-identical to before**: the flag is omitted from the argv and the key is omitted
+      from the canonical sweep JSON, so every earlier run's `--resume` comparison is unchanged. The
+      hello actually sent is recorded per trial in `client_hello_bytes`; N is in `runs.sweep_config_json`.
+34. **A duplicate ACK after a SYN-ACK is judged on the ACK number alone.** `capture.py` counted a pure
+    ACK as a duplicate only if its window equalled the previous ACK's (RFC 5681 / Wireshark). But a
+    SYN segment's window is never scaled (RFC 7323 §2.2), so the server's first ACK after its SYN-ACK
+    — exactly the SACK it sends when the first segment of a split ClientHello is lost — could never
+    match: `kem.db` showed 0 of 442 client→server-only-loss trials with a dup ACK while their timing
+    showed ~1-RTT RACK recoveries (RESULTS-KEM §3.1). Now, when the previous ACK in that direction was
+    on a SYN, the window comparison is skipped. Tested (`test_first_ack_after_the_syn_ack_is_a_dup_ack_
+    whatever_its_window`, which fails on the old code). **`dup_ack_count` in every database written
+    before this entry has the blind spot**, including `cliff.db`'s "0 of 69".
+35. **The default capture root is per database, and a new run refuses a non-empty capture directory.**
+    `run_id` restarts at 1 in every database, so the old default `runs/<run_id>/pcaps/` let the arms
+    run overwrite `cliff.db`'s 4,500 captures (HANDOFF §3.2). The default is now
+    `runs/<db stem>/<run_id>/pcaps/`, and a new (non-resume) run whose capture directory already holds
+    files is closed as `aborted` and exits 2 before any trial. `pcap_path` values in databases written
+    before this entry still point at the old shared layout.

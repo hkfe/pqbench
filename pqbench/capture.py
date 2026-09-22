@@ -863,6 +863,11 @@ class TcpFlowAnalyzer:
         ranges = {C2S: ByteRangeSet(), S2C: ByteRangeSet()}
         last_ack: dict[str, int | None] = {C2S: None, S2C: None}
         last_win: dict[str, int | None] = {C2S: None, S2C: None}
+        # RFC 7323 §2.2: the window field of a SYN segment is never scaled, so it cannot be compared
+        # with a later ACK's (scaled) window.  After a SYN-ACK only the ACK number can be compared --
+        # otherwise the server's first SACK for a lost ClientHello segment is never a dup ACK
+        # (DESIGN.md §13.34).
+        last_was_syn: dict[str, bool] = {C2S: False, S2C: False}
         fin_seen: dict[str, set[int]] = {C2S: set(), S2C: set()}
         segments: dict[str, list[tuple[int, bytes]]] = {C2S: [], S2C: []}
         packets: list[CapturedPacket] = []
@@ -921,7 +926,8 @@ class TcpFlowAnalyzer:
             elif f.is_pure_ack and f.is_ack:
                 # RFC 5681 (duplicate ACK) / Wireshark: same ACK number, unchanged non-zero window,
                 # no payload. A window update or a zero-window ACK is not a duplicate ACK.
-                if last_ack[d] is not None and f.ack == last_ack[d] and f.win == last_win[d] and f.win != 0:
+                same_window = f.win == last_win[d] or last_was_syn[d]
+                if last_ack[d] is not None and f.ack == last_ack[d] and same_window and f.win != 0:
                     dup = True
                     st.dup_acks += 1
             if f.is_fin:
@@ -933,6 +939,7 @@ class TcpFlowAnalyzer:
             if f.is_ack:
                 last_ack[d] = f.ack
                 last_win[d] = f.win
+                last_was_syn[d] = f.is_syn
             packets.append(
                 CapturedPacket(
                     sequence=len(packets),

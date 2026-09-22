@@ -105,6 +105,10 @@ struct ClientArgs {
     /// CONFIG_HZ=250) or above net.ipv4.tcp_rto_min_us.
     #[arg(long, default_value_t = DEFAULT_RTO_MIN_US, value_parser = clap::value_parser!(u32).range(1..=200_000))]
     rto_min_us: u32,
+    /// Bytes added to the ClientHello to reach browser size, carried as ignored ALPN filler
+    /// (DESIGN.md §13.33). 0 (default) = the minimal hello; otherwise 8..=8192.
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=8192))]
+    client_hello_extra: u16,
 }
 
 #[derive(Args, Debug)]
@@ -187,6 +191,7 @@ fn main() {
                     timeout: Duration::from_millis(a.timeout_ms),
                     recovery_arm: a.recovery_arm,
                     rto_min_us: a.rto_min_us,
+                    client_hello_extra: 0,
                 },
                 cert_dir: a.cert_dir,
                 transport: Box::new(TcpTransport),
@@ -207,6 +212,7 @@ fn main() {
                     timeout: Duration::from_millis(a.timeout_ms),
                     recovery_arm: a.recovery_arm,
                     rto_min_us: a.rto_min_us,
+                    client_hello_extra: a.client_hello_extra,
                 },
                 ca: a.ca,
                 transport: Box::new(TcpTransport),
@@ -384,6 +390,7 @@ mod tests {
                 timeout: Duration::from_millis(500),
                 recovery_arm: RecoveryArm::Base,
                 rto_min_us: DEFAULT_RTO_MIN_US,
+                client_hello_extra: 0,
             },
             ca: PathBuf::from("/nonexistent/pqbench/ca.pem"),
             transport: Box::new(Stub),
@@ -469,6 +476,7 @@ mod tests {
                         timeout: Duration::from_millis(a.timeout_ms),
                         recovery_arm: a.recovery_arm,
                         rto_min_us: a.rto_min_us,
+                        client_hello_extra: a.client_hello_extra,
                     },
                     ca: a.ca,
                     transport: Box::new(TcpTransport),

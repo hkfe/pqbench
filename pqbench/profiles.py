@@ -34,6 +34,7 @@ __all__ = [
     "KEX_GROUP_NAMES",
     "KexConfig",
     "LOSS_MODEL",
+    "CLIENT_HELLO_EXTRA_RANGE",
     "MTU_RANGE",
     "NetworkProfile",
     "RECOVERY_ARM_DESCRIPTIONS",
@@ -97,6 +98,10 @@ DEFAULT_RTO_MIN_US: Final[int] = 8_000
 #: ``net.ipv4.tcp_rto_min_us`` (200 000 us by default), ``setsockopt`` returns ``EINVAL`` -- so
 #: the option can only ever LOWER the floor, never raise it.
 RTO_MIN_US_RANGE: Final[tuple[int, int]] = (1, 200_000)
+
+#: ``pqbench-core client --client-hello-extra`` accepts 0 or this range (DESIGN.md §13.33): the
+#: padding is ALPN filler, and the smallest ALPN extension (one 1-byte name) is 8 bytes.
+CLIENT_HELLO_EXTRA_RANGE: Final[tuple[int, int]] = (8, 8192)
 
 
 #: Config name -> IANA/rustls named-group string.

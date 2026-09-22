@@ -53,6 +53,7 @@ from pqbench.netns import (
     RttVerifier,
 )
 from pqbench.profiles import (
+    CLIENT_HELLO_EXTRA_RANGE,
     DEFAULT_RTO_MIN_US,
     RTO_MIN_US_RANGE,
     SUPPORTED_MTU,
@@ -92,7 +93,7 @@ _YAML_KEYS: frozenset[str] = frozenset(
     {
         "latencies_ms", "jitter_ms", "losses_pct", "mtu", "mtus", "bandwidth_mbit", "kex_configs", "cert_profiles",
         "chain_depths", "repetitions", "warmup", "capture_packets", "pcap", "rtt_tolerance", "trial_timeout_s",
-        "loss_probe", "notes", "recovery_arms", "rto_min_us",
+        "loss_probe", "notes", "recovery_arms", "rto_min_us", "client_hello_extra_bytes",
     }
 )
 
@@ -166,6 +167,10 @@ class SweepConfig:
     recovery_arms: tuple[RecoveryArm, ...] = (RecoveryArm.BASE,)
     #: ``--rto-min-us`` handed to both ``pqbench-core`` processes (the ``rto_low`` arm's floor)
     rto_min_us: int = DEFAULT_RTO_MIN_US
+    #: bytes added to every ClientHello to reach browser size (``--client-hello-extra``,
+    #: DESIGN.md §13.33); 0 = the minimal hello.  The SAME constant for every kex config, so the
+    #: ClientHello still differs between configs only by the key share (§13.6).
+    client_hello_extra_bytes: int = 0
     repetitions: int = 100
     warmup: int = 10
     capture_packets: bool = False  # store per-packet rows in `packets` (SPEC §4.4 opt-in); requires pcap
@@ -223,6 +228,14 @@ class SweepConfig:
             raise ValueError(
                 f"rto_min_us must be within [{low}, {high}] us -- the kernel refuses anything "
                 f"below two jiffies or above net.ipv4.tcp_rto_min_us (got {self.rto_min_us})"
+            )
+        extra = self.client_hello_extra_bytes
+        if isinstance(extra, bool) or not isinstance(extra, int):
+            raise ValueError("client_hello_extra_bytes must be an integer")
+        if extra != 0 and not CLIENT_HELLO_EXTRA_RANGE[0] <= extra <= CLIENT_HELLO_EXTRA_RANGE[1]:
+            raise ValueError(
+                f"client_hello_extra_bytes must be 0 or within {list(CLIENT_HELLO_EXTRA_RANGE)} "
+                f"(an ALPN filler entry cannot be smaller), got {extra}"
             )
         if any(v < 0 for v in self.latencies_ms):
             raise ValueError("latencies_ms must be >= 0")
@@ -326,6 +339,9 @@ class SweepConfig:
             "trial_timeout_s": self.trial_timeout_s,
             "loss_probe": self.loss_probe,
             "notes": self.notes,
+            # Only when set: every pre-§13.33 config keeps a byte-identical canonical JSON, so
+            # `--resume` of an older run is unaffected.
+            **({"client_hello_extra_bytes": self.client_hello_extra_bytes} if self.client_hello_extra_bytes else {}),
         }
 
     def to_json(self) -> str:

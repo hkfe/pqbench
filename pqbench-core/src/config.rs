@@ -174,6 +174,43 @@ pub struct HandshakeConfig {
     /// The `TCP_RTO_MIN_US` floor the `rto_low` arm installs, in microseconds. Ignored by
     /// [`RecoveryArm::Base`].
     pub rto_min_us: u32,
+    /// Bytes added to the ClientHello to reach browser size (DESIGN.md §13.33); 0 = the minimal
+    /// hello. Client only; the server ignores it.
+    pub client_hello_extra: u16,
+}
+
+/// Smallest non-zero `client_hello_extra`: an ALPN extension carrying one 1-byte name costs
+/// 4 (extension header) + 2 (list length) + 1 (name length) + 1 (name) bytes.
+pub const MIN_CLIENT_HELLO_EXTRA: usize = 8;
+/// Largest `client_hello_extra` accepted (well inside one TLS record).
+pub const MAX_CLIENT_HELLO_EXTRA: usize = 8192;
+
+/// ALPN protocol names whose encoded extension adds **exactly** `extra` bytes to the ClientHello
+/// (DESIGN.md §13.33). The server is configured with no ALPN, so it ignores them and no protocol
+/// is negotiated: the filler changes the hello's SIZE -- hence its TCP segment count -- and nothing
+/// else. `extra == 0` returns no names (the minimal hello, byte-identical to before).
+pub fn alpn_filler(extra: usize) -> Result<Vec<Vec<u8>>, PqbenchError> {
+    if extra == 0 {
+        return Ok(Vec::new());
+    }
+    if !(MIN_CLIENT_HELLO_EXTRA..=MAX_CLIENT_HELLO_EXTRA).contains(&extra) {
+        return Err(PqbenchError::Config(format!(
+            "--client-hello-extra must be 0 or within [{MIN_CLIENT_HELLO_EXTRA}, {MAX_CLIENT_HELLO_EXTRA}] bytes, got {extra}"
+        )));
+    }
+    // Each entry costs 1 + len bytes with 1 <= len <= 255, so an entry is 2..=256 bytes; split
+    // what is left after the 6-byte extension overhead so that no entry is ever 1 byte.
+    let mut remaining = extra - 6;
+    let mut names = Vec::new();
+    while remaining > 0 {
+        let mut take = remaining.min(256);
+        if remaining - take == 1 {
+            take -= 1;
+        }
+        names.push(vec![b'p'; take - 1]);
+        remaining -= take;
+    }
+    Ok(names)
 }
 
 /// Load the CA root(s) from `ca_pem` and build a TLS 1.3-only `ClientConfig` offering exactly
@@ -181,7 +218,9 @@ pub struct HandshakeConfig {
 pub fn build_client_config(
     kex: KeyExchangeConfig,
     ca_pem: &Path,
+    client_hello_extra: u16,
 ) -> Result<Arc<rustls::ClientConfig>, PqbenchError> {
+    let filler = alpn_filler(usize::from(client_hello_extra))?;
     let mut roots = rustls::RootCertStore::empty();
     let mut n = 0usize;
     for item in CertificateDer::pem_file_iter(ca_pem)? {
@@ -203,6 +242,7 @@ pub fn build_client_config(
     cfg.resumption = rustls::client::Resumption::disabled();
     cfg.enable_early_data = false;
     cfg.enable_sni = true;
+    cfg.alpn_protocols = filler;
     Ok(Arc::new(cfg))
 }
 
@@ -343,6 +383,25 @@ mod tests {
     use super::*;
     use clap::ValueEnum;
 
+    /// The encoded ALPN extension is 4 (header) + 2 (list length) + sum(1 + len): it must equal
+    /// the requested extra exactly, for EVERY accepted value, with every name 1..=255 bytes.
+    #[test]
+    fn alpn_filler_adds_exactly_the_requested_bytes() {
+        assert!(alpn_filler(0).unwrap().is_empty());
+        for extra in MIN_CLIENT_HELLO_EXTRA..=MAX_CLIENT_HELLO_EXTRA {
+            let names = alpn_filler(extra).unwrap();
+            assert!(
+                names.iter().all(|n| (1..=255).contains(&n.len())),
+                "{extra}"
+            );
+            let encoded: usize = 6 + names.iter().map(|n| 1 + n.len()).sum::<usize>();
+            assert_eq!(encoded, extra, "extra {extra}");
+        }
+        for bad in [1, 7, MAX_CLIENT_HELLO_EXTRA + 1] {
+            assert!(alpn_filler(bad).is_err(), "{bad} must be refused");
+        }
+    }
+
     #[test]
     fn config_names_and_codepoints() {
         assert_eq!(KeyExchangeConfig::PqOnly.as_str(), "pq_only");
@@ -434,14 +493,14 @@ mod tests {
             "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
         )
         .unwrap();
-        let err = build_client_config(KeyExchangeConfig::Classical, &bad_ca).unwrap_err();
+        let err = build_client_config(KeyExchangeConfig::Classical, &bad_ca, 0).unwrap_err();
         assert!(matches!(err, PqbenchError::Config(_)), "{err:?}");
         assert_eq!(err.exit_code(), 2);
 
         // Malformed PEM (not even a block) stays a `Pem` error, also config / exit 2.
         let not_pem = dir.join("not.pem");
         std::fs::write(&not_pem, "hello\n").unwrap();
-        let err = build_client_config(KeyExchangeConfig::Classical, &not_pem).unwrap_err();
+        let err = build_client_config(KeyExchangeConfig::Classical, &not_pem, 0).unwrap_err();
         assert_eq!(err.kind(), "config", "{err:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }

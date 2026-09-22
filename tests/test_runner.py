@@ -698,3 +698,14 @@ def test_analyzer_is_built_for_the_link_mtu_not_a_hard_coded_1500(tmp_path: Path
     # a stand-in without an MTU falls back to the default rather than crashing
     runner = TrialRunner(SubprocessRunner(), _NamespacedEnv(), Path("/abs/core"), tmp_path / "c", tmp_path / "p")
     assert runner._analyzer.mtu == SUPPORTED_MTU == 1500
+
+
+def test_client_hello_extra_reaches_only_the_client_and_only_when_set(tmp_path: Path) -> None:
+    """DESIGN.md §13.33: the padding flag is a client option; 0 leaves the argv exactly as before."""
+    cfg = TrialConfig(NetworkProfile(50.0), KexConfig.HYBRID, CertProfile.ECDSA_P256, 1, 0, False, False)
+    plain = TrialRunner(SubprocessRunner(), _NamespacedEnv(), Path("/abs/core"), tmp_path / "c", tmp_path / "p")
+    padded = TrialRunner(SubprocessRunner(), _NamespacedEnv(), Path("/abs/core"), tmp_path / "c", tmp_path / "p",
+                         client_hello_extra=330)
+    assert "--client-hello-extra" not in plain.client_argv(cfg, 1)
+    assert padded.client_argv(cfg, 1) == [*plain.client_argv(cfg, 1), "--client-hello-extra", "330"]
+    assert "--client-hello-extra" not in padded.server_argv(cfg, 0)

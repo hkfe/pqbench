@@ -378,6 +378,7 @@ class TrialRunner:
         mtu: int | None = None,
         clock: Callable[[], float] = time.monotonic,
         rto_min_us: int = DEFAULT_RTO_MIN_US,
+        client_hello_extra: int = 0,
     ) -> None:
         if timeout_s <= 0:
             raise ValueError("timeout_s must be > 0")
@@ -402,6 +403,7 @@ class TrialRunner:
         self._mtu = link_mtu
         self._clock = clock
         self._rto_min_us = int(rto_min_us)
+        self._client_hello_extra = int(client_hello_extra)
 
     # ------------------------------------------------------------ argv builders
 
@@ -466,6 +468,9 @@ class TrialRunner:
             config.recovery_arm.value,
             "--rto-min-us",
             str(self._rto_min_us),
+            # Browser-size padding (DESIGN.md §13.33): omitted when 0 so the minimal-hello argv
+            # is exactly what it always was.
+            *(["--client-hello-extra", str(self._client_hello_extra)] if self._client_hello_extra else []),
         ]
 
     def pcap_path(self, trial_index: int) -> Path:

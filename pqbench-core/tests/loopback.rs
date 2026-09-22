@@ -1077,3 +1077,45 @@ fn an_impossible_rto_floor_fails_the_trial() {
     let (srv_rc, _) = finish_server(good);
     assert_eq!(srv_rc, 3);
 }
+
+/// DESIGN.md §13.33: `--client-hello-extra N` grows the ClientHello by exactly N bytes for every
+/// key exchange, the handshake still succeeds, and no ALPN protocol is negotiated.
+#[test]
+fn client_hello_extra_pads_by_exactly_n_bytes() {
+    let dir = scratch("chpad");
+    let manifest = gen_certs(&dir);
+    let entry = &manifest["profiles"]["ecdsa_p256"]["depths"]["1"];
+    let cert_dir = dir.join(entry["dir"].as_str().unwrap());
+    let ca = cert_dir.join("ca.pem");
+    for kex in ["classical", "hybrid", "pq_only"] {
+        let mut sizes = Vec::new();
+        for extra in ["0", "333"] {
+            let server = spawn_server(kex, &cert_dir, 10_000);
+            let connect = format!("127.0.0.1:{}", server.port);
+            let (rc, client, stderr) = run_json(&[
+                "client",
+                "--connect",
+                &connect,
+                "--kex",
+                kex,
+                "--ca",
+                ca.to_str().unwrap(),
+                "--sni",
+                SNI,
+                "--timeout-ms",
+                "10000",
+                "--client-hello-extra",
+                extra,
+            ]);
+            assert_eq!(rc, 0, "{kex} extra {extra}: {client} {stderr}");
+            let (src, server_json) = finish_server(server);
+            assert_eq!(src, 0, "{kex} extra {extra}: {server_json}");
+            assert_eq!(
+                client["client_hello_bytes"],
+                server_json["client_hello_bytes"]
+            );
+            sizes.push(u(&client["client_hello_bytes"]));
+        }
+        assert_eq!(sizes[1] - sizes[0], 333, "{kex}: {sizes:?}");
+    }
+}

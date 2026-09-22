@@ -261,8 +261,16 @@ class RepoPaths:
 
     @property
     def pcap_root(self) -> Path:
-        """``runs/`` — pcaps land in ``runs/<run_id>/pcaps/trial-<n>.pcap``."""
+        """``runs/`` — the parent of every database's pcap root (see :meth:`pcap_root_for`)."""
         return self.repo_root / "runs"
+
+    def pcap_root_for(self, db: Path) -> Path:
+        """``runs/<db stem>/`` — pcaps land in ``runs/<db stem>/<run_id>/pcaps/trial-<n>.pcap``.
+
+        Per database, because ``run_id`` restarts at 1 in every database: a shared ``runs/<run_id>``
+        let one experiment overwrite another's captures (RESULTS-CLIFF §5.1, HANDOFF §3.2).
+        """
+        return self.pcap_root / Path(db).stem
 
     @property
     def smoke_config(self) -> Path:
@@ -1481,11 +1489,12 @@ class SweepInvocation:
         default_config = paths.smoke_config if command == "smoke" else paths.default_config
         default_db = Path("smoke.db") if command == "smoke" else Path("results.db")
         out_dir = _abs(args.out, Path("figures") / "smoke") if command == "smoke" else None
+        db = _abs(args.db, default_db)
         return cls(
             command=command,
             config_path=_abs(getattr(args, "config", None), default_config),
-            db=_abs(args.db, default_db),
-            pcap_root=_abs(args.pcap_dir, paths.pcap_root),
+            db=db,
+            pcap_root=_abs(args.pcap_dir, paths.pcap_root_for(db)),
             cert_root=_abs(args.cert_root, paths.cert_root),
             core_binary=_abs(args.core, paths.core_binary),
             repo_root=paths.repo_root,
@@ -1897,6 +1906,8 @@ def print_plan_summary(inv: SweepInvocation, config: SweepConfig, availability: 
     )
     _out(f"kex: {', '.join(availability.kex)}; certs: {', '.join(availability.certs)}; config {inv.config_path}")
     _out(f"recovery arms: {', '.join(arms)} (rto_low floor: --rto-min-us {config.rto_min_us})")
+    if config.client_hello_extra_bytes:
+        _out(f"client hello: browser-size, +{config.client_hello_extra_bytes} B ALPN filler on every kex (DESIGN §13.33)")
     _out(f"estimated duration: {planned.estimate.format()}")
     _out(f"calibration: {planned.calibration_path if planned.calibration_path else 'defaults (uncalibrated)'}")
 
@@ -2013,6 +2024,7 @@ def build_executor(
             pcap_dir,
             timeout_s=float(config.trial_timeout_s),
             rto_min_us=int(config.rto_min_us),
+            client_hello_extra=int(config.client_hello_extra_bytes),
             # the block's CURRENT MTU (set_mtu ran before this factory): the pcap guards need it
             mtu=int(getattr(ns, "mtu", config.mtu)),
         )
@@ -2187,6 +2199,12 @@ def execute_sweep(inv: SweepInvocation, args: argparse.Namespace) -> tuple[int, 
             _out(f"run {run_id} created in {inv.db}")
 
         pcap_dir = inv.pcap_root / str(run_id) / "pcaps"
+        if resume is None and pcap_dir.is_dir() and any(pcap_dir.iterdir()):
+            # A NEW run must never write into another run's captures (HANDOFF §3.2): refuse before
+            # any trial, and close the just-created run row so it is not left 'running'.
+            reason = f"capture directory {pcap_dir} is not empty; pass a fresh --pcap-dir"
+            repository.finish_run(run_id, status="aborted", notes_append=f"aborted: {reason}")
+            raise CliError(reason, EXIT_CONFIG)
         pcap_dir.mkdir(parents=True, exist_ok=True)
         ownership.adopt(inv.pcap_root)
         ownership.adopt(inv.pcap_root / str(run_id))
@@ -2593,7 +2611,7 @@ def _add_sweep_options(parser: argparse.ArgumentParser, *, smoke: bool) -> None:
                         help=f"SQLite database (default: {'smoke.db' if smoke else 'results.db'})")
     parser.add_argument("--seed", type=int, default=None, metavar="N", help="plan shuffle seed (default: random, recorded)")
     parser.add_argument("--pcap-dir", type=Path, default=None, metavar="PATH",
-                        help="pcap root; pcaps land in <PATH>/<run_id>/pcaps/ (default: <repo>/runs)")
+                        help="pcap root; pcaps land in <PATH>/<run_id>/pcaps/ (default: <repo>/runs/<db stem>)")
     parser.add_argument("--cert-root", type=Path, default=None, metavar="PATH", help="certificate fixtures (default: <repo>/fixtures/certs)")
     parser.add_argument("--core", type=Path, default=None, metavar="PATH", help="pqbench-core binary")
     parser.add_argument("--notes", default="", metavar="TEXT", help="free text stored in runs.notes")

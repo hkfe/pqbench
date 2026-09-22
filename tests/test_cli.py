@@ -1215,7 +1215,7 @@ def test_watch_demo_once_prints_one_complete_state(tmp_path: Path, capsys: pytes
     assert cli.main(["watch", "--demo", "--once", "--db", str(db), "--demo-config", str(config)]) == 0
     out = capsys.readouterr().out
     state = json.loads(out)
-    assert set(state) == {"run", "progress", "emulation", "cells", "bytes", "feed", "server"}
+    assert set(state) == {"run", "progress", "emulation", "cells", "bytes", "feed", "server", "boundary"}
     assert state["progress"]["done"] == state["progress"]["planned_total"] == 27
     assert state["progress"]["percent"] == 100.0
     assert state["run"]["status"] == "finished"
@@ -1575,3 +1575,30 @@ def test_pq_only_1024_is_optional_never_required() -> None:
     env = Namespace(kex_available=dict.fromkeys(cli.KEX_CONFIG_NAMES, True))
     avail = cli.determine_availability(env, manifest, full_grid, dry_run=False)
     assert avail.kex == ("classical", "hybrid", "pq_only", "pq_only_1024") and avail.notes == ()
+
+
+def test_new_run_refuses_a_non_empty_capture_directory(repo_root: Path, tmp_path: Path,
+                                                       monkeypatch: pytest.MonkeyPatch,
+                                                       capsys: pytest.CaptureFixture[str]) -> None:
+    """HANDOFF §3.2: a new run must never write into another run's captures; the run row is closed."""
+    _fake_root(monkeypatch)
+    core, cert_root = _fake_core_and_certs(tmp_path)
+    stale = tmp_path / "runs" / "1" / "pcaps"
+    stale.mkdir(parents=True)
+    (stale / "trial-000000.pcap").write_bytes(b"someone else's experiment")
+    rc = cli.main(_root_argv("sweep", repo_root, tmp_path, core, cert_root))
+    assert rc == cli.EXIT_CONFIG
+    assert "capture directory" in capsys.readouterr().err
+    assert not _StubExecutor.instances or _StubExecutor.instances[-1].calls == []
+    storage = importlib.import_module("pqbench.storage.repository")
+    with storage.ResultRepository(tmp_path / "out" / "r.db") as repo:
+        run = repo.get_run(1)
+    assert run.status == "aborted" and "not empty" in (run.notes or "")
+    assert (stale / "trial-000000.pcap").read_bytes() == b"someone else's experiment"
+
+
+def test_default_pcap_root_is_per_database(tmp_path: Path) -> None:
+    """``run_id`` restarts at 1 in every database, so the default capture root is keyed on the DB stem."""
+    paths = cli.RepoPaths(tmp_path)
+    assert paths.pcap_root_for(tmp_path / "kem.db") == tmp_path / "runs" / "kem"
+    assert paths.pcap_root_for(Path("results-arms.db")) != paths.pcap_root_for(Path("cliff.db"))
