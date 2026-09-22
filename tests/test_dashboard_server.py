@@ -31,7 +31,7 @@ from pqbench.dashboard.server import (
 from pqbench.storage.repository import ResultRepository
 
 TIMEOUT_S = 5.0
-TOP_KEYS = ("run", "progress", "emulation", "cells", "bytes", "feed", "server")
+TOP_KEYS = ("run", "progress", "emulation", "cells", "bytes", "feed", "server", "boundary")
 PAGE_MARKER = "pqbench · live"
 
 

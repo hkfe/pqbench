@@ -80,7 +80,7 @@ CHROME_HEXES: Final[tuple[str, ...]] = (
 TABULAR_SELECTOR_HINTS: Final[tuple[str, ...]] = ("table", ".tick")
 
 #: Top-level keys of the JSON snapshot (DASHBOARD-DESIGN §4.3).
-STATE_KEYS: Final[tuple[str, ...]] = ("run", "progress", "emulation", "cells", "bytes", "feed", "server")
+STATE_KEYS: Final[tuple[str, ...]] = ("run", "progress", "emulation", "cells", "bytes", "feed", "server", "boundary")
 
 
 class _PageParser(HTMLParser):

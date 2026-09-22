@@ -36,7 +36,7 @@ from pqbench.sweep import SweepConfig
 
 # ---------------------------------------------------------------- the §4.3 schema, written out
 
-TOP_KEYS = ("run", "progress", "emulation", "cells", "bytes", "feed", "server")
+TOP_KEYS = ("run", "progress", "emulation", "cells", "bytes", "feed", "server", "boundary")
 RUN_KEYS = ("id", "status", "started_at", "finished_at", "notes", "plan_seed", "config", "codenames")
 CONFIG_KEYS = (
     "latencies_ms", "losses_pct", "jitter_ms", "kex_configs", "cert_profiles", "chain_depths",
@@ -59,13 +59,14 @@ EMULATION_KEYS = (
 CELL_KEYS = (
     "latency_ms", "loss_pct", "jitter_ms", "kex", "codename", "cert_profile", "chain_depth", "n",
     "handshake_ms", "bytes_c2s_p50", "bytes_s2c_p50", "wire_bytes_p50", "data_packets_p50",
-    "n_captured", "packet_hist",
+    "n_captured", "packet_hist", "retrans_n", "retrans_trials", "retrans_pct",
 )
 QUARTILE_KEYS = ("p25", "p50", "p75", "p95")
 HIST_KEYS = ("count", "trials")
 BYTE_KEYS = (
     "kex", "codename", "cert_profile", "chain_depth", "n", "bytes_c2s_p50", "bytes_s2c_p50",
-    "bytes_total_p50", "wire_bytes_p50", "n_captured",
+    "bytes_total_p50", "wire_bytes_p50", "n_captured", "client_hello_bytes_p50",
+    "server_flight_bytes_p50", "mss_p50",
 )
 FEED_KEYS = (
     "trial_id", "ts", "latency_ms", "loss_pct", "jitter_ms", "kex", "codename", "cert_profile",
@@ -417,6 +418,27 @@ def test_the_last_verification_of_a_profile_wins(synthetic_populated_db: Path) -
 
 
 # ------------------------------------------------------------------------------ cells section
+
+
+def test_cell_retransmission_counts_match_the_kernel_counters(synthetic_populated_db: Path) -> None:
+    """``retrans_*`` counts measured, successful trials with either end's counter above zero."""
+    payload = _state(synthetic_populated_db).to_json()
+    with ResultRepository(synthetic_populated_db) as repo:
+        trials = repo.fetch_trials(1, include_warmup=False, only_success=True)
+    expected: dict[tuple[Any, ...], list[int]] = {}
+    for trial in trials:
+        key = (trial.latency_ms, trial.loss_pct, trial.kex_group, trial.cert_profile, trial.chain_depth)
+        client, server = trial.client_tcpi_total_retrans, trial.server_tcpi_total_retrans
+        if client is None and server is None:
+            continue
+        counts = expected.setdefault(key, [0, 0])
+        counts[0] += 1
+        counts[1] += int((client or 0) > 0 or (server or 0) > 0)
+    for cell in payload["cells"]:
+        key = (cell["latency_ms"], cell["loss_pct"], cell["kex"], cell["cert_profile"], cell["chain_depth"])
+        n, k = expected.get(key, [0, 0])
+        assert (cell["retrans_n"], cell["retrans_trials"]) == (n, k)
+        assert cell["retrans_pct"] == (pytest.approx(100.0 * k / n) if n else None)
 
 
 def test_cell_percentiles_equal_numpy_over_measured_trials(synthetic_populated_db: Path) -> None:
@@ -851,3 +873,32 @@ def test_every_read_of_one_build_happens_in_one_snapshot(spaced_db: Path) -> Non
         "trials_started_since",
     }
     assert [name for name, in_snapshot in spy.calls if not in_snapshot] == ["latest_run_id"]
+
+
+def test_boundary_splits_by_mtu_and_counts_lossy_and_clean_separately() -> None:
+    """``_boundary`` keys on MTU (which ``cells`` cannot) and keeps the clean-link null apart."""
+    from pqbench.dashboard.data import _boundary
+
+    def row(kex: str, mtu: int, loss: float, retrans: int, hello: int) -> tuple[Any, ...]:
+        values = {
+            "mtu": mtu, "client_tcpi_total_retrans": retrans, "server_tcpi_total_retrans": 0,
+            "client_hello_bytes": hello, "client_tcpi_snd_mss": mtu - 52, "capture_ok": 1,
+            "data_packet_count_c2s": 1 if hello <= mtu - 52 else 2,
+        }
+        return (20.0, loss, 0.0, kex, "ecdsa_p256", 1, values)
+
+    rows = [
+        row("pq_only", 1500, 2.0, 0, 1372), row("pq_only", 1500, 2.0, 1, 1372),
+        row("pq_only", 1400, 2.0, 1, 1372), row("pq_only", 1400, 0.0, 0, 1372),
+        row("classical", 1400, 2.0, 0, 220), row("classical", 1500, 0.0, 0, 220),
+        (20.0, 2.0, 0.0, "classical", "ecdsa_p256", 1, {"client_tcpi_total_retrans": 1}),  # no mtu: skipped
+    ]
+    got = {(b.kex, b.mtu): b.to_json() for b in _boundary(rows)}
+    assert [key for key in got] == [("classical", 1500), ("classical", 1400), ("pq_only", 1500), ("pq_only", 1400)]
+    falcon_split = got[("pq_only", 1400)]
+    assert (falcon_split["lossy_n"], falcon_split["lossy_retrans"], falcon_split["clean_n"]) == (1, 1, 1)
+    assert falcon_split["mss_p50"] == 1348 and falcon_split["c2s_data_packets_p50"] == 2
+    falcon_whole = got[("pq_only", 1500)]
+    assert (falcon_whole["lossy_n"], falcon_whole["lossy_retrans"]) == (2, 1)
+    assert falcon_whole["lossy_retrans_pct"] == pytest.approx(50.0)
+    assert got[("classical", 1500)]["lossy_retrans_pct"] is None  # only a clean-link trial there

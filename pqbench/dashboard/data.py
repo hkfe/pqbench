@@ -54,6 +54,12 @@ CELL_METRICS: Final[tuple[str, ...]] = (
     "data_packet_count_c2s",
     "data_packet_count_s2c",
     "capture_ok",
+    "client_tcpi_total_retrans",
+    "server_tcpi_total_retrans",
+    "client_hello_bytes",
+    "server_flight_bytes",
+    "client_tcpi_snd_mss",
+    "mtu",
 )
 """Trial columns one build fetches per measured trial (every name is in ``METRIC_COLUMNS``)."""
 
@@ -309,6 +315,8 @@ class CellStat:
     data_packets_p50: float | None
     n_captured: int
     packet_hist: tuple[PacketBin, ...]
+    retrans_n: int = 0
+    retrans_trials: int = 0
 
     def to_json(self) -> dict[str, Any]:
         """JSON object of one ``cells[]`` entry."""
@@ -328,6 +336,9 @@ class CellStat:
             "data_packets_p50": self.data_packets_p50,
             "n_captured": self.n_captured,
             "packet_hist": [entry.to_json() for entry in self.packet_hist],
+            "retrans_n": self.retrans_n,
+            "retrans_trials": self.retrans_trials,
+            "retrans_pct": (100.0 * self.retrans_trials / self.retrans_n) if self.retrans_n else None,
         }
 
 
@@ -345,6 +356,9 @@ class ByteStat:
     bytes_total_p50: float | None
     wire_bytes_p50: float | None
     n_captured: int
+    client_hello_bytes_p50: float | None = None
+    server_flight_bytes_p50: float | None = None
+    mss_p50: float | None = None
 
     def to_json(self) -> dict[str, Any]:
         """JSON object of one ``bytes[]`` entry."""
@@ -359,6 +373,9 @@ class ByteStat:
             "bytes_total_p50": self.bytes_total_p50,
             "wire_bytes_p50": self.wire_bytes_p50,
             "n_captured": self.n_captured,
+            "client_hello_bytes_p50": self.client_hello_bytes_p50,
+            "server_flight_bytes_p50": self.server_flight_bytes_p50,
+            "mss_p50": self.mss_p50,
         }
 
 
@@ -437,6 +454,50 @@ class ServerInfo:
 
 
 @dataclass(frozen=True, slots=True)
+class BoundaryStat:
+    """One protocol cell at one link MTU, pooled over RTT: the ClientHello segment boundary view.
+
+    ``cells`` are keyed without the MTU (``ConditionKey`` has none), so a multi-MTU run needs this
+    section to show where the ClientHello stops fitting one segment and what that did to recovery.
+    Retransmission counts are over **lossy** cells only (``loss_pct > 0``): at 0 % loss the rate
+    is the harness's clean-link null, reported separately as ``clean_n``/``clean_retrans``.
+    """
+
+    kex: str
+    codename: str
+    cert_profile: str
+    chain_depth: int
+    mtu: int
+    n: int
+    lossy_n: int
+    lossy_retrans: int
+    clean_n: int
+    clean_retrans: int
+    client_hello_bytes_p50: float | None
+    mss_p50: float | None
+    c2s_data_packets_p50: float | None
+
+    def to_json(self) -> dict[str, Any]:
+        """JSON object of one ``boundary[]`` entry."""
+        return {
+            "kex": self.kex,
+            "codename": self.codename,
+            "cert_profile": self.cert_profile,
+            "chain_depth": self.chain_depth,
+            "mtu": self.mtu,
+            "n": self.n,
+            "lossy_n": self.lossy_n,
+            "lossy_retrans": self.lossy_retrans,
+            "lossy_retrans_pct": (100.0 * self.lossy_retrans / self.lossy_n) if self.lossy_n else None,
+            "clean_n": self.clean_n,
+            "clean_retrans": self.clean_retrans,
+            "client_hello_bytes_p50": self.client_hello_bytes_p50,
+            "mss_p50": self.mss_p50,
+            "c2s_data_packets_p50": self.c2s_data_packets_p50,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class DashboardState:
     """One immutable snapshot of a results database, the whole payload of ``GET /api/state``."""
 
@@ -447,6 +508,7 @@ class DashboardState:
     byte_stats: tuple[ByteStat, ...]
     feed: tuple[FeedRow, ...]
     server: ServerInfo
+    boundary: tuple[BoundaryStat, ...] = ()
 
     @classmethod
     def unavailable(
@@ -491,6 +553,7 @@ class DashboardState:
             "bytes": [entry.to_json() for entry in self.byte_stats],
             "feed": [row.to_json() for row in self.feed],
             "server": self.server.to_json(),
+            "boundary": [entry.to_json() for entry in self.boundary],
         }
 
 
@@ -646,6 +709,7 @@ class StateBuilder:
             byte_stats=_byte_stats(metric_rows, config),
             feed=_feed(feed_trials),
             server=self._server(now, "ok", None, requested_run_id),
+            boundary=_boundary(metric_rows),
         )
 
     def _planner(self, run_id: int, run: Run, config: SweepConfig) -> SweepPlanner:
@@ -926,6 +990,7 @@ def _cells(metric_rows: Iterable[Any]) -> tuple[CellStat, ...]:
         captured = [row for row in rows if _truthy(row.get("capture_ok"))]
         packets = _pair_sums(captured, "data_packet_count_c2s", "data_packet_count_s2c")
         histogram = Counter(int(round(value)) for value in packets)
+        retrans_n, retrans_trials = _retransmitting(rows)
         cells.append(
             CellStat(
                 latency_ms=key.latency_ms,
@@ -947,9 +1012,74 @@ def _cells(metric_rows: Iterable[Any]) -> tuple[CellStat, ...]:
                 packet_hist=tuple(
                     PacketBin(count=count, trials=histogram[count]) for count in sorted(histogram)
                 ),
+                retrans_n=retrans_n,
+                retrans_trials=retrans_trials,
             )
         )
     return tuple(cells)
+
+
+def _boundary(metric_rows: Iterable[Any]) -> tuple[BoundaryStat, ...]:
+    """Per ``kex x cert x depth x MTU``, pooled over RTT; sorted by config order then MTU descending."""
+    groups: dict[tuple[str, str, int, int], list[tuple[float, Mapping[str, Any]]]] = {}
+    for raw in metric_rows:
+        key, values = adapt_row(raw)
+        mtu = values.get("mtu")
+        if mtu is None:
+            continue
+        group = (key.kex_group, key.cert_profile, key.chain_depth, int(mtu))
+        groups.setdefault(group, []).append((key.loss_pct, values))
+    kex_order = {name: index for index, name in enumerate(ordered_configs())}
+
+    def sort_key(group: tuple[str, str, int, int]) -> tuple[int, str, str, int, int]:
+        kex, cert, depth, mtu = group
+        return (kex_order.get(kex, len(kex_order)), kex, cert, depth, -mtu)
+
+    stats: list[BoundaryStat] = []
+    for group in sorted(groups, key=sort_key):
+        kex, cert, depth, mtu = group
+        entries = groups[group]
+        rows = [values for _, values in entries]
+        lossy_n, lossy_k = _retransmitting([values for loss, values in entries if loss > 0])
+        clean_n, clean_k = _retransmitting([values for loss, values in entries if loss <= 0])
+        captured = [row for row in rows if _truthy(row.get("capture_ok"))]
+        stats.append(
+            BoundaryStat(
+                kex=kex,
+                codename=_codename(kex),
+                cert_profile=cert,
+                chain_depth=depth,
+                mtu=mtu,
+                n=len(rows),
+                lossy_n=lossy_n,
+                lossy_retrans=lossy_k,
+                clean_n=clean_n,
+                clean_retrans=clean_k,
+                client_hello_bytes_p50=_finite(summarize(_column(rows, "client_hello_bytes")).p50),
+                mss_p50=_finite(summarize(_column(rows, "client_tcpi_snd_mss")).p50),
+                c2s_data_packets_p50=_finite(summarize(_column(captured, "data_packet_count_c2s")).p50),
+            )
+        )
+    return tuple(stats)
+
+
+def _retransmitting(rows: Sequence[Mapping[str, Any]]) -> tuple[int, int]:
+    """``(n, k)``: trials whose kernel reported a retransmission counter, and how many retransmitted.
+
+    A trial counts as retransmitting when either end's ``tcpi_total_retrans`` is above zero
+    (DESIGN.md §13.4: the kernel counter is authoritative, the pcap tap is a lower bound).  A trial
+    where neither end reported the counter — a non-Linux core — is excluded, never counted as zero.
+    """
+    n = k = 0
+    for row in rows:
+        client = row.get("client_tcpi_total_retrans")
+        server = row.get("server_tcpi_total_retrans")
+        if client is None and server is None:
+            continue
+        n += 1
+        if (client or 0) > 0 or (server or 0) > 0:
+            k += 1
+    return n, k
 
 
 def _byte_stats(metric_rows: Iterable[Any], config: SweepConfig) -> tuple[ByteStat, ...]:
@@ -985,6 +1115,9 @@ def _byte_stats(metric_rows: Iterable[Any], config: SweepConfig) -> tuple[ByteSt
                     summarize(_pair_sums(captured, "bytes_c2s_wire", "bytes_s2c_wire")).p50
                 ),
                 n_captured=len(captured),
+                client_hello_bytes_p50=_finite(summarize(_column(rows, "client_hello_bytes")).p50),
+                server_flight_bytes_p50=_finite(summarize(_column(rows, "server_flight_bytes")).p50),
+                mss_p50=_finite(summarize(_column(rows, "client_tcpi_snd_mss")).p50),
             )
         )
     return tuple(stats)

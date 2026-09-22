@@ -1,0 +1,64 @@
+# sweep-kem.yaml — DOES ML-KEM-768 COST TLS 1.3 ANYTHING ON THE NETWORK, AND WHERE?
+#
+# Question. Is pure ML-KEM-768 key exchange (Falcon, config `pq_only`) a network bottleneck for a TLS 1.3
+# handshake, relative to X25519 (Sparrow, `classical`)? The project's prior answer (docs/RESULTS-CLIFF.md,
+# docs/MLKEM768-BOTTLENECKS.md) is: not in compute, and not in bytes as such — only once its 1,372 B
+# ClientHello no longer fits one TCP segment. This run re-tests that on a new host at 10,000 trials.
+#
+# Design. The ONLY thing that differs between the two arms is the key exchange: the certificate is held
+# at ECDSA-P256 depth 1 so ML-DSA cannot be mistaken for ML-KEM (the conflation MLKEM768-BOTTLENECKS.md
+# warns about). The link MTU is swept so Falcon's ClientHello crosses the segment boundary; X25519's 220 B
+# ClientHello never does, so it is the placebo across the same MTU range.
+#   MSS = MTU - 52 (TCP timestamps):  1500->1448  1450->1398  |  1400->1348  1360->1308  1280->1228
+#   Falcon ClientHello 1372 B:          1 seg       1 seg      |   2 segs      2 segs      2 segs
+#   Sparrow ClientHello 220 B:          1 seg at every MTU
+# Both arms run inside EVERY netem block, shuffled together, so host drift and the VM's delay bias fall on
+# both arms equally and cancel in every within-block comparison.
+#
+# PRE-REGISTRATION (written before any trial of this file ran):
+#   H0 clean link.  0 % loss: zero retransmissions in every cell, both arms. Anything else = harness fault.
+#   H1 sizes.       Falcon ClientHello 1372 B, Sparrow 220 B, identical at every MTU; Falcon's is 1 data
+#                   segment at MTU 1500/1450 and 2 at 1400/1360/1280 (checked from data_packet_count_c2s).
+#   H2 PRIMARY.     Retransmitting-handshake rate (either end tcpi_total_retrans > 0), lossy cells only
+#                   (loss > 0), pooled over RTT and loss:
+#                     Falcon(split MTUs) - Falcon(unsplit MTUs)  >  Sparrow(split MTUs) - Sparrow(unsplit MTUs)
+#                   i.e. difference-in-differences > 0, one-sided, alpha 0.05, bootstrap CI over trials.
+#                   Prior (cliff.db, 3 kex, 30 reps): DiD +4.18 pp. Expect a smaller-but-positive DiD here
+#                   because pure ML-KEM is the only PQ arm.
+#   H3 placebo.     Sparrow's split-vs-unsplit difference is indistinguishable from 0 (two-sided).
+#   H4 mechanism.   Refined from the Linux source before this run (tcp_schedule_loss_probe inflates a
+#                   single-outstanding-segment PTO by tcp_rto_min, so it fires at the RTO deadline; the first
+#                   RTO is SRTT + max(2*RTT, 200 ms)). Expected recovery time from the original send:
+#                     one-segment ClientHello lost, or segment 2 of 2 lost:  ~220 ms @20 ms RTT, ~300 ms @100
+#                                                                           (up to ~240/~400 if re-armed at an ACK)
+#                     segment 1 of 2 lost, segment 2 delivered (1 SACK -> RACK): ~25 ms @20, ~125 ms @100
+#                     both lost: first retransmit (TLP, packets_out=2) ~42 ms @20, ~202 ms @100
+#                   So the split does NOT make each loss slower; it adds a second loss exposure (~2p vs p per
+#                   ClientHello). The prediction is therefore about RATE (H2) and about the excess-time
+#                   distribution becoming bimodal (a ~1 RTT RACK mode plus the SRTT+200 ms tail mode) at split
+#                   MTUs for Falcon only. Old wording "the ClientHello cannot fast-retransmit" holds only for
+#                   its TAIL segment. tcpi_total_rto is NOT used: those recoveries are mostly TLPs, which it
+#                   does not count (RESULTS-CLIFF §3.6).
+#   Secondary.      Falcon's server flight carries the 1,088 B ciphertext at every MTU (a constant offset
+#                   between arms); the DiD removes it. Medians and percentiles only for latency.
+#
+# Host caveats. Lima VM (Apple Virtualization.framework) on an Apple M4, kernel 7.0, CONFIG_HZ=1000.
+# netem RTT runs ~+3-12 ms above target and drifts (measured in two pilots on 2026-09-22); the tolerance is
+# an absolute 15 ms, which still aborts on a doubled-delay fault at both RTTs. Every block's measured RTT is
+# stored in profile_verifications. NOT comparable with data/*.db; a new baseline on a new host.
+mtus: [1500, 1450, 1400, 1360, 1280]
+latencies_ms: [20, 100]
+jitter_ms: [0]
+losses_pct: [0, 0.5, 1, 2, 5]
+bandwidth_mbit: null
+kex_configs: [classical, pq_only]
+cert_profiles: [ecdsa_p256]
+chain_depths: [1]
+repetitions: 100
+warmup: 10
+pcap: true
+capture_packets: false
+rtt_tolerance: {abs_ms: 15.0, rel: 0.10}
+trial_timeout_s: 20
+loss_probe: true
+notes: "kem: X25519 vs pure ML-KEM-768, ecdsa_p256 held fixed, MTU 1500-1280 across the ClientHello boundary; Lima/vz VM on Apple M4, netem RTT ~+3-12 ms high (tol abs 15 ms); not comparable with data/*.db"

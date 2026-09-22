@@ -272,6 +272,8 @@ svg text.axis-title { fill: var(--muted); font-size: 11px; }
 .keys .rect-key { width: 11px; height: 11px; border-radius: 2px; }
 .small-multiples { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .sm h3 { margin: 0 0 4px; font-size: 12px; font-weight: 600; color: var(--ink-2); }
+#baseline h3 { margin: 16px 0 6px; font-size: 13px; font-weight: 600; color: var(--ink-2); }
+#baseline h3:first-of-type { margin-top: 4px; }
 .fig-empty { color: var(--muted); font-size: 13px; padding: 26px 0; text-align: center; }
 /* One muted line under a figure, same weight as the filter row's hint. */
 .fig-hint { color: var(--muted); font-size: 12px; margin-top: 8px; }
@@ -346,6 +348,11 @@ svg text.axis-title { fill: var(--muted); font-size: 11px; }
 
   <section id="emulation" class="card">
     <h2>network emulation</h2>
+    <div class="table-wrap"></div>
+  </section>
+
+  <section id="baseline" class="card">
+    <h2>this run: packets and loss recovery</h2>
     <div class="table-wrap"></div>
   </section>
 
@@ -1141,6 +1148,210 @@ svg text.axis-title { fill: var(--muted); font-size: 11px; }
     if (failing.length) {
       var reason = typeof failing[0].reason === "string" ? failing[0].reason : "";
       wrap.appendChild(el("div", "note", reason ? "✗ fail: " + reason : ""));
+    }
+  }
+
+  /* The per-run card: what this run's handshake costs in segments, how often it had to
+     retransmit at each network condition, and how far the emulated RTT sat from its target.
+     Everything is a count, a percentage or a median; nothing here pools across configs. */
+  function medianOf(values) {
+    var v = values.filter(isNum).slice().sort(function (a, b) { return a - b; });
+    if (!v.length) { return null; }
+    var mid = Math.floor(v.length / 2);
+    return v.length % 2 ? v[mid] : (v[mid - 1] + v[mid]) / 2;
+  }
+
+  function renderBaseline(state) {
+    var section = $("baseline");
+    if (!section) { return; }
+    var wrap = section.querySelector(".table-wrap");
+    if (!wrap) { return; }
+    clear(wrap);
+    var codenames = codenamesOf(state);
+    var run = state.run || {};
+    if (typeof run.notes === "string" && run.notes) {
+      wrap.appendChild(el("div", "note", "run notes: " + run.notes));
+    }
+
+    /* 0. the ClientHello segment boundary: one row per MTU, one column group per key exchange.
+       A config's ClientHello is "split" at an MTU when it needs more than one segment there. */
+    var boundary = listOf(state, "boundary");
+    var mtus = uniqueSorted(boundary.map(function (b) { return b.mtu; })).reverse();
+    var multiMtu = mtus.length > 1;
+    if (boundary.length) {
+      var configs = [];
+      boundary.forEach(function (b) {
+        var id = b.kex + "|" + b.cert_profile + "|" + b.chain_depth;
+        if (configs.indexOf(id) < 0) { configs.push(id); }
+      });
+      var pick = function (id, mtu) {
+        return boundary.filter(function (b) {
+          return b.kex + "|" + b.cert_profile + "|" + b.chain_depth === id && b.mtu === mtu;
+        })[0];
+      };
+      var segs = function (b) {
+        return b && isNum(b.client_hello_bytes_p50) && isNum(b.mss_p50) && b.mss_p50 > 0
+          ? Math.ceil(b.client_hello_bytes_p50 / b.mss_p50) : null;
+      };
+      var rateText = function (k, n) { return n ? fmt.num(100 * k / n, 2) + " % (" + k + "/" + n + ")" : DASH; };
+      wrap.appendChild(el("h3", null, "ClientHello segment boundary — lossy cells, all RTTs pooled"));
+      var bColumns = [{ label: "link MTU" }, { label: "MSS (B)" }];
+      configs.forEach(function (id) {
+        var name = labelFor(id.split("|")[0], codenames);
+        bColumns.push({ label: name + " CH segments" });
+        bColumns.push({ label: name + " retransmitted" });
+      });
+      var bRows = mtus.map(function (mtu) {
+        var mss = null;
+        var row = [fmt.int(mtu)];
+        var cellsOut = [];
+        configs.forEach(function (id) {
+          var b = pick(id, mtu);
+          if (b && isNum(b.mss_p50)) { mss = b.mss_p50; }
+          var sg = segs(b);
+          cellsOut.push({ value: sg === null ? DASH : String(sg), cls: sg !== null && sg > 1 ? "warnish" : null });
+          cellsOut.push(b ? rateText(b.lossy_retrans, b.lossy_n) : DASH);
+        });
+        return { cells: row.concat([fmt.int(mss)], cellsOut) };
+      });
+      wrap.appendChild(buildTable(bColumns, bRows));
+
+      /* live difference-in-differences: split vs unsplit MTUs, defined by the config whose
+         ClientHello splits somewhere; every other config is its placebo over the same MTUs */
+      var treated = configs.filter(function (id) {
+        return mtus.some(function (m) { var sg = segs(pick(id, m)); return sg !== null && sg > 1; });
+      });
+      if (multiMtu && treated.length === 1 && configs.length > 1) {
+        var splitMtus = mtus.filter(function (m) { var sg = segs(pick(treated[0], m)); return sg !== null && sg > 1; });
+        var pool = function (id, inSplit) {
+          var n = 0, k = 0;
+          mtus.forEach(function (m) {
+            if ((splitMtus.indexOf(m) >= 0) !== inSplit) { return; }
+            var b = pick(id, m);
+            if (b) { n += b.lossy_n; k += b.lossy_retrans; }
+          });
+          return { n: n, k: k, p: n ? 100 * k / n : null };
+        };
+        var lines = configs.map(function (id) {
+          var sp = pool(id, true), un = pool(id, false);
+          var d = isNum(sp.p) && isNum(un.p) ? sp.p - un.p : null;
+          return { id: id, sp: sp, un: un, d: d };
+        });
+        var dRows = lines.map(function (x) {
+          return { cells: [
+            { value: labelFor(x.id.split("|")[0], codenames) + (x.id === treated[0] ? " (splits)" : " (placebo)") },
+            rateText(x.un.k, x.un.n), rateText(x.sp.k, x.sp.n),
+            x.d === null ? DASH : (x.d >= 0 ? "+" : "") + fmt.num(x.d, 2) + " pp"
+          ] };
+        });
+        wrap.appendChild(buildTable([
+          { label: "config", text: true }, { label: "unsplit MTUs" }, { label: "split MTUs (" + splitMtus.join(", ") + ")" },
+          { label: "split − unsplit" }
+        ], dRows));
+        var t = lines.filter(function (x) { return x.id === treated[0]; })[0];
+        var others = lines.filter(function (x) { return x.id !== treated[0] && x.d !== null; });
+        if (t && t.d !== null && others.length) {
+          var did = t.d - others[0].d;
+          wrap.appendChild(el("div", "note",
+            "live difference-in-differences (" + labelFor(treated[0].split("|")[0], codenames) + " − "
+            + labelFor(others[0].id.split("|")[0], codenames) + "): " + (did >= 0 ? "+" : "") + fmt.num(did, 2)
+            + " pp. A progress indicator only — the pre-registered test (sweep-kem.yaml H2) adds a bootstrap CI."));
+        }
+      }
+      var clean = boundary.reduce(function (acc, b) { return [acc[0] + b.clean_n, acc[1] + b.clean_retrans]; }, [0, 0]);
+      wrap.appendChild(el("div", "note",
+        "CH segments = ceil(ClientHello bytes / MSS); highlighted when the ClientHello no longer fits one segment. "
+        + "Clean-link null (0 % loss): " + clean[1] + " retransmitting of " + clean[0] + " — must stay 0."));
+    }
+
+    /* 1. packet budget, per protocol cell */
+    var bytes = listOf(state, "bytes");
+    if (bytes.length) {
+      wrap.appendChild(el("h3", null, "packet budget (median over measured trials" + (multiMtu ? ", all MTUs pooled" : "") + ")"));
+      var budget = bytes.map(function (b) {
+        var mss = numOrNull(b.mss_p50);
+        var ch = numOrNull(b.client_hello_bytes_p50);
+        var flight = numOrNull(b.server_flight_bytes_p50);
+        var chSeg = mss && ch !== null ? Math.ceil(ch / mss) : null;
+        var flSeg = mss && flight !== null ? Math.ceil(flight / mss) : null;
+        var iw = mss ? 10 * mss : null;
+        return { cells: [
+          { value: labelFor(b.kex, codenames) + " · " + b.cert_profile + " · d" + b.chain_depth },
+          fmt.int(ch), fmt.int(mss), fmt.int(chSeg),
+          fmt.int(flight), fmt.int(flSeg),
+          iw && flight !== null ? fmt.num(100 * flight / iw, 1) + " %" : DASH
+        ] };
+      });
+      wrap.appendChild(buildTable([
+        { label: "cell", text: true }, { label: "ClientHello (B)" }, { label: "MSS (B)" },
+        { label: "ClientHello segments" }, { label: "server flight (B)" }, { label: "flight segments" },
+        { label: "flight / initial window" }
+      ], budget));
+      wrap.appendChild(el("div", "note",
+        "segments = ceil(bytes / MSS). A ClientHello of more than one segment cannot fast-retransmit "
+        + "and pays the retransmission timer on loss; the initial window is taken as 10 × MSS (Linux default)."));
+    }
+
+    /* 2. retransmitting handshakes: loss (rows) x latency (columns), one table per protocol cell */
+    var cells = listOf(state, "cells");
+    var groups = {};
+    cells.forEach(function (c) {
+      var key = c.kex + "|" + c.cert_profile + "|" + c.chain_depth;
+      (groups[key] = groups[key] || []).push(c);
+    });
+    Object.keys(groups).forEach(function (key) {
+      var group = groups[key];
+      var lat = uniqueSorted(group.map(function (c) { return c.latency_ms; }));
+      var loss = uniqueSorted(group.map(function (c) { return c.loss_pct; }));
+      var first = group[0];
+      wrap.appendChild(el("h3", null, "handshakes that retransmitted (%) — "
+        + labelFor(first.kex, codenames) + " · " + first.cert_profile + " · d" + first.chain_depth
+        + (multiMtu ? " — all MTUs pooled" : "")));
+      var columns = [{ label: "loss / direction", text: true }].concat(
+        lat.map(function (l) { return { label: fmt.trim(l, 1) + " ms" }; }),
+        [{ label: "all RTTs" }]);
+      var body = loss.map(function (lp) {
+        var n = 0, k = 0;
+        var row = lat.map(function (l) {
+          var c = group.filter(function (x) { return x.latency_ms === l && x.loss_pct === lp; })[0];
+          if (!c || !c.retrans_n) { return DASH; }
+          n += c.retrans_n; k += c.retrans_trials;
+          return fmt.num(100 * c.retrans_trials / c.retrans_n, 1) + " (" + c.retrans_trials + "/" + c.retrans_n + ")";
+        });
+        return { cells: [{ value: fmt.trim(lp, 1) + " %" }].concat(row,
+          [n ? fmt.num(100 * k / n, 1) + " (" + k + "/" + n + ")" : DASH]) };
+      });
+      wrap.appendChild(buildTable(columns, body));
+    });
+    if (cells.length) {
+      wrap.appendChild(el("div", "note",
+        "a handshake counts as retransmitted when either end's kernel tcpi_total_retrans is above zero "
+        + "(the authoritative counter, DESIGN §13.4); k/n per cell, warm-ups and failures excluded. "
+        + "0 % loss must read 0 — anything else is a harness fault."));
+    }
+
+    /* 3. emulation bias: measured minus configured RTT, per configured RTT */
+    var emu = listOf(state, "emulation");
+    var rtts = uniqueSorted(emu.map(function (r) { return numOrNull(r.configured_rtt_ms); }).filter(isNum));
+    if (rtts.length) {
+      wrap.appendChild(el("h3", null, "emulated RTT bias (measured median − configured)"));
+      var biasRows = rtts.map(function (rtt) {
+        var deltas = emu.filter(function (r) { return r.configured_rtt_ms === rtt; })
+          .map(function (r) { return numOrNull(r.delta_ms); }).filter(isNum);
+        var med = medianOf(deltas);
+        return { cells: [
+          fmt.trim(rtt, 1) + " ms", fmt.int(deltas.length),
+          med === null ? DASH : (med >= 0 ? "+" : "") + fmt.num(med, 2) + " ms",
+          deltas.length ? fmt.num(Math.min.apply(null, deltas), 2) + " … " + fmt.num(Math.max.apply(null, deltas), 2) : DASH,
+          med === null || !rtt ? DASH : (med >= 0 ? "+" : "") + fmt.num(100 * med / rtt, 1) + " %"
+        ] };
+      });
+      wrap.appendChild(buildTable([
+        { label: "configured RTT" }, { label: "blocks verified" }, { label: "median Δ" },
+        { label: "Δ range (ms)" }, { label: "median Δ / RTT" }
+      ], biasRows));
+      wrap.appendChild(el("div", "note",
+        "every block's own measured RTT is stored in profile_verifications; quote latency results against it, not the configured value."));
     }
   }
 
@@ -2028,6 +2239,7 @@ svg text.axis-title { fill: var(--muted); font-size: 11px; }
     renderHero(state);
     renderLegend(state);
     renderEmulation(state);
+    renderBaseline(state);
     renderFilters(state);
     renderChartA(state);
     renderChartB(state);

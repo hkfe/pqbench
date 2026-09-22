@@ -269,6 +269,9 @@ def _restore_recovery_arm(sock: socket.socket, info: dict) -> None:
 
 
 def _tcp_info(sock: socket.socket) -> dict | None:
+    # `socket.TCP_INFO` is Linux-only; off Linux the counters are absent, never invented (tcpinfo.rs).
+    if not hasattr(socket, "TCP_INFO"):
+        return None
     try:
         raw = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 232)
     except OSError:
