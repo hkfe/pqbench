@@ -2088,3 +2088,17 @@ depend on it, so I7 writes it from the storage contract).
     `runs/<db stem>/<run_id>/pcaps/`, and a new (non-resume) run whose capture directory already holds
     files is closed as `aborted` and exits 2 before any trial. `pcap_path` values in databases written
     before this entry still point at the old shared layout.
+36. **Two more key-exchange configs: `pq_only_512` (MLKEM512, 0x0200, "Kestrel") and `hybrid_p256`
+    (SecP256r1MLKEM768, 0x11eb, "Harrier").** Added for the key-exchange suite, following the
+    `pq_only_1024` precedent: optional (never in `REQUIRED_KEX_CONFIGS`), next free palette slots 5 and
+    6 (no published colour moves), CLI spelling with underscores. Two facts a reader needs:
+    * **rustls 0.23.45 names MLKEM512 but ships no group for it**, so `pqbench-core/src/mlkem512.rs` is
+      a line-for-line mirror of rustls's own `pq/mlkem.rs` over `aws_lc_rs::kem::ML_KEM_512`; all
+      cryptography is aws-lc's, and `fips()` is left `false`. A unit test checks the FIPS 203 sizes
+      (800 B key, 768 B ciphertext) and a full client/server secret agreement; the loopback matrix runs
+      real handshakes for all six configs and asserts the ClientHello differences are exactly
+      1184 − 800 = 384 B (vs `pq_only`) and 65 − 32 = 33 B (vs `hybrid`).
+    * **Group-name spelling follows rustls** (`secp256r1MLKEM768`) because the core reports rustls's
+      names and the integration test compares them; the IANA spelling is SecP256r1MLKEM768.
+    Palette slots 5–6 (`#8a5cd8`/`#9b6ee6`, `#d6337f`/`#e04a8f`) were **not** put through the all-pairs
+    contrast validation slots 1–4 had; check them before publishing a figure that uses them.

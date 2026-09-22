@@ -703,7 +703,7 @@ class TestPlotter:
         assert first.csv.read_bytes() == second.csv.read_bytes()
 
     def test_kex_colours_are_fixed_per_group(self) -> None:
-        assert list(KEX_STYLE) == ["classical", "hybrid", "pq_only", "pq_only_1024"]
+        assert list(KEX_STYLE) == ["classical", "hybrid", "pq_only", "pq_only_1024", "pq_only_512", "hybrid_p256"]
         assert len({colour for colour, _ in KEX_STYLE.values()}) == len(KEX_STYLE)
 
     def test_csv_row_formatting(self) -> None:
@@ -944,12 +944,12 @@ class TestCodenameLabels:
     """DASHBOARD-DESIGN section 1.1: codenames in every human-facing string, config names in the data."""
 
     def test_kex_style_colours_are_the_fixed_codename_palette_slots(self) -> None:
-        assert list(KEX_STYLE) == list(ordered_configs()) == ["classical", "hybrid", "pq_only", "pq_only_1024"]
+        assert list(KEX_STYLE) == list(ordered_configs()) == ["classical", "hybrid", "pq_only", "pq_only_1024", "pq_only_512", "hybrid_p256"]
         colours = [colour for colour, _ in KEX_STYLE.values()]
         assert colours == [CODENAMES[kex].color_light for kex in KEX_STYLE]
         # slots 1, 2, 3, 4, never cycled and never re-ranked when a config is added
-        assert colours == ["#2a78d6", "#eb6834", "#1baf7a", "#eda100"]
-        assert [marker for _, marker in KEX_STYLE.values()] == ["o", "s", "^", "D"]
+        assert colours == ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#8a5cd8", "#d6337f"]
+        assert [marker for _, marker in KEX_STYLE.values()] == ["o", "s", "^", "D", "v", "P"]
         assert FALLBACK_STYLE[0] not in colours, "the unknown-config grey is not a palette slot"
 
     def test_fig1_and_fig2_legend_entries_are_codename_slash_cert(

@@ -412,8 +412,9 @@ class CellProfile:
 
 
 def _default_cell(kex: str, cert: str, depth: int) -> CellProfile:
-    base_frames = {"classical": 7, "hybrid": 9, "pq_only": 9, "pq_only_1024": 10}.get(kex, 9)
-    base_flight = {"classical": 1300, "hybrid": 2400, "pq_only": 2400, "pq_only_1024": 2900}.get(kex, 2400)
+    base_frames = {"classical": 7, "hybrid": 9, "pq_only": 9, "pq_only_1024": 10, "pq_only_512": 9, "hybrid_p256": 9}.get(kex, 9)
+    base_flight = {"classical": 1300, "hybrid": 2400, "pq_only": 2400, "pq_only_1024": 2900, "pq_only_512": 2100,
+                   "hybrid_p256": 2450}.get(kex, 2400)
     if cert == "mldsa44":
         # ML-DSA-44: ~5.5 KB and ~3 payload segments more per certificate (signature + public key)
         return CellProfile(base_frames + 3 * depth, base_flight + 5500 * depth, 0.003)

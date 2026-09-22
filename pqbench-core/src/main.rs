@@ -8,6 +8,7 @@ mod config;
 mod counting;
 mod error;
 mod handshake;
+mod mlkem512;
 mod result;
 mod rto;
 mod tcpinfo;

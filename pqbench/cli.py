@@ -112,7 +112,7 @@ SELFTEST_MIN_GAPS = 3
 #: the MSS; anything else is reported as ragged rather than silently rounded.
 GAP_MSS_TOLERANCE = 0.02
 
-KEX_CONFIG_NAMES: tuple[str, ...] = ("classical", "hybrid", "pq_only", "pq_only_1024")
+KEX_CONFIG_NAMES: tuple[str, ...] = ("classical", "hybrid", "pq_only", "pq_only_1024", "pq_only_512", "hybrid_p256")
 CERT_PROFILE_NAMES: tuple[str, ...] = ("ecdsa_p256", "mldsa44")
 
 #: SPEC §3.1: the linked provider MUST offer X25519 (``classical``) and X25519MLKEM768 (``hybrid``);

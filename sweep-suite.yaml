@@ -1,0 +1,48 @@
+# sweep-suite.yaml — THE KEY-EXCHANGE SUITE: 10,000 handshakes per key exchange, browser-size ClientHellos.
+#
+# Six key exchanges, all interleaved inside every netem block (ECDSA-P256 depth 1, MTU 1500, MSS 1448,
+# every hello padded by the same 345 B — DESIGN §13.33; codenames §13.36):
+#   classical     Sparrow  X25519              220 + 345 =   565 B -> 1 segment
+#   pq_only_512   Kestrel  MLKEM512             988 + 345 = 1,333 B -> 1 segment
+#   pq_only       Falcon   MLKEM768           1,372 + 345 = 1,717 B -> 2 segments
+#   pq_only_1024  Condor   MLKEM1024          1,756 + 345 = 2,101 B -> 2 segments
+#   hybrid        Osprey   X25519MLKEM768     1,404 + 345 = 1,749 B -> 2 segments (what browsers ship)
+#   hybrid_p256   Harrier  SecP256r1MLKEM768  1,437 + 345 = 1,782 B -> 2 segments
+# Server flights (ECDSA): classical ~755 B; ML-KEM-512 ~1,491 B and ML-KEM-768 ~1,811 B are BOTH 2 data
+# segments, so Kestrel vs Falcon differ in segment count on the CLIENT side only.
+#
+# PRE-REGISTRATION (written before any trial of this file ran):
+#   H0 clean link. 0 % loss: zero retransmissions in every cell, all six configs.
+#   H1 sizes.      client_hello_bytes and ClientHello segment counts exactly as tabled above.
+#   H2 PRIMARY.    Meta's question (they run Kyber-512 internally so the key fits one packet): does the
+#                  smaller parameter set avoid the cost? Retransmitting-handshake rate (either end
+#                  tcpi_total_retrans > 0), lossy cells pooled: Falcon (ML-KEM-768, 2-segment hello) >
+#                  Kestrel (ML-KEM-512, 1-segment hello), one-sided alpha 0.05, bootstrap CI.
+#   H3 segments not bytes. Among the 2-segment hellos (Falcon, Condor, Osprey, Harrier) no difference is
+#                  expected even though Condor's hello is 384 B larger than Falcon's; two-sided, Holm-
+#                  corrected across the pairwise contrasts. Kestrel vs Sparrow (both 1-segment hellos)
+#                  differ only by Kestrel's larger server flight (2 segments vs 1): Kestrel > Sparrow expected.
+#   H4 mechanism.  The fast (~1.25 RTT, SACK -> RACK) recovery mode appears only for the 2-segment hellos;
+#                  1-segment hellos (Sparrow, Kestrel) show the SRTT+max(2*RTT,200 ms) timer mode only.
+#   Power:         ~7,500 measured lossy trials per config; a 2 pp difference at ~10-15 % has power > 0.9.
+#
+# Host caveats: Lima VM (Apple Virtualization.framework) on an Apple M4; lima-guestagent stopped so chrony
+# alone keeps the clock (no wall-clock steps; see RESULTS-BROWSER.md); netem RTT ~+3-6 ms high. Confirm zero
+# clock steps over the run window before analysis. NOT comparable with data/*.db.
+mtu: 1500
+latencies_ms: [20, 100]
+jitter_ms: [0]
+losses_pct: [0, 1, 2, 5]
+bandwidth_mbit: null
+kex_configs: [classical, pq_only_512, pq_only, pq_only_1024, hybrid, hybrid_p256]
+cert_profiles: [ecdsa_p256]
+chain_depths: [1]
+client_hello_extra_bytes: 345
+repetitions: 1250
+warmup: 10
+pcap: true
+capture_packets: false
+rtt_tolerance: {abs_ms: 15.0, rel: 0.10}
+trial_timeout_s: 20
+loss_probe: true
+notes: "suite: 10,000 handshakes per key exchange (X25519, ML-KEM-512/768/1024, X25519MLKEM768, SecP256r1MLKEM768), browser-size ClientHellos (+345 B, DESIGN 13.33) at MTU 1500; Lima/vz VM on Apple M4, guest agent stopped; not comparable with data/*.db"

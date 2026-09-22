@@ -63,7 +63,7 @@ LOG = logging.getLogger(__name__)
 
 #: Marker per config, in the same FIXED slot order as :func:`~pqbench.codenames.ordered_configs`.
 KEX_MARKERS: Final[Mapping[str, str]] = MappingProxyType(
-    {"classical": "o", "hybrid": "s", "pq_only": "^", "pq_only_1024": "D"}
+    {"classical": "o", "hybrid": "s", "pq_only": "^", "pq_only_1024": "D", "pq_only_512": "v", "hybrid_p256": "P"}
 )
 
 KEX_STYLE: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(

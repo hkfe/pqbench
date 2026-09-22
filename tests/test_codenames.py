@@ -72,10 +72,32 @@ EXPECTED: tuple[Codename, ...] = (
         "1568-byte encapsulation key makes it the only config whose ClientHello needs two segments at "
         "a 1500-byte MTU.",
     ),
+    Codename(
+        "pq_only_512",
+        "Kestrel",
+        "MLKEM512",
+        0x0200,
+        5,
+        "#8a5cd8",
+        "#9b6ee6",
+        "MLKEM512 (0x0200): pure post-quantum key exchange at the smallest ML-KEM parameter set; its "
+        "800-byte encapsulation key keeps a browser-size ClientHello inside one packet at a 1500-byte MTU.",
+    ),
+    Codename(
+        "hybrid_p256",
+        "Harrier",
+        "secp256r1MLKEM768",
+        0x11EB,
+        6,
+        "#d6337f",
+        "#e04a8f",
+        "secp256r1MLKEM768 (0x11eb): the other standardised ML-KEM-768 hybrid, pairing it with a 65-byte "
+        "P-256 share instead of X25519.",
+    ),
 )
 
-LIGHT_HEXES = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100")
-DARK_HEXES = ("#3987e5", "#d95926", "#199e70", "#c98500")
+LIGHT_HEXES = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#8a5cd8", "#d6337f")
+DARK_HEXES = ("#3987e5", "#d95926", "#199e70", "#c98500", "#9b6ee6", "#e04a8f")
 
 
 # --------------------------------------------------------------------------------------
@@ -93,7 +115,7 @@ def test_codename_field_order_is_the_contract() -> None:
 
 def test_codenames_match_the_fixed_table_exactly() -> None:
     assert tuple(CODENAMES.values()) == EXPECTED
-    assert list(CODENAMES) == ["classical", "hybrid", "pq_only", "pq_only_1024"]
+    assert list(CODENAMES) == ["classical", "hybrid", "pq_only", "pq_only_1024", "pq_only_512", "hybrid_p256"]
     for codename in CODENAMES.values():
         assert CODENAMES[codename.config] is codename
 
@@ -109,7 +131,7 @@ def test_group_name_and_codepoint_are_derived_from_profiles() -> None:
 
 
 def test_slots_and_colours_are_fixed_in_order() -> None:
-    assert [c.slot for c in CODENAMES.values()] == [1, 2, 3, 4]
+    assert [c.slot for c in CODENAMES.values()] == [1, 2, 3, 4, 5, 6]
     assert tuple(c.color_light for c in CODENAMES.values()) == LIGHT_HEXES
     assert tuple(c.color_dark for c in CODENAMES.values()) == DARK_HEXES
     assert len(set(LIGHT_HEXES) | set(DARK_HEXES)) == 2 * len(CODENAMES), "two distinct hexes per config"
@@ -119,7 +141,7 @@ def test_slots_and_colours_are_fixed_in_order() -> None:
 
 
 def test_codepoint_hex_rendering() -> None:
-    assert [c.codepoint_hex for c in CODENAMES.values()] == ["0x001d", "0x11ec", "0x0201", "0x0202"]
+    assert [c.codepoint_hex for c in CODENAMES.values()] == ["0x001d", "0x11ec", "0x0201", "0x0202", "0x0200", "0x11eb"]
     assert CODENAMES["classical"].codepoint == 29
     assert CODENAMES["hybrid"].codepoint == 4588
     assert CODENAMES["pq_only"].codepoint == 513
@@ -189,7 +211,7 @@ def test_codename_validation_rejects_bad_fields() -> None:
 def test_slot_order_validation_rejects_cycling_and_reranking() -> None:
     validate = codenames_module._validate_slot_order
     validate(CODENAMES)  # the shipped table passes
-    classical, hybrid, pq_only, pq_only_1024 = CODENAMES.values()
+    classical, hybrid, pq_only, pq_only_1024, *_ = CODENAMES.values()
     with pytest.raises(ValueError, match="fixed order"):
         validate({"hybrid": hybrid, "classical": classical, "pq_only": pq_only, "pq_only_1024": pq_only_1024})
     with pytest.raises(ValueError, match="fixed order"):
@@ -212,7 +234,7 @@ def _slot_colours(slot: int) -> dict[str, str]:
 
 
 def test_ordered_configs() -> None:
-    assert ordered_configs() == ("classical", "hybrid", "pq_only", "pq_only_1024")
+    assert ordered_configs() == ("classical", "hybrid", "pq_only", "pq_only_1024", "pq_only_512", "hybrid_p256")
     assert ordered_configs() == tuple(CODENAMES)
     assert isinstance(ordered_configs(), tuple)
 

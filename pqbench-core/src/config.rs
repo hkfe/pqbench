@@ -41,15 +41,28 @@ pub enum KeyExchangeConfig {
     #[value(name = "pq_only_1024")]
     #[serde(rename = "pq_only_1024")]
     PqOnly1024,
+    /// MLKEM512 (0x0200) — pure post-quantum at the smallest ML-KEM parameter set (800 B
+    /// encapsulation key). rustls ships no group for it, so it is [`crate::mlkem512`]
+    /// (DESIGN.md §13.36).
+    #[value(name = "pq_only_512")]
+    #[serde(rename = "pq_only_512")]
+    PqOnly512,
+    /// SecP256r1MLKEM768 (0x11eb) — the other standardised ML-KEM-768 hybrid (a 65 B P-256
+    /// share in place of X25519's 32 B).
+    #[value(name = "hybrid_p256")]
+    #[serde(rename = "hybrid_p256")]
+    HybridP256,
 }
 
 impl KeyExchangeConfig {
     /// Every config, in canonical order.
-    pub const ALL: [KeyExchangeConfig; 4] = [
+    pub const ALL: [KeyExchangeConfig; 6] = [
         Self::Classical,
         Self::Hybrid,
         Self::PqOnly,
         Self::PqOnly1024,
+        Self::PqOnly512,
+        Self::HybridP256,
     ];
 
     /// The config name: `classical` | `hybrid` | `pq_only` | `pq_only_1024`.
@@ -59,6 +72,8 @@ impl KeyExchangeConfig {
             Self::Hybrid => "hybrid",
             Self::PqOnly => "pq_only",
             Self::PqOnly1024 => "pq_only_1024",
+            Self::PqOnly512 => "pq_only_512",
+            Self::HybridP256 => "hybrid_p256",
         }
     }
 
@@ -69,6 +84,8 @@ impl KeyExchangeConfig {
             Self::Hybrid => 0x11ec,
             Self::PqOnly => 0x0201,
             Self::PqOnly1024 => 0x0202,
+            Self::PqOnly512 => 0x0200,
+            Self::HybridP256 => 0x11eb,
         }
     }
 
@@ -79,6 +96,8 @@ impl KeyExchangeConfig {
             Self::Hybrid => "X25519MLKEM768",
             Self::PqOnly => "MLKEM768",
             Self::PqOnly1024 => "MLKEM1024",
+            Self::PqOnly512 => "MLKEM512",
+            Self::HybridP256 => "secp256r1MLKEM768", // rustls's spelling of IANA SecP256r1MLKEM768
         }
     }
 
@@ -89,6 +108,9 @@ impl KeyExchangeConfig {
 
     /// Searches `rustls::crypto::aws_lc_rs::ALL_KX_GROUPS` for [`Self::expected_codepoint`].
     pub fn kx_group(self) -> Result<&'static dyn SupportedKxGroup, PqbenchError> {
+        if self == Self::PqOnly512 {
+            return Ok(crate::mlkem512::MLKEM512);
+        }
         let want = self.expected_codepoint();
         aws_lc_rs::ALL_KX_GROUPS
             .iter()
@@ -535,7 +557,14 @@ mod tests {
             KeyExchangeConfig::ALL
                 .map(KeyExchangeConfig::as_str)
                 .to_vec(),
-            vec!["classical", "hybrid", "pq_only", "pq_only_1024"]
+            vec![
+                "classical",
+                "hybrid",
+                "pq_only",
+                "pq_only_1024",
+                "pq_only_512",
+                "hybrid_p256"
+            ]
         );
         assert_eq!(
             KeyExchangeConfig::ALL[..3]
@@ -544,6 +573,21 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![0x001d, 0x11ec, 0x0201]
         );
+    }
+
+    /// DESIGN.md §13.36: the two added configs spell themselves with underscores, map to their
+    /// FIPS 203 / IANA codepoints, and resolve to a usable group.
+    #[test]
+    fn pq_only_512_and_hybrid_p256_map_to_their_groups() {
+        for (name, cp) in [("pq_only_512", 0x0200), ("hybrid_p256", 0x11eb)] {
+            let c = KeyExchangeConfig::from_str(name, false).unwrap();
+            assert_eq!(c.as_str(), name);
+            assert_eq!(c.expected_codepoint(), cp);
+            assert_eq!(KeyExchangeConfig::from_codepoint(cp), Some(c));
+            assert_eq!(u16::from(c.kx_group().unwrap().name()), cp);
+            assert_eq!(serde_json::to_string(&c).unwrap(), format!("\"{name}\""));
+        }
+        assert!(KeyExchangeConfig::from_str("pq-only-512", false).is_err());
     }
 
     #[test]

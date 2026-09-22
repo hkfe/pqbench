@@ -30,6 +30,8 @@
   --s2: #eb6834;
   --s3: #1baf7a;
   --s4: #eda100;
+  --s5: #8a5cd8;
+  --s6: #d6337f;
   --good: #0ca30c;
   --warning: #fab219;
   --serious: #ec835a;
@@ -59,6 +61,8 @@
     --s2: #d95926;
     --s3: #199e70;
     --s4: #c98500;
+    --s5: #9b6ee6;
+    --s6: #e04a8f;
     --good-text: #0ca30c;
     --track: #184f95;
   }
@@ -78,6 +82,8 @@
   --s2: #d95926;
   --s3: #199e70;
   --s4: #c98500;
+  --s5: #9b6ee6;
+  --s6: #e04a8f;
   --good-text: #0ca30c;
   --track: #184f95;
 }
@@ -411,8 +417,8 @@ svg text.axis-title { fill: var(--muted); font-size: 11px; }
   var NBHY = "\u2011";                 /* non-breaking hyphen ("warm-up") */
   var MSG_NO_CELLS = "no measured trials yet (warm-ups only)";
   var MSG_NO_FILTER = "no data for this filter";
-  var CONFIG_ORDER = ["classical", "hybrid", "pq_only", "pq_only_1024"];
-  var SLOT_TOKEN = { 1: "--s1", 2: "--s2", 3: "--s3", 4: "--s4" };
+  var CONFIG_ORDER = ["classical", "hybrid", "pq_only", "pq_only_1024", "pq_only_512", "hybrid_p256"];
+  var SLOT_TOKEN = { 1: "--s1", 2: "--s2", 3: "--s3", 4: "--s4", 5: "--s5", 6: "--s6" };
 
   /* Chart A's two metrics.  A post-quantum handshake sends more packets, so
      under loss it is likelier to lose one and wait out a retransmission

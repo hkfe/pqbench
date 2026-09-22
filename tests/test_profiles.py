@@ -27,7 +27,7 @@ from pqbench.profiles import (
 
 
 def test_kex_config_values_match_core_cli_spelling() -> None:
-    assert [k.value for k in KexConfig] == ["classical", "hybrid", "pq_only", "pq_only_1024"]
+    assert [k.value for k in KexConfig] == ["classical", "hybrid", "pq_only", "pq_only_1024", "pq_only_512", "hybrid_p256"]
     assert KexConfig("pq_only") is KexConfig.PQ_ONLY
     assert str(KexConfig.PQ_ONLY) == "pq_only"  # StrEnum: usable directly as argv
     # pq_only_1024 follows the same underscore spelling; clap would otherwise say `pq-only-1024`

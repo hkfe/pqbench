@@ -59,6 +59,10 @@ class KexConfig(enum.StrEnum):
     HYBRID = "hybrid"
     PQ_ONLY = "pq_only"
     PQ_ONLY_1024 = "pq_only_1024"
+    #: ML-KEM-512 (0x0200, 800 B key): the smallest ML-KEM parameter set (DESIGN §13.36)
+    PQ_ONLY_512 = "pq_only_512"
+    #: SecP256r1MLKEM768 (0x11eb): the other standardised ML-KEM-768 hybrid (DESIGN §13.36)
+    HYBRID_P256 = "hybrid_p256"
 
 
 class CertProfile(enum.StrEnum):
@@ -111,6 +115,8 @@ KEX_GROUP_NAMES: Final[Mapping[KexConfig, str]] = MappingProxyType(
         KexConfig.HYBRID: "X25519MLKEM768",
         KexConfig.PQ_ONLY: "MLKEM768",
         KexConfig.PQ_ONLY_1024: "MLKEM1024",
+        KexConfig.PQ_ONLY_512: "MLKEM512",
+        KexConfig.HYBRID_P256: "secp256r1MLKEM768",  # rustls's spelling of IANA SecP256r1MLKEM768
     }
 )
 #: Config name -> TLS NamedGroup codepoint.
@@ -120,6 +126,8 @@ KEX_CODEPOINTS: Final[Mapping[KexConfig, int]] = MappingProxyType(
         KexConfig.HYBRID: 0x11EC,
         KexConfig.PQ_ONLY: 0x0201,
         KexConfig.PQ_ONLY_1024: 0x0202,
+        KexConfig.PQ_ONLY_512: 0x0200,
+        KexConfig.HYBRID_P256: 0x11EB,
     }
 )
 

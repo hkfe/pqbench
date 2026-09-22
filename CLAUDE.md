@@ -69,4 +69,5 @@ Display labels only. Canonical names stay `classical` / `hybrid` / `pq_only` in
 config, CLI and database. Source of truth: `pqbench/codenames.py`.
 
 Sparrow = X25519 · Osprey = X25519MLKEM768 · Falcon = MLKEM768 ·
-Condor = MLKEM1024 (optional, excluded from experiments).
+Condor = MLKEM1024 · Kestrel = MLKEM512 · Harrier = SecP256r1MLKEM768 (the last three optional;
+Condor was excluded from the reference-box experiments, all six run in `sweep-suite.yaml`).

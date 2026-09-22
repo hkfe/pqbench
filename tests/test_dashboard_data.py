@@ -244,7 +244,7 @@ def test_codenames_are_complete_and_flag_the_grid(fixture_payload: dict[str, Any
     assert codenames["hybrid"]["codepoint"] == 0x11EC
     assert codenames["hybrid"]["codepoint_hex"] == "0x11ec"
     assert codenames["hybrid"]["color_light"] == "#eb6834"
-    assert [codenames[name]["slot"] for name in ordered_configs()] == [1, 2, 3, 4]
+    assert [codenames[name]["slot"] for name in ordered_configs()] == [1, 2, 3, 4, 5, 6]
     assert codenames["classical"]["in_grid"] is True
     assert codenames["hybrid"]["in_grid"] is True
     assert codenames["pq_only"]["in_grid"] is False  # the fixture grid has two kex configs

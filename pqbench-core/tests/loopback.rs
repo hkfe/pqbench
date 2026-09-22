@@ -232,6 +232,8 @@ fn assert_success_pair(client: &Value, server: &Value, kex: &str, depth: u64, ch
         "hybrid" => ("X25519MLKEM768", 0x11ec),
         "pq_only" => ("MLKEM768", 0x0201),
         "pq_only_1024" => ("MLKEM1024", 0x0202),
+        "pq_only_512" => ("MLKEM512", 0x0200),
+        "hybrid_p256" => ("secp256r1MLKEM768", 0x11eb),
         other => panic!("unknown kex {other}"),
     };
     for v in [client, server] {
@@ -306,12 +308,22 @@ fn list_groups_reports_every_config() {
     assert_eq!(v["schema_version"], SCHEMA_VERSION);
     assert_eq!(v["provider_name"], "aws-lc-rs");
     let configs = v["configs"].as_array().unwrap();
-    assert_eq!(configs.len(), 4);
+    assert_eq!(configs.len(), 6);
     let names: Vec<&str> = configs
         .iter()
         .map(|c| c["config_name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["classical", "hybrid", "pq_only", "pq_only_1024"]);
+    assert_eq!(
+        names,
+        [
+            "classical",
+            "hybrid",
+            "pq_only",
+            "pq_only_1024",
+            "pq_only_512",
+            "hybrid_p256"
+        ]
+    );
     assert!(v["groups"].as_array().unwrap().len() >= 3);
     for g in v["groups"].as_array().unwrap() {
         assert!(g["codepoint_hex"].as_str().unwrap().starts_with("0x"));
@@ -403,6 +415,26 @@ fn full_matrix_over_loopback() {
     );
     assert!((150..=300).contains(&classical), "classical CH {classical}");
     assert!((1350..=1500).contains(&hybrid), "hybrid CH {hybrid}");
+    // DESIGN.md §13.36: the new configs differ from their neighbours by exactly the FIPS 203 /
+    // share-size difference -- ML-KEM-512's key is 384 B smaller than ML-KEM-768's (800 vs 1184),
+    // and the P-256 hybrid's classical half is 33 B larger than X25519's (65 vs 32).
+    if let (Some(&pq512), Some(&pq)) =
+        (client_hello.get("pq_only_512"), client_hello.get("pq_only"))
+    {
+        assert_eq!(
+            pq - pq512,
+            1184 - 800,
+            "pq_only_512 CH {pq512} vs pq_only {pq}"
+        );
+        assert!(pq512 <= MSS_AT_MTU_1500);
+    }
+    if let Some(&p256) = client_hello.get("hybrid_p256") {
+        assert_eq!(
+            p256 - hybrid,
+            65 - 32,
+            "hybrid_p256 CH {p256} vs hybrid {hybrid}"
+        );
+    }
     if let Some(&pq) = client_hello.get("pq_only") {
         assert!(pq > classical + 1000 && pq < hybrid, "pq_only CH {pq}");
         // Every ML-KEM-768-sized ClientHello still fits one segment at a 1500-byte MTU.
