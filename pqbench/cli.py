@@ -113,7 +113,7 @@ SELFTEST_MIN_GAPS = 3
 GAP_MSS_TOLERANCE = 0.02
 
 KEX_CONFIG_NAMES: tuple[str, ...] = ("classical", "hybrid", "pq_only", "pq_only_1024", "pq_only_512", "hybrid_p256")
-CERT_PROFILE_NAMES: tuple[str, ...] = ("ecdsa_p256", "mldsa44")
+CERT_PROFILE_NAMES: tuple[str, ...] = ("ecdsa_p256", "mldsa44", "rsa2048")
 
 #: SPEC §3.1: the linked provider MUST offer X25519 (``classical``) and X25519MLKEM768 (``hybrid``);
 #: "fail loudly if the required ones are missing". Only the pure post-quantum configs -- ``pq_only``
@@ -1908,6 +1908,10 @@ def print_plan_summary(inv: SweepInvocation, config: SweepConfig, availability: 
     _out(f"recovery arms: {', '.join(arms)} (rto_low floor: --rto-min-us {config.rto_min_us})")
     if config.client_hello_extra_bytes:
         _out(f"client hello: browser-size, +{config.client_hello_extra_bytes} B ALPN filler on every kex (DESIGN §13.33)")
+    if config.client_fallback_x25519:
+        _out("client key shares: Chrome layout, X25519 offered after the config's group (DESIGN §13.37)")
+    if config.loss_burst_packets:
+        _out(f"loss model: Gilbert-Elliott bursts, mean {config.loss_burst_packets:g} packets (DESIGN §13.37)")
     _out(f"estimated duration: {planned.estimate.format()}")
     _out(f"calibration: {planned.calibration_path if planned.calibration_path else 'defaults (uncalibrated)'}")
 
@@ -1978,7 +1982,7 @@ def create_run(
         initcwnd=env.initcwnd,
         capture_point=CAPTURE_POINT_VETH_C if config.pcap else CAPTURE_POINT_NONE,
         timestamp_precision="nano",
-        loss_model=profiles_mod.LOSS_MODEL,
+        loss_model=profiles_mod.loss_model_name(config.loss_burst_packets),
         delay_model=profiles_mod.DELAY_MODEL,
         plan_seed=seed_used,
         warmup_count=config.warmup,
@@ -2010,7 +2014,7 @@ def build_executor(
         return netns_mod.NamespaceManager(runner, mtu=int(config.mtu))
 
     def netem_factory(ns: NamespaceManager, profile: NetworkProfile) -> NetemController:
-        return netns_mod.NetemController(runner, ns, profile)
+        return netns_mod.NetemController(runner, ns, profile, float(config.loss_burst_packets))
 
     def rtt_verifier_factory(ns: NamespaceManager) -> RttVerifier:
         return netns_mod.RttVerifier(runner, ns)
@@ -2025,6 +2029,7 @@ def build_executor(
             timeout_s=float(config.trial_timeout_s),
             rto_min_us=int(config.rto_min_us),
             client_hello_extra=int(config.client_hello_extra_bytes),
+            client_fallback_x25519=bool(config.client_fallback_x25519),
             # the block's CURRENT MTU (set_mtu ran before this factory): the pcap guards need it
             mtu=int(getattr(ns, "mtu", config.mtu)),
         )

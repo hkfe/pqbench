@@ -709,3 +709,13 @@ def test_client_hello_extra_reaches_only_the_client_and_only_when_set(tmp_path: 
     assert "--client-hello-extra" not in plain.client_argv(cfg, 1)
     assert padded.client_argv(cfg, 1) == [*plain.client_argv(cfg, 1), "--client-hello-extra", "330"]
     assert "--client-hello-extra" not in padded.server_argv(cfg, 0)
+
+
+def test_fallback_x25519_reaches_only_the_client_and_only_when_set(tmp_path: Path) -> None:
+    """DESIGN §13.37: Chrome's key-share layout is a client option; off leaves the argv as before."""
+    cfg = TrialConfig(NetworkProfile(50.0), KexConfig.HYBRID, CertProfile.RSA2048, 2, 0, False, False)
+    plain = TrialRunner(SubprocessRunner(), _NamespacedEnv(), Path("/abs/core"), tmp_path / "c", tmp_path / "p")
+    chrome = TrialRunner(SubprocessRunner(), _NamespacedEnv(), Path("/abs/core"), tmp_path / "c", tmp_path / "p",
+                         client_fallback_x25519=True)
+    assert chrome.client_argv(cfg, 1) == [*plain.client_argv(cfg, 1), "--fallback-x25519"]
+    assert "--fallback-x25519" not in chrome.server_argv(cfg, 0)

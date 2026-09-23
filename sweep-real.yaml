@@ -1,0 +1,51 @@
+# sweep-real.yaml — THE REALISM RUN: RSA certificate chain, Chrome's key shares, bursty loss.
+#
+# What changes from sweep-suite.yaml (DESIGN §13.37), each toward what a browser really meets:
+#   certificate   RSA-2048 leaf + one RSA-2048 intermediate (depth 2), the most common web chain shape
+#                 (our chains carry no SCTs/OCSP, so they are SMALLER than a real site's; measured per trial)
+#   key shares    Chrome's layout: X25519 offered after the group, so the hybrid sends two shares (+38 B)
+#   loss          same mean loss (1/2/5 % per direction) in Gilbert-Elliott bursts of mean 2 packets
+#   padding       307 B, so the hellos match Chrome's derived sizes with the real second share present
+# Arms, all interleaved in every netem block, MTU 1500 (MSS 1448):
+#   classical     Sparrow  X25519                          220 + 307           =   527 B -> 1 segment  (pre-PQ Chrome)
+#   hybrid        Osprey   X25519MLKEM768 + X25519 share  1,404 + 38 + 307     = 1,749 B -> 2 segments (Chrome today)
+#   pq_only_512   Kestrel  MLKEM512 (+X25519 group entry)   988 +  2 + 307     = 1,297 B -> 1 segment  (analytical midpoint:
+#                 not deployed; its hello fits one packet but its server reply carries a 768 B ciphertext)
+#
+# PRE-REGISTRATION (written before any trial of this file ran):
+#   H0 clean link. 0 % loss: zero retransmissions in every cell.
+#   H1 sizes.      ClientHello 527 / 1,749 / 1,297 B and 1 / 2 / 1 segments; hybrid offers exactly
+#                  [X25519MLKEM768, X25519] and negotiates X25519MLKEM768.
+#   H2 PRIMARY.    Retransmitting-handshake rate (either end tcpi_total_retrans > 0), lossy cells pooled:
+#                  hybrid > classical, one-sided alpha 0.05, bootstrap CI. (The realistic comparison.)
+#   H3 client share. hybrid > Kestrel (the ClientHello split, with the server ciphertext mostly controlled):
+#                  one-sided alpha 0.05.
+#   H4 mechanism.  Fast ~1 RTT (SACK -> RACK) recovery of client->server-only losses appears for the hybrid
+#                  only; the 1-segment hellos show the timer mode only.
+#   Exploratory (no test): the server-side share (Kestrel - classical) relative to suite.db's +3.21 pp —
+#                  expected SMALLER, because an RSA chain already makes the server flight several packets,
+#                  but bursty loss changes per-packet exposure, so no direction is pre-registered.
+#   Sizing: 10,000 per arm (~7,500 measured lossy); a 2 pp difference at ~10-15 % has power > 0.9.
+#
+# Host caveats: Lima VM (Apple Virtualization.framework) on an Apple M4; lima-guestagent stopped (no wall-clock
+# steps — confirm over the run window); netem RTT runs several ms high. NOT comparable with data/*.db, and
+# its loss model differs from suite.db's, so the two runs are compared only as separate experiments.
+mtu: 1500
+latencies_ms: [20, 100]
+jitter_ms: [0]
+losses_pct: [0, 1, 2, 5]
+bandwidth_mbit: null
+kex_configs: [classical, hybrid, pq_only_512]
+cert_profiles: [rsa2048]
+chain_depths: [2]
+client_hello_extra_bytes: 307
+client_fallback_x25519: true
+loss_burst_packets: 2
+repetitions: 1250
+warmup: 10
+pcap: true
+capture_packets: false
+rtt_tolerance: {abs_ms: 15.0, rel: 0.10}
+trial_timeout_s: 20
+loss_probe: true
+notes: "real: RSA-2048 depth-2 chain, Chrome key-share layout (+X25519 share), Gilbert-Elliott loss bursts of 2, +307 B browser padding, MTU 1500; classical vs hybrid vs ML-KEM-512 midpoint; Lima/vz VM on Apple M4, guest agent stopped; not comparable with data/*.db"

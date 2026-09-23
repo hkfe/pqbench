@@ -34,6 +34,9 @@ __all__ = [
     "KEX_GROUP_NAMES",
     "KexConfig",
     "LOSS_MODEL",
+    "MAX_LOSS_BURST_PACKETS",
+    "gemodel_params",
+    "loss_model_name",
     "CLIENT_HELLO_EXTRA_RANGE",
     "MTU_RANGE",
     "NetworkProfile",
@@ -70,6 +73,8 @@ class CertProfile(enum.StrEnum):
 
     ECDSA_P256 = "ecdsa_p256"
     MLDSA44 = "mldsa44"
+    #: RSA-2048 / SHA-256, what most web chains still use (DESIGN §13.37)
+    RSA2048 = "rsa2048"
 
 
 class RecoveryArm(enum.StrEnum):
@@ -133,6 +138,34 @@ KEX_CODEPOINTS: Final[Mapping[KexConfig, int]] = MappingProxyType(
 
 DELAY_MODEL: Final[str] = "rtt_split_half_per_direction"
 LOSS_MODEL: Final[str] = "per_direction"
+
+#: Longest mean loss burst accepted for the Gilbert-Elliott model (DESIGN §13.37).
+MAX_LOSS_BURST_PACKETS: Final[float] = 50.0
+
+
+def loss_model_name(loss_burst_packets: float) -> str:
+    """``runs.loss_model``: ``per_direction`` (independent) or the bursty Gilbert-Elliott variant."""
+    if not loss_burst_packets:
+        return LOSS_MODEL
+    return f"gilbert_elliott_burst{loss_burst_packets:g}_per_direction"
+
+
+def gemodel_params(loss_pct: float, loss_burst_packets: float) -> tuple[float, float]:
+    """netem ``loss gemodel p r`` (both in %) for a mean loss ``loss_pct`` in bursts of mean length
+    ``loss_burst_packets`` (DESIGN §13.37).
+
+    Simple Gilbert model: every packet is lost in the Bad state (1-h = 100 %), none in Good
+    (1-k = 0 %). Stationary loss = p / (p + r); mean burst (sojourn in Bad) = 1 / r. So
+    r = 1 / b and p = L * r / (1 - L).
+    """
+    if not 0 < loss_pct < 100:
+        raise ValueError(f"loss_pct must be within (0, 100) for a Gilbert-Elliott model, got {loss_pct}")
+    if not 1.0 <= loss_burst_packets <= MAX_LOSS_BURST_PACKETS:
+        raise ValueError(f"loss_burst_packets must be within [1, {MAX_LOSS_BURST_PACKETS:g}], got {loss_burst_packets}")
+    loss = loss_pct / 100.0
+    r = 1.0 / loss_burst_packets
+    p = loss * r / (1.0 - loss)
+    return 100.0 * p, 100.0 * r
 JITTER_MODEL: Final[str] = "rtt_split_half_per_direction"
 
 #: Default MTU of both veth ends, and the ceiling of :data:`MTU_RANGE` (Ethernet).

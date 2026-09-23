@@ -31,7 +31,15 @@ from typing import Any, ClassVar, Final
 
 from pqbench import PqbenchError
 from pqbench.commands import CommandRunner, CommandTimeout, CompletedCommand
-from pqbench.profiles import DELAY_MODEL, JITTER_MODEL, LOSS_MODEL, MTU_RANGE, NetworkProfile
+from pqbench.profiles import (
+    DELAY_MODEL,
+    JITTER_MODEL,
+    LOSS_MODEL,
+    MTU_RANGE,
+    NetworkProfile,
+    gemodel_params,
+    loss_model_name,
+)
 
 __all__ = [
     "CLIENT_MAC",
@@ -845,7 +853,7 @@ class NetemCommands:
     """Pure argv builders for ``tc``."""
 
     @staticmethod
-    def netem_args(profile: NetworkProfile) -> list[str]:
+    def netem_args(profile: NetworkProfile, loss_burst_packets: float = 0.0) -> list[str]:
         """The netem option list for one veth EGRESS (identical on both ends).
 
         HALF-DELAY ARITHMETIC — READ BEFORE CHANGING
@@ -868,7 +876,9 @@ class NetemCommands:
 
         Jitter follows the same split (``jitter_ms / 2`` per end, uniform).
         Loss is the per-direction probability as configured (``loss_model =
-        'per_direction'``; round-trip loss ~ 2p is recorded alongside).
+        'per_direction'``; round-trip loss ~ 2p is recorded alongside).  With
+        ``loss_burst_packets`` > 0 the same MEAN loss is delivered in bursts by netem's
+        Gilbert-Elliott model (``loss gemodel p r``, DESIGN §13.37); 0 keeps ``loss random``.
 
         Units are ALWAYS explicit (``25000us``): ``tc`` treats a bare number as
         NANOSECONDS for netem delay.  ``rate`` is added when bandwidth is set, or
@@ -880,7 +890,10 @@ class NetemCommands:
             args += ["delay", f"{round(profile.per_direction_delay_ms * 1000)}us"]
             if profile.jitter_ms > 0:
                 args.append(f"{round(profile.per_direction_jitter_ms * 1000)}us")
-        if profile.loss_pct > 0:
+        if profile.loss_pct > 0 and loss_burst_packets:
+            p_pct, r_pct = gemodel_params(profile.loss_pct, loss_burst_packets)
+            args += ["loss", "gemodel", f"{p_pct:.6g}%", f"{r_pct:.6g}%"]
+        elif profile.loss_pct > 0:
             args += ["loss", "random", f"{profile.loss_pct:g}%"]
         if profile.bandwidth_mbit is not None:
             args += ["rate", f"{profile.bandwidth_mbit:g}mbit"]
@@ -889,9 +902,10 @@ class NetemCommands:
         return args
 
     @staticmethod
-    def replace(ns: str, dev: str, profile: NetworkProfile) -> list[str]:
+    def replace(ns: str, dev: str, profile: NetworkProfile, loss_burst_packets: float = 0.0) -> list[str]:
         """Create-or-replace the root netem qdisc of ``dev`` in ``ns``."""
-        return ["tc", "-n", ns, "qdisc", "replace", "dev", dev, "root", "netem", *NetemCommands.netem_args(profile)]
+        return ["tc", "-n", ns, "qdisc", "replace", "dev", dev, "root", "netem",
+                *NetemCommands.netem_args(profile, loss_burst_packets)]
 
     @staticmethod
     def delete(ns: str, dev: str) -> list[str]:
@@ -935,11 +949,15 @@ class NetemController:
     delay_model: ClassVar[str] = DELAY_MODEL
     jitter_model: ClassVar[str] = JITTER_MODEL
 
-    def __init__(self, runner: CommandRunner, namespaces: NamespaceManager, profile: NetworkProfile) -> None:
+    def __init__(self, runner: CommandRunner, namespaces: NamespaceManager, profile: NetworkProfile,
+                 loss_burst_packets: float = 0.0) -> None:
         self._runner = runner
         self._ns = namespaces
         self.profile = profile
         self._installed = False
+        self.loss_burst_packets = float(loss_burst_packets)
+        # instance value shadows the class default: bursty runs describe themselves as such
+        self.loss_model = loss_model_name(self.loss_burst_packets)
 
     # -- derived quantities --------------------------------------------------------
     @property
@@ -969,7 +987,7 @@ class NetemController:
     @property
     def netem_args(self) -> list[str]:
         """The netem option list installed on each end."""
-        return NetemCommands.netem_args(self.profile)
+        return NetemCommands.netem_args(self.profile, self.loss_burst_packets)
 
     def _ends(self) -> tuple[tuple[str, str], tuple[str, str]]:
         return ((self._ns.client_ns, self._ns.veth_client), (self._ns.server_ns, self._ns.veth_server))
@@ -994,7 +1012,7 @@ class NetemController:
     def __enter__(self) -> NetemController:
         try:
             for ns, dev in self._ends():
-                self._run(NetemCommands.replace(ns, dev, self.profile))
+                self._run(NetemCommands.replace(ns, dev, self.profile, self.loss_burst_packets))
             self._installed = True
             self.verify()
         except BaseException:
@@ -1086,10 +1104,16 @@ class NetemController:
                     jitter_ms = float(delay_obj.get("jitter", 0.0)) * 1000.0
                     if abs(jitter_ms - p.per_direction_jitter_ms) >= 0.001:
                         problems.append(f"{dev}: netem jitter {jitter_ms:.3f} ms != {p.per_direction_jitter_ms:.3f} ms")
-            loss_obj = options.get("loss-random")
-            loss_pct = float(loss_obj.get("loss", 0.0)) * 100.0 if isinstance(loss_obj, dict) else 0.0
-            if abs(loss_pct - p.loss_pct) >= 1e-6:
-                problems.append(f"{dev}: netem loss {loss_pct:g}% != {p.loss_pct:g}%")
+            ge_obj = options.get("loss-gemodel")
+            if self.loss_burst_packets and p.loss_pct > 0:
+                problems += self._verify_gemodel(dev, ge_obj)
+            else:
+                if ge_obj:
+                    problems.append(f"{dev}: unexpected Gilbert-Elliott loss installed: {ge_obj}")
+                loss_obj = options.get("loss-random")
+                loss_pct = float(loss_obj.get("loss", 0.0)) * 100.0 if isinstance(loss_obj, dict) else 0.0
+                if abs(loss_pct - p.loss_pct) >= 1e-6:
+                    problems.append(f"{dev}: netem loss {loss_pct:g}% != {p.loss_pct:g}%")
             rate_obj = options.get("rate")
             rate_bps = int(rate_obj.get("rate", 0)) if isinstance(rate_obj, dict) else 0
             if p.bandwidth_mbit is not None:
@@ -1100,6 +1124,26 @@ class NetemController:
                 problems.append(f"{dev}: reorder guard rate {rate_bps} B/s != 1gbit")
         if problems:
             raise NetemVerificationError("netem verification failed: " + "; ".join(problems))
+
+    def _verify_gemodel(self, dev: str, ge: Any) -> list[str]:
+        """Read back ``loss-gemodel`` and check the implied mean loss and burst length (DESIGN §13.37)."""
+        if not isinstance(ge, dict):
+            return [f"{dev}: Gilbert-Elliott loss expected, tc shows none"]
+        p_frac, r_frac = float(ge.get("p", 0.0)), float(ge.get("r", 0.0))
+        bad_loss, good_loss = float(ge.get("1-h", 1.0)), float(ge.get("1-k", 0.0))
+        problems: list[str] = []
+        if abs(bad_loss - 1.0) > 1e-9 or abs(good_loss) > 1e-9:
+            problems.append(f"{dev}: gemodel 1-h/1-k {bad_loss:g}/{good_loss:g} != 1/0 (simple Gilbert model)")
+        if p_frac <= 0 or r_frac <= 0:
+            return [*problems, f"{dev}: gemodel p/r {p_frac:g}/{r_frac:g} must be > 0"]
+        mean_loss_pct = 100.0 * p_frac / (p_frac + r_frac)
+        burst = 1.0 / r_frac
+        # tc stores p and r as 32-bit fractions and prints 6 significant digits: 1e-3 % / packet slack
+        if abs(mean_loss_pct - self.profile.loss_pct) >= 1e-3:
+            problems.append(f"{dev}: gemodel mean loss {mean_loss_pct:.5f}% != {self.profile.loss_pct:g}%")
+        if abs(burst - self.loss_burst_packets) >= 1e-3:
+            problems.append(f"{dev}: gemodel mean burst {burst:.5f} != {self.loss_burst_packets:g} packets")
+        return problems
 
     def assert_clean(self) -> None:
         """Both devices must be back on ``noqueue`` (a leaked netem = the worst failure mode)."""
@@ -1165,8 +1209,8 @@ class NetemController:
             "netem_args": self.netem_args,
             "segmentation": segmentation,
             "argv": {
-                "client": NetemCommands.replace(cns, cdev, self.profile),
-                "server": NetemCommands.replace(sns, sdev, self.profile),
+                "client": NetemCommands.replace(cns, cdev, self.profile, self.loss_burst_packets),
+                "server": NetemCommands.replace(sns, sdev, self.profile, self.loss_burst_packets),
             },
             "tc": tc_state,
         }

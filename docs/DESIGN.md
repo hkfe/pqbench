@@ -2102,3 +2102,25 @@ depend on it, so I7 writes it from the storage contract).
       names and the integration test compares them; the IANA spelling is SecP256r1MLKEM768.
     Palette slots 5–6 (`#8a5cd8`/`#9b6ee6`, `#d6337f`/`#e04a8f`) were **not** put through the all-pairs
     contrast validation slots 1–4 had; check them before publishing a figure that uses them.
+37. **Realism options: an RSA-2048 certificate profile, Chrome's key-share layout, and bursty loss.**
+    All three default off, and off leaves every earlier config, argv and canonical sweep JSON unchanged.
+    * **`rsa2048`** (`CertProfile`, rcgen `PKCS_RSA_SHA256`, 2048-bit keys via aws-lc): most web chains
+      are still RSA (e.g. Let's Encrypt's RSA intermediates). Our chains carry no SCTs or OCSP data and
+      the root is RSA-2048 (Let's Encrypt's ISRG Root X1 is RSA-4096, so its real intermediate carries a
+      512 B signature, not 256 B): a generated chain is **smaller than a real one**. The measured
+      `server_flight_bytes` is recorded per trial; quote it, do not assume a real site's size.
+    * **`client_fallback_x25519`** (`pqbench-core client --fallback-x25519`): the client offers X25519
+      after the config's group, as Chrome does. For X25519MLKEM768 rustls then sends a second key share,
+      the hybrid's own X25519 half (`ActiveKeyExchange::hybrid_component`) — Chrome's two-share layout,
+      +38 B (36 B share entry + 2 B supported_groups entry), proved on the wire by
+      `fallback_x25519_sends_chromes_second_share`. The server still offers only the config's group, so
+      the hybrid is still negotiated (and `validate_negotiation` fails any trial where it is not). With
+      it, the browser-size padding that reproduces Chrome's derived 1,749 B hybrid hello is **307 B**
+      (1,404 + 38 + 307), which also gives Chrome's derived classical hello, 220 + 307 = 527 B.
+    * **`loss_burst_packets`** (> 0): the same MEAN per-direction loss, delivered by netem's simple
+      Gilbert model (`loss gemodel p r`, 1-h = 100 %, 1-k = 0 %) with r = 1/b and p = L·r/(1−L), so the
+      stationary loss is L and the mean burst is b packets. `NetemController.verify` reads back
+      `loss-gemodel` and checks the implied mean loss and burst to 1e-3 (tc keeps 32-bit fractions);
+      `runs.loss_model` becomes `gilbert_elliott_burst<b>_per_direction`. The burst length is an
+      assumption, not a measurement of any real path; the model is a sensitivity test of the
+      independent-loss results, not a faithful internet model.

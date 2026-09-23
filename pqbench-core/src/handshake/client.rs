@@ -78,7 +78,12 @@ impl Handshaker for ClientHandshaker {
 
         // 2. Configuration (errors here are `Err` → exit 2 / config).
         let server_name = Self::server_name(&self.config.sni)?;
-        let cfg = build_client_config(self.config.kex, &self.ca, self.config.client_hello_extra)?;
+        let cfg = build_client_config(
+            self.config.kex,
+            &self.ca,
+            self.config.client_hello_extra,
+            self.config.fallback_x25519,
+        )?;
         // Explicit one-time crypto warm-up before anything timed (see `warm_up_crypto`).
         let _crypto_warm_up = warm_up_crypto(cfg.crypto_provider());
         result.kex_groups_offered = offered_groups(cfg.crypto_provider());

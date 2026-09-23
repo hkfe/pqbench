@@ -110,6 +110,10 @@ struct ClientArgs {
     /// (DESIGN.md §13.33). 0 (default) = the minimal hello; otherwise 8..=8192.
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=8192))]
     client_hello_extra: u16,
+    /// Also offer X25519 after the config's group, as Chrome does; for `hybrid` this sends
+    /// Chrome's second (X25519) key share (DESIGN.md §13.37).
+    #[arg(long, default_value_t = false)]
+    fallback_x25519: bool,
 }
 
 #[derive(Args, Debug)]
@@ -193,6 +197,7 @@ fn main() {
                     recovery_arm: a.recovery_arm,
                     rto_min_us: a.rto_min_us,
                     client_hello_extra: 0,
+                    fallback_x25519: false,
                 },
                 cert_dir: a.cert_dir,
                 transport: Box::new(TcpTransport),
@@ -214,6 +219,7 @@ fn main() {
                     recovery_arm: a.recovery_arm,
                     rto_min_us: a.rto_min_us,
                     client_hello_extra: a.client_hello_extra,
+                    fallback_x25519: a.fallback_x25519,
                 },
                 ca: a.ca,
                 transport: Box::new(TcpTransport),
@@ -392,6 +398,7 @@ mod tests {
                 recovery_arm: RecoveryArm::Base,
                 rto_min_us: DEFAULT_RTO_MIN_US,
                 client_hello_extra: 0,
+                fallback_x25519: false,
             },
             ca: PathBuf::from("/nonexistent/pqbench/ca.pem"),
             transport: Box::new(Stub),
@@ -478,6 +485,7 @@ mod tests {
                         recovery_arm: a.recovery_arm,
                         rto_min_us: a.rto_min_us,
                         client_hello_extra: a.client_hello_extra,
+                        fallback_x25519: a.fallback_x25519,
                     },
                     ca: a.ca,
                     transport: Box::new(TcpTransport),

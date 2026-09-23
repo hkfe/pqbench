@@ -133,6 +133,27 @@ impl KeyExchangeConfig {
             ..aws_lc_rs::default_provider()
         }))
     }
+
+    /// The CLIENT's provider (DESIGN.md §13.37). With `fallback_x25519` and a non-classical config,
+    /// X25519 is offered after the config's group, as Chrome does: for X25519MLKEM768 rustls then
+    /// sends a second key share (the hybrid's own X25519 half, `hybrid_component`) — Chrome's
+    /// two-share layout. The server still offers only the config's group, so it still negotiates
+    /// it; `validate_negotiation` fails the trial if it ever did not.
+    pub fn client_crypto_provider(
+        self,
+        fallback_x25519: bool,
+    ) -> Result<Arc<CryptoProvider>, PqbenchError> {
+        let provider = self.crypto_provider()?;
+        if !fallback_x25519 || self == Self::Classical {
+            return Ok(provider);
+        }
+        let mut kx_groups = provider.kx_groups.clone();
+        kx_groups.push(Self::Classical.kx_group()?);
+        Ok(Arc::new(CryptoProvider {
+            kx_groups,
+            ..(*provider).clone()
+        }))
+    }
 }
 
 /// Certificate signature profiles (the second independent variable).
@@ -147,17 +168,22 @@ pub enum CertProfile {
     /// ML-DSA-44 — post-quantum signatures.
     #[value(name = "mldsa44")]
     Mldsa44,
+    /// RSA-2048 / SHA-256 — what most web certificate chains still use (e.g. Let's Encrypt's
+    /// RSA intermediates); DESIGN.md §13.37.
+    #[value(name = "rsa2048")]
+    Rsa2048,
 }
 
 impl CertProfile {
     /// Every profile, in canonical order.
-    pub const ALL: [CertProfile; 2] = [Self::EcdsaP256, Self::Mldsa44];
+    pub const ALL: [CertProfile; 3] = [Self::EcdsaP256, Self::Mldsa44, Self::Rsa2048];
 
     /// Profile name as used in directory names and JSON.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::EcdsaP256 => "ecdsa_p256",
             Self::Mldsa44 => "mldsa44",
+            Self::Rsa2048 => "rsa2048",
         }
     }
 
@@ -166,6 +192,7 @@ impl CertProfile {
         match self {
             Self::EcdsaP256 => &rcgen::PKCS_ECDSA_P256_SHA256,
             Self::Mldsa44 => &rcgen::PKCS_ML_DSA_44,
+            Self::Rsa2048 => &rcgen::PKCS_RSA_SHA256,
         }
     }
 
@@ -174,6 +201,7 @@ impl CertProfile {
         match self {
             Self::EcdsaP256 => "ECDSA_P256_SHA256",
             Self::Mldsa44 => "ML_DSA_44",
+            Self::Rsa2048 => "RSA_2048_SHA256",
         }
     }
 
@@ -199,6 +227,8 @@ pub struct HandshakeConfig {
     /// Bytes added to the ClientHello to reach browser size (DESIGN.md §13.33); 0 = the minimal
     /// hello. Client only; the server ignores it.
     pub client_hello_extra: u16,
+    /// Offer X25519 after the config's group, as Chrome does (DESIGN.md §13.37). Client only.
+    pub fallback_x25519: bool,
 }
 
 /// Smallest non-zero `client_hello_extra`: an ALPN extension carrying one 1-byte name costs
@@ -241,6 +271,7 @@ pub fn build_client_config(
     kex: KeyExchangeConfig,
     ca_pem: &Path,
     client_hello_extra: u16,
+    fallback_x25519: bool,
 ) -> Result<Arc<rustls::ClientConfig>, PqbenchError> {
     let filler = alpn_filler(usize::from(client_hello_extra))?;
     let mut roots = rustls::RootCertStore::empty();
@@ -256,11 +287,12 @@ pub fn build_client_config(
             ca_pem.display()
         )));
     }
-    let mut cfg = rustls::ClientConfig::builder_with_provider(kex.crypto_provider()?)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(PqbenchError::config_tls)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut cfg =
+        rustls::ClientConfig::builder_with_provider(kex.client_crypto_provider(fallback_x25519)?)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(PqbenchError::config_tls)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     cfg.resumption = rustls::client::Resumption::disabled();
     cfg.enable_early_data = false;
     cfg.enable_sni = true;
@@ -515,14 +547,15 @@ mod tests {
             "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
         )
         .unwrap();
-        let err = build_client_config(KeyExchangeConfig::Classical, &bad_ca, 0).unwrap_err();
+        let err = build_client_config(KeyExchangeConfig::Classical, &bad_ca, 0, false).unwrap_err();
         assert!(matches!(err, PqbenchError::Config(_)), "{err:?}");
         assert_eq!(err.exit_code(), 2);
 
         // Malformed PEM (not even a block) stays a `Pem` error, also config / exit 2.
         let not_pem = dir.join("not.pem");
         std::fs::write(&not_pem, "hello\n").unwrap();
-        let err = build_client_config(KeyExchangeConfig::Classical, &not_pem, 0).unwrap_err();
+        let err =
+            build_client_config(KeyExchangeConfig::Classical, &not_pem, 0, false).unwrap_err();
         assert_eq!(err.kind(), "config", "{err:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -603,8 +636,11 @@ mod tests {
             .unwrap();
         assert_eq!(hybrid.config_name, Some("hybrid"));
         assert_eq!(hybrid.codepoint_hex, "0x11ec");
-        assert_eq!(l.cert_profiles.len(), 2);
-        assert!(l.cert_profiles[0].available);
+        assert_eq!(l.cert_profiles.len(), 3);
+        assert!(
+            l.cert_profiles.iter().all(|p| p.available),
+            "every profile incl. rsa2048"
+        );
         let json = serde_json::to_string(&l).unwrap();
         assert!(json.contains("\"config_name\":\"pq_only\""));
         assert!(json.contains("\"config_name\":\"pq_only_1024\""));

@@ -1679,3 +1679,20 @@ def test_client_hello_extra_bytes_is_validated_and_only_serialised_when_set(tmp_
     for bad in (1, 7, 8193, -5, True, 12.5):
         with pytest.raises(ValueError, match="client_hello_extra_bytes"):
             SweepConfig(latencies_ms=(20.0,), repetitions=4, warmup=1, client_hello_extra_bytes=bad)
+
+
+def test_fallback_and_bursty_loss_settings_validate_and_serialise_only_when_set(tmp_path: Path) -> None:
+    """DESIGN §13.37: both default off, and off leaves the canonical JSON byte-identical (resume)."""
+    path = tmp_path / "real.yaml"
+    path.write_text("latencies_ms: [20]\nclient_fallback_x25519: true\nloss_burst_packets: 2\nrepetitions: 4\nwarmup: 1\n",
+                    encoding="utf-8")
+    cfg = SweepConfig.load(path)
+    assert cfg.client_fallback_x25519 is True and cfg.loss_burst_packets == 2.0
+    back = SweepConfig.from_json(cfg.to_json())
+    assert back.client_fallback_x25519 is True and back.loss_burst_packets == 2.0
+    plain = SweepConfig(latencies_ms=(20.0,), repetitions=4, warmup=1)
+    assert "client_fallback_x25519" not in plain.to_dict() and "loss_burst_packets" not in plain.to_dict()
+    for bad in ({"loss_burst_packets": 0.5}, {"loss_burst_packets": 51}, {"loss_burst_packets": True},
+                {"client_fallback_x25519": "yes"}):
+        with pytest.raises(ValueError):
+            SweepConfig(latencies_ms=(20.0,), repetitions=4, warmup=1, **bad)
