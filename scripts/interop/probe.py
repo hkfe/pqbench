@@ -357,6 +357,19 @@ CASES: tuple[Case, ...] = (
         (("send", ("H",)), ("send", ("CCS",)), ("flight",), ("mark",), ("send", ("CCS",))),
     ),
     Case(
+        "ccs_x2_and_after_flight",
+        "two CCS segments after the hello AND a third after the flight (guard_ccs_x2 if the "
+        "client's own compat CCS were NOT suppressed: three per handshake)",
+        (
+            ("send", ("H",)),
+            ("send", ("CCS",)),
+            ("send", ("CCS",)),
+            ("flight",),
+            ("mark",),
+            ("send", ("CCS",)),
+        ),
+    ),
+    Case(
         "junk_after_flight",
         "ClientHello, flight, then a junk app-data record (liveness control)",
         (("send", ("H",)), ("flight",), ("mark",), ("send", ("JUNK",))),

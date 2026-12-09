@@ -88,6 +88,8 @@ def test_every_case_writes_the_whole_hello_first_and_in_order():
         ("ccs_x2", [1749, 6, 6]),
         ("ccs_x3", [1749, 6, 6, 6]),
         ("ccs_after_flight", [1749, 6]),
+        ("ccs_early_and_after_flight", [1749, 6, 6]),
+        ("ccs_x2_and_after_flight", [1749, 6, 6, 6]),
         ("split_1", [1, 1748]),
         ("split_5", [5, 1744]),
         ("split_9", [9, 1740]),
