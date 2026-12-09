@@ -679,6 +679,7 @@ class EnvChecker:
         home: Path | None = None,
         python: str = sys.executable,
         loopback: bool = True,
+        timer_keeper: str = "auto",
         out: IO[str] | None = None,
     ) -> None:
         self.repo_root = repo_root
@@ -695,6 +696,7 @@ class EnvChecker:
         self.home = home or Path.home()
         self.python = python
         self.loopback = loopback
+        self.timer_keeper = timer_keeper
         self._out = out or sys.stdout
         self._results: list[CheckResult] = []
         self._listing: dict[str, Any] | None = None
@@ -1278,11 +1280,13 @@ class EnvChecker:
                 base = verifier.measure(count=10, interval_s=0.1)
                 step("baseline RTT", base.received > 0 and base.median_ms < 5.0, f"median {base.median_ms:.3f} ms over {base.received} replies")
 
-                # The RTT step runs as a sweep would: with the timer keeper iff `auto` engages it
+                # The RTT step runs as a sweep would: with the timer keeper as `--timer-keeper` decides
                 # (DESIGN §13.41), so a pass here means what a sweep's per-block verification sees.
                 timing = importlib.import_module("pqbench.timing")
                 keeper_decision = timing.decide_keeper(
-                    "auto", timing.measure_timer_overshoot(), lima_guest=timing.guest_agent_state(runner) == "active"
+                    self.timer_keeper,
+                    timing.measure_timer_overshoot() if self.timer_keeper == "auto" else None,
+                    lima_guest=timing.guest_agent_state(runner) == "active",
                 )
                 with (
                     timing.TimerKeeper(runner, keeper_decision.enabled),
@@ -2463,6 +2467,7 @@ def cmd_check_env(args: argparse.Namespace) -> int:
         cert_root=_abs(args.cert_root, paths.cert_root),
         full=bool(args.full),
         loopback=not args.no_loopback,
+        timer_keeper=str(getattr(args, "timer_keeper", None) or "auto"),
     )
     return checker.run().exit_code
 
@@ -2877,6 +2882,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cert-root", type=Path, default=None, metavar="PATH", help="certificate fixtures directory")
     p.add_argument("--full", action="store_true", help="run the root-only netem gate and netns self-test (requires sudo)")
     p.add_argument("--no-loopback", action="store_true", help="skip the loopback functional handshakes")
+    p.add_argument("--timer-keeper", choices=("auto", "on", "off"), default="auto",
+                   help="timer keeper for the --full netem RTT self-test, as for sweep (DESIGN §13.41)")
     p.set_defaults(func=cmd_check_env)
 
     p = sub.add_parser("init-db", parents=[common], help="create the SQLite schema")

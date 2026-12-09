@@ -1804,3 +1804,9 @@ def test_resume_keeps_the_runs_keeper_regime(repo_root: Path, tmp_path: Path, mo
     abort_run()
     assert cli.main(argv + ["--resume", "1", "--timer-keeper", "on"]) == 2
     assert "refusing to resume: --timer-keeper on contradicts the resumed run" in capsys.readouterr().err
+
+
+def test_check_env_accepts_timer_keeper_and_defaults_to_auto() -> None:
+    """DESIGN §13.41: check-env --full can force the keeper, as sweep can."""
+    assert cli.build_parser().parse_args(["check-env"]).timer_keeper == "auto"
+    assert cli.build_parser().parse_args(["check-env", "--full", "--timer-keeper", "on"]).timer_keeper == "on"
