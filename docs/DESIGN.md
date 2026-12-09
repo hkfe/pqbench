@@ -2335,29 +2335,38 @@ depend on it, so I7 writes it from the storage contract).
       `TCPLossProbes` and `tcpi_snd_ssthresh` are not recorded (`tcpi_total_retrans` includes TLP
       retransmissions, so a spurious probe still shows).
 
-39. **Deployability of a client- or server-side intervention is judged by an out-of-band interop
-    matrix, not by the sweep (`scripts/interop/`, `docs/INTEROP.md`).** The sweep only ever pairs
-    pqbench-core with itself, so it cannot say whether an extra record (tail_guard's early CCS) or a
-    changed segmentation breaks *other* TLS stacks. The matrix replays a ClientHello **captured from
-    the real client** (pqbench-core, openssl s_client) byte for byte, then writes chosen extra
-    records with a chosen segmentation, against real servers on loopback, and records the server's
-    reaction: ServerHello / HelloRetryRequest, plaintext alert (decoded), encrypted records after
-    the stimulus (by length only: a TLS 1.3 alert after the ServerHello cannot be decrypted without
-    the keys), and how the connection ended (open, FIN, RST). Every cell is compared with a control
-    on the same (server, hello): `plain` for stimuli before the server's flight, `junk_after_flight`
-    for the liveness probes. Precision rules:
+40. **Deployability of a client- or server-side intervention is judged by an out-of-band interop
+    matrix, not by the sweep (`scripts/interop/`, `docs/INTEROP.md`).** (Numbered 40 because the
+    tail_guard PR takes 39; renumber whichever lands second.) The sweep only ever pairs
+    pqbench-core with itself, so it cannot say whether an extra record (tail_guard's early CCS) or
+    a changed segmentation breaks *other* TLS stacks. Two instruments:
+    * **Probe (`probe.py`, `matrix.py run`).** Replays a ClientHello **captured from the real
+      client** (pqbench-core, openssl s_client) byte for byte, then writes chosen extra records with
+      a chosen segmentation, against real servers on loopback, and records the server's reaction:
+      ServerHello / HelloRetryRequest, plaintext alert (decoded), encrypted records after the
+      stimulus (by length only), and how the connection ended (open, FIN, RST). Every cell is
+      compared with a control on the same (server, hello): `plain` for stimuli before the server's
+      flight, `junk_after_flight` for the liveness probes. A cell is `same` only if every
+      repetition matched the control exactly. A cell whose control already failed is
+      `control-fails`, which is not a verdict.
+    * **End to end (`matrix.py e2e`).** A real pqbench-core client binary (any build, e.g. the
+      tail_guard branch) completes handshakes per arm against the same servers. Each success also
+      carries the *server's* own verdict (its JSON or log, or OpenSSL's post-Finished tickets),
+      because a TLS 1.3 client finishes before the server has checked its Finished.
+    Precision rules:
     * **Segmentation is enforced on the client and verified on the wire.** TCP_NODELAY + one
-      `send(MSG_EOR)` per planned write; `--pcap` checks that each write left as exactly one
-      segment. What the *server's* `read()` sees is timing; the cases that need a part to be read
-      alone put a 100 ms gap before the next write, and the immediate cases are reported as
-      measured over repetitions, never as deterministic.
+      `send(MSG_EOR)` per planned write. `--pcap` matches every probe to its own connection (client
+      port, server port, SYN: ephemeral ports are reused within a run) and checks that each write
+      left as exactly one segment. What the *server's* `read()` sees is timing. The cases that need
+      a part to be read alone put a 100 ms gap before the next write, and the immediate cases are
+      reported as measured over repetitions, never as deterministic.
     * **Broken servers are labelled models.** `oneread` (the hello must arrive in one read) and
       `onerecord` (the first read must be exactly one record) are ~50-line Python models of known
-      bug classes, not implementations; they answer a fake ServerHello. Their rows show which
+      bug classes, not implementations. They answer a fake ServerHello. Their rows show which
       *bug class* an intervention would trip, not that any deployed server has the bug.
-    * **The probe never completes a handshake** (it has no key shares' secrets), so "progressed"
-      means the server produced its ServerHello and, for post-flight cases, kept the connection
-      open or reacted to junk exactly as the control did. Nothing after the client Finished is
-      tested.
-    * **Not a dataset.** Results live in a work directory outside the repository and never touch
-      a results database; `docs/INTEROP.md` records the exact versions and commands.
+    * **The probe never completes a handshake** (it has no key-share secrets). The e2e run is the
+      completion evidence. Nothing after the client Finished is tested.
+    * **Not a dataset.** Runs write to a work directory outside the repository and never touch a
+      results database. A run that is cited as evidence is snapshotted (gzipped rows, rendered
+      tables, exact versions) under `docs/interop/run-<date>/`, and `docs/INTEROP.md` records the
+      commands.
