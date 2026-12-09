@@ -859,6 +859,12 @@ Every item is here because this project got it wrong at least once.
 - [ ] **9. Write the limitations section as specifics, not hedges.** One machine, one kernel, one
       emulated network; which axes were fixed; which intervals span zero; which counters mean
       something other than their name; and an explicit list of claims the dataset **cannot** support.
+- [ ] **10. If the intervention changes what goes on the wire, check it against other TLS stacks.**
+      The sweep only pairs pqbench-core with itself. Extra records, moved records or a new
+      segmentation need the interop matrix (`scripts/interop/`, `docs/INTEROP.md`, DESIGN §13.40):
+      add a probe case (or a `--plan`), and run `matrix.py e2e --client <your build>` for complete
+      handshakes per arm. The matrix found that a third CCS is fatal to rustls and that an early CCS
+      is fatal to all three TLS 1.2 servers tested. The sweep could not have shown either.
 
 ---
 
