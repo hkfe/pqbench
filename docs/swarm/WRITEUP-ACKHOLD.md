@@ -16,8 +16,8 @@
 
 Post-quantum key exchange makes the first message of a secure web connection bigger. A TLS 1.3
 ClientHello carrying the hybrid X25519MLKEM768 key share, laid out as Chrome lays it out, is 1,749
-bytes. One Ethernet packet carries at most 1,448 bytes of TCP payload, so the hello now leaves the
-client as **two packets**. A classical hello (527 bytes) fits in one. If the network loses the
+bytes. With TCP timestamps on (the Linux default), one Ethernet packet carries at most 1,448 bytes of
+TCP payload (1,460 without timestamps), so the hello now leaves the client as **two packets**. A classical hello (527 bytes) fits in one. If the network loses the
 **second** packet of the post-quantum hello, the client's operating system does not resend it
 promptly. On Linux it waits roughly one retransmission timeout first. In our measurements that wait
 added a median of **269 ms at 20 ms round-trip time and 436 ms at 100 ms** to a handshake that
@@ -40,9 +40,11 @@ Three ordinary pieces of TCP behaviour combine.
    `net/ipv4/tcp_output.c`, checked against Linux v7.0).
 3. **The probe is re-armed from the partial ACK and capped by the retransmission timeout.** The
    partial ACK restarts the probe timer from the moment it arrives. The timer is capped at the
-   retransmission timeout (RTO), which early in a connection is about SRTT + 200 ms. The cap always
-   wins, so the client waits about one RTT plus one RTO before it resends packet 2. That is about
-   248 ms at 20 ms RTT and 436 ms at 100 ms (oracle medians, 30 trials each). The kernel records no
+   retransmission timeout (RTO). Early in a connection Linux sets the RTO to about
+   SRTT + max(2·SRTT, `tcp_rto_min`), which is about 225 ms at 20 ms RTT and about 321 ms at 100 ms
+   (the pilot's client `tcpi_rto`). While SRTT is below about 200 ms the cap is smaller than
+   2·SRTT + 200 ms, so the cap wins and the client waits about one RTT plus one RTO before it resends
+   packet 2. That is about 248 ms at 20 ms RTT and 436 ms at 100 ms (oracle medians, 30 and 29 trials). The kernel records no
    RTO (`tcpi_total_rto` = 0 in every trial): technically it is a probe that fires at the RTO
    deadline.
 
@@ -52,7 +54,9 @@ Its only effect is to move the client's timer into the slow branch.
 ### Timeline, 20 ms RTT, packet 2 of the hello lost
 
 Times are approximate and taken from the oracle and pilot medians. "pkts_out" is the client
-kernel's count of unacknowledged packets.
+kernel's count of unacknowledged packets. The client SRTT of about 26 ms implied here was not measured:
+it is back-solved from the oracle's 54 ms (2·SRTT + 2 = 54), so the diagram illustrates the model and
+does not test it (`tcpi_rtt` was not logged in the oracle).
 
 ```text
 STOCK LINUX (base)                         WITH ack_hold
@@ -87,7 +91,7 @@ handshake done ~269 ms later than a loss-free one (pilot)
 If the server **does not send** that one partial ACK, the client still has two packets outstanding.
 Its probe timer stays where it was first set, at 2·SRTT + 2 ms after the original send, and fires
 without the 200 ms allowance and without a fresh start. The client resends packet 2 about 54 ms
-after sending it at 20 ms RTT, instead of about 248 ms.
+after sending it at 20 ms RTT, instead of about 248 ms (oracle medians).
 
 The mechanism is called **ack_hold**: *record-aware ACK withholding*. "Record-aware" means the server
 reads the 5-byte TLS record header at the start of the hello. The header states the hello's full
@@ -101,7 +105,8 @@ length, so the server knows when an ACK would cover only part of the record. The
   carrying SACK information (which the client needs if packet 1 was the one lost).
 
 From the client's side, withholding one ACK looks exactly like the network losing one ACK, which
-TCP is built to tolerate.
+TCP is built to tolerate. The hold is deterministic, though: every post-quantum handshake through the
+server loses its first partial ACK, whether or not anything else is lost.
 
 ## 4. How it was built
 
@@ -125,9 +130,11 @@ TCP is built to tolerate.
 ### 5.1 The forced-drop oracle (proof of mechanism)
 
 The first test removes chance. A forced drop discards exactly packet 2 of the hello on every trial,
-so every trial is the bad case. The drop sits after the client's TCP stack (`TC_ACT_STOLEN`), so
-the client believes the packet left, as it would with real loss. A standalone script
-(`scripts/ackhold_oracle.sh`) ran 30 trials per condition.
+so every trial is the bad case. A standalone script (`scripts/ackhold_oracle.sh`) ran 30 trials per
+condition. In this run both drops were `nft` rules in the server's network namespace: the hello's
+packet 2 was dropped in the server's `prerouting` hook (on arrival, so the client's TCP stack counts
+the packet as sent, as it would with real loss), and in hold mode the withheld ACK was dropped in the
+server's `output` hook.
 
 | RTT | Delay before packet 2 is resent, stock (median) | With ack_hold (median) | Speed-up |
 |---|---|---|---|
@@ -135,9 +142,18 @@ the client believes the packet left, as it would with real loss. A standalone sc
 | 100 ms | 436.0 ms | 224.0 ms | about 2x |
 
 Source: `docs/swarm/ackhold-oracle/summary-{base,hold}-{20,100}.csv`, column `rexmit_gap_ms`.
-The production BPF version gave 254 → 50 ms and 405 → 223 ms (8 trials per condition). The first
-trial of each oracle condition is a cold-start outlier (for example 99.8 ms at hold-20 against a
-median of 54); the likely cause, untested, is ARP resolution on a fresh namespace.
+Base at 100 ms has 29 usable values (trial 1 has no `rexmit_gap_ms`); the other conditions have 30.
+
+A second run (`IMPL=bpf`, 8 trials per condition) replaced both `nft` rules with the production tc
+programs: the client's egress program drops packet 2 with `TC_ACT_STOLEN`, and the server's egress
+program withholds the ACK. Its medians, from `bpf-summary-{base,hold}-{20,100}.csv`, column
+`ch_seg2_rtx_ms`, are **254.7 → 51.9 ms** at 20 ms and **406.4 → 226.0 ms** at 100 ms over all 8 trials
+(254.0 → 50.5 and 405.9 → 225.1 if trial 1 is left out). Because the BPF drop happens before the
+client's capture point, this column times the resend from packet 1 rather than from the lost copy of
+packet 2; the two leave the client back to back, so the columns are close but not identical, and the
+two runs (different drop points, 8 vs 30 trials) are reported separately, not pooled. The first trial of each
+oracle condition is a cold-start outlier (for example 99.8 ms at hold-20 against a median of 54); the
+likely cause, untested, is ARP resolution on a fresh namespace.
 
 ### 5.2 The wave-2 pilot (all candidate mechanisms side by side)
 
@@ -172,7 +188,7 @@ The arms:
 
 What the pilot showed:
 - **ack_hold works as designed** on the case it targets: 269 → 66 ms at 20 ms RTT and 436 → 223 ms
-  at 100 ms. All 24 of those repairs were tail loss probes. It changed nothing where it should
+  at 100 ms. All 24 of those repairs were labelled tail loss probes. It changed nothing where it should
   change nothing: head loss (packet 1) and server-flight loss.
 - **Safety with no loss:** every arm's median handshake was within 1.1 ms of base, no client RTO
   fired in any of the 2,304 trials, and there were no spurious-retransmission reports (D-SACKs).
@@ -203,8 +219,16 @@ the combined arm (Section 6), "A" ack_hold, "F" tlp_floor_cs, "B" base.
 |---|---|---|---|
 | P1 mechanism (M) | AF < B on median excess, PQ packet 2 lost, at RTT 20 AND 100 | ≈66 / 223 vs 269 / 436 ms | [RESULT: P1: AF and B medians at 20 and 100, HL difference and one-sided 95 % bound, pass/fail] |
 | P2 complementarity (M) | AF < A on lost classical hello and on lost PQ server tail; AF < F on lost PQ hello tail; each at 20 AND 100 (6 tests) | 59/233 vs 230/329; 85/337 vs 259/432; 66/223 vs 104/339 | [RESULT: P2: six comparisons with medians and bounds, pass/fail] |
-| P3 per-event, natural loss (N) | Among trials where the hello tail was the only first-flight loss: AF < B on median excess, at RTT 20 AND 100 | — | [RESULT: P3: event counts per arm and RTT, medians, HL difference, pass/fail] |
+| P3 per-event, natural loss (N) | Among trials where the hello tail was the only first-flight loss: AF < B on median excess, at RTT 20 AND 100, with the 2 % and 5 % loss cells pooled within each RTT | — | [RESULT: P3: event counts per arm and RTT, medians, HL difference, pass/fail] |
 | P4 population, natural loss (N) | **Mean** excess over all measured lossy trials: AF < B (stratified bootstrap over RTT × loss × wave, 10,000 resamples) | a few ms (projection, Section 7) | [RESULT: P4: stratified-bootstrap MEAN excess for AF and B, difference and one-sided 95 % bound, pass/fail] |
+
+**What P1-P4 do and do not test.** All four primary hypotheses compare the **combined** arm AF with
+base. AF needs a client socket option and Linux v6.15 or later on the client (Section 6). A pass on
+P1-P4 is therefore evidence for the server-plus-client package, **not** for ack_hold alone. The only
+pre-registered test of the server-only claim (ack_hold < base) is **S1**, which uses forced drops and
+sits in the Holm-corrected secondary family. No natural-loss comparison of ack_hold alone with base
+was pre-registered. The N file does contain ack_hold and base trials, so that comparison can be
+reported, but only as an exploratory, post-hoc result, labelled as such.
 
 > Author: P4 is the one place the project reports a **mean** of a latency distribution. That is
 > deliberate and pre-registered: a population cost is a mean. Say so wherever you quote it.
@@ -257,7 +281,8 @@ The pilot showed that the two working ideas repair **different** losses:
 An important asymmetry: **ack_hold changes only the server.** tlp_floor_cs needs a socket option
 set by the client application as well as the server, and a kernel of v6.15 or later on both sides.
 So the combined arm is a server-plus-client package. ack_hold alone is the part a server operator can
-deploy today without touching any client.
+deploy today without touching any client. Its pre-registered evidence is S1 (forced drops) plus S2
+and S8; the natural-loss hypotheses P3 and P4 are about AF, not about ack_hold alone (Section 5.3).
 
 ## 7. Limitations
 
@@ -265,19 +290,25 @@ deploy today without touching any client.
   delaying its ACK by the default ~40 ms) gave 62.6 ms against ack_hold's 66.3 ms, because the
   delayed ACK arrived after the client's probe had already fired. At 100 ms the delayed ACK arrived
   before the probe and made things **worse** than doing nothing (483 vs 436 ms), and ack_hold beat
-  it by about 260 ms. The novelty claim therefore rests on long-RTT paths and on the drop being
-  independent of RTT. What matters is holding the ACK until the record completes, not delaying it
+  it by about 260 ms. The 20 ms tie is fragile: the delayed ACK lands only about 6 ms after the
+  client's probe fires (WAVE3 estimate), and only 16 of its 24 repairs were labelled tail loss probes,
+  so a little jitter could flip it either way. The novelty claim therefore rests on long-RTT paths and
+  on the drop being independent of RTT. What matters is holding the ACK until the record completes, not delaying it
   by a fixed time.
 - **Who benefits.** The gain applies to clients whose TCP stack behaves like Linux: Linux, Android
   and ChromeOS. Measured only on Linux 7.0; Android kernels were not checked. Windows is plausible
-  but unverified. macOS and iOS are **unaffected**: Apple's stack arms its probe at send time and
-  does not re-arm it on a partial ACK, so the problem does not arise there. Clients without TLP or
-  SACK see no latency change and pay one spurious retransmission of packet 1.
+  but unverified. macOS and iOS are **expected** to be unaffected, from reading Apple's XNU source
+  only (not measured, and which shipping releases contain that code is unverified): it arms its probe
+  at send time and does not re-arm it on a partial ACK, so the problem should not arise there. For
+  clients without TLP or SACK the model predicts no latency change and one spurious retransmission of
+  packet 1; this is a prediction, not a measurement, and the interaction with F-RTO was not traced.
 - **Large per-event effect, small population effect.** The hello's tail being the only loss is rare:
   about 1.9-2.5 % of lossy PQ handshakes at 2-5 % bursty loss (estimated from earlier pcaps, not yet
   recounted). About 200 ms saved on 2 % of lossy handshakes is a few milliseconds on average, and well
-  under 1 ms per handshake at realistic first-flight loss rates of 0.1-1 %. These are projections; P4
-  measures the real figure: [RESULT: P4 in plain words].
+  under 1 ms per handshake at realistic first-flight loss rates of 0.1-1 %. These are projections. P4
+  measures the population figure for the **combined arm AF**, not for ack_hold alone:
+  [RESULT: P4 in plain words, naming AF]. Any population figure for ack_hold alone is exploratory
+  (Section 5.3).
 - **Virtual machine, not bare metal.** All runs used a Lima/vz Linux VM on an Apple M4 laptop, with a
   1 ms timer-keeper process to stop idle virtual CPUs from making timers late. Segmentation offloads
   were off. Results were never pooled with the earlier `data/*.db` datasets from other hardware.
@@ -287,8 +318,10 @@ deploy today without touching any client.
   description is that the client sees exactly what it would see if the network had lost one ACK,
   which TCP must tolerate.
 - **Spurious probes on slow uplinks.** When nothing is lost, the client's safety margin before an
-  unnecessary probe drops from about 200 ms to 2 ms. On very slow uplinks (about 1 Mbit/s at 20 ms
-  RTT, by calculation) that can cost one unnecessary 1,448-byte resend. The cost is bytes, not time.
+  unnecessary probe shrinks by about 200 ms: it becomes roughly R + 2 ms − 2 × (the time to serialise
+  one packet on the uplink), where R is the RTT, instead of about R + 200 ms. On very slow uplinks
+  (about 1 Mbit/s at 20 ms RTT, by calculation) that margin goes negative and can cost one unnecessary
+  1,448-byte resend. The cost is bytes, not time.
   Not yet measured.
 - **QUIC: not applicable, and harmful if copied.** QUIC already removes the single-packet allowance
   for handshake packets (RFC 9002 §6.2.1) and requires Initial packets to be acknowledged immediately.
@@ -297,7 +330,8 @@ deploy today without touching any client.
 - **Prototype scope.** IPv4 and Ethernet only, at most one withheld ACK (so a three-packet hello at
   small MSS is only partly covered), state kept in a 4,096-entry table keyed at SYN time.
 - **Not covered:** TCP Fast Open, MPTCP, split-TCP proxies that ACK on the server's behalf, and NICs
-  that generate ACKs in hardware. In all of these the program does nothing; it fails safe.
+  that generate ACKs in hardware. By design the program should then do nothing (it sees no
+  qualifying ACK) and the connection behaves like stock Linux. This was not tested.
 
 ## 8. Prior art and how this differs
 
@@ -308,7 +342,8 @@ deploy today without touching any client.
 | RFC 9002 §6.2.1 (QUIC recovery) | max_ack_delay is zero for Initial and Handshake packets. | The protocol-level version of "drop the allowance at handshake time", done by changing the sender. ack_hold gets a similar effect for TCP without changing the client. |
 | Delayed ACK, RFC 5681 §4.2 and RFC 9293 §3.8.6.3 | A receiver may delay ACKs, up to 500 ms. | A fixed delay helps only in an RTT-dependent window and can make things worse (pilot, 100 ms). ack_hold holds until the record is complete, which is RTT-independent, and it is a discard, not a compliant delay. |
 | Rajiullah et al., "An Evaluation of Tail Loss Recovery Mechanisms for TCP", ACM CCR 45(1), 2015 | Evaluates sender-side tail-loss mechanisms. | All sender-side; ack_hold is receiver-side. |
-| RFC 7765, TCP RTO Restart (2016) | The sender restarts its RTO with a smaller effective value when few segments are outstanding. | Sender-side; a neighbour of tlp_floor and rto_low, not of ack_hold. |
+| RFC 7765, TCP RTO Restart (Experimental, 2016) | When fewer than four segments are outstanding and there is no new data to send, the sender re-arms its RTO so that it expires one RTO after the **earliest outstanding segment was sent**, instead of one RTO after the latest ACK. | This is the standards-track form of the sender-side fix in Section 9 (anchor the timer at send time), applied to the RTO rather than to the TLP timer. It is sender-side and needs a client change; ack_hold gets a similar effect from the server alone. |
+| Savage, Cardwell, Wetherall and Anderson, "TCP Congestion Control with a Misbehaving Receiver", ACM CCR 29(5), 1999 | A receiver manipulates its ACKs (ACK division, duplicate-ACK spoofing, optimistic ACKs) to change the sender's behaviour. | The closest precedent for a receiver shaping the sender through its ACKs. Its goal is throughput by cheating congestion control, an attack. ack_hold suppresses one ACK, does not raise the sending rate, and aims at the sender's timer branch for loss recovery. |
 | Linux TLP (Dukkipati, 2013) and `tcp_schedule_loss_probe` (v7.0) | Origin and current form of the single-segment allowance and the RTO cap. | The behaviour ack_hold depends on. |
 | draft-ietf-quic-recovery-12 §3.3.2 | "TCP's TLP assumes if at least 2 packets are outstanding, acks will not be delayed." | States the assumption ack_hold relies on; proposes no receiver action. |
 
@@ -321,8 +356,9 @@ search), so "not found" is moderate evidence, not proof.
 ## 9. What I would do next
 
 1. **Fix it at the source.** The root cause is a sender-side choice in Linux. Propose to the Linux
-   networking maintainers that the probe be anchored at send time (as Apple's stack does), or that
-   the delayed-ACK allowance be skipped once the receiver has shown it ACKs immediately. ack_hold is
+   networking maintainers that the probe be anchored at send time (as Apple's stack does, and as
+   RFC 7765 already specifies for the RTO), or that the delayed-ACK allowance be skipped once the
+   receiver has shown it ACKs immediately. ack_hold is
    the workaround that helps existing clients until then.
 2. **Real clients.** Chrome on Linux, Android and Windows 11, and Safari on macOS, over a real
    path with a forced tail drop. The prediction: a gain on the first three (Windows unverified) and
@@ -359,8 +395,8 @@ project's documents. The code, data and design decisions are all in the reposito
 **Title:** A slower ACK, a faster handshake: fixing a post-quantum TLS stall with one withheld packet
 
 **The problem.** Post-quantum key exchange makes the TLS ClientHello 1,749 bytes, so it now travels as
-two packets. If the second packet is lost, a Linux client waits about a quarter of a second before
-resending it: 269 ms extra at 20 ms round-trip, 436 ms at 100 ms (median, 24 trials).
+two packets. If the second packet is lost, a Linux client waits a quarter to nearly half a second
+before resending it: 269 ms extra at 20 ms round-trip, 436 ms at 100 ms (median, 24 trials).
 
 **Why.** The server instantly acknowledges packet 1. That leaves the client with one unacknowledged
 packet, and for that case Linux adds a 200 ms safety allowance to its fast-repair timer, restarts the
@@ -374,23 +410,28 @@ outstanding and its fast-repair probe fires on time.
 zero extra bytes. To the client it looks like one lost ACK.
 
 **Results.**
-- Forced-loss test (30 trials): resend delay 249 → 54 ms at 20 ms RTT; 436 → 224 ms at 100 ms.
+- Forced-loss test (29-30 trials per condition): resend delay 249 → 54 ms at 20 ms RTT; 436 → 224 ms at 100 ms.
 - Pilot (24 trials per cell): extra handshake time 269 → 66 ms and 436 → 223 ms; no change with no
   loss (within 1.1 ms); no spurious retransmissions in 2,304 trials.
-- Pre-registered overnight experiment: [RESULT: P1], [RESULT: P2], [RESULT: P3], [RESULT: P4,
-  stratified-bootstrap mean].
+- Pre-registered overnight experiment, server-only ack_hold vs stock (forced drops, secondary test
+  S1): [RESULT: S1].
+- Pre-registered overnight experiment, **combined arm** (ack_hold plus a client-and-server probe floor,
+  which needs a client change) vs stock: [RESULT: P1], [RESULT: P2], [RESULT: P3], [RESULT: P4,
+  stratified-bootstrap mean]. These test the combination, not ack_hold alone.
 
 **Combining ideas.** ack_hold fixes the two-packet post-quantum hello. A lower probe floor
 (tlp_floor_cs) fixes one-packet hellos and the server's reply. Together they cover all three cases:
 [RESULT: P2 one line].
 
 **Limits.** A plain delayed ACK does as well at 20 ms RTT, but worse than nothing at 100 ms. Helps
-Linux/Android clients; macOS/iOS don't have the problem. Big per event, small on average at
+Linux/Android clients; macOS/iOS should not have the problem (from source, not measured). Big per event, small on average at
 realistic loss. Measured in a virtual machine. Not for QUIC.
 
 **Closest prior work.** TI ACK-suppression patents (complete messages, energy saving), RFC 8985
-§7.2 TLP.max_ack_delay, RFC 9002 §6.2.1, delayed ACK (RFC 5681 / 9293), RFC 7765, Rajiullah 2015.
-None withholds a partial-record ACK to speed recovery.
+§7.2 TLP.max_ack_delay, RFC 9002 §6.2.1, delayed ACK (RFC 5681 / 9293), RFC 7765, Rajiullah 2015,
+Savage et al. 1999 (receiver ACK manipulation, as an attack on congestion control).
+In a non-systematic search (no patent-class search), none was found that withholds a partial-record
+ACK to speed recovery; this is moderate evidence, not proof.
 
 **Next.** Propose the sender-side fix to Linux; test real browsers and real servers; bare metal.
 
