@@ -128,9 +128,19 @@ ARM_STYLE: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
         "rto_low": ("#d62728", "s"),
         "tlp_floor_c": ("#1f77b4", "^"),
         "tlp_floor_cs": ("#2ca02c", "D"),
+        "ack_hold": ("#9467bd", "v"),
+        "delack_srv": ("#ff7f0e", "P"),
+        "tail_guard": ("#17becf", "X"),
+        "tail_guard_rto_low": ("#e377c2", "s"),
+        "tail_guard_tlp_floor_c": ("#aec7e8", "^"),
+        "tail_guard_tlp_floor_cs": ("#98df8a", "D"),
+        "tail_guard_ack_hold": ("#c5b0d5", "v"),
+        "tail_guard_delack_srv": ("#ffbb78", "P"),
     }
 )
-"""``{arm: (colour, marker)}``; the control is grey, ``rto_low`` red, the TLP-only floor arms blue / green."""
+"""``{arm: (colour, marker)}``; the control is grey, ``rto_low`` red, the TLP-only floor arms blue / green,
+``ack_hold`` purple and its ``delack_srv`` baseline orange, ``tail_guard`` cyan; each combined
+``tail_guard_<arm>`` arm keeps its component's marker in a lighter shade (``tail_guard_rto_low`` pink)."""
 
 CSV_HEADER: Final[tuple[str, ...]] = (
     "figure",

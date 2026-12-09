@@ -16,7 +16,8 @@ use crate::config::{HandshakeConfig, build_client_config};
 use crate::counting::CountingStream;
 use crate::error::PqbenchError;
 use crate::result::{Role, TrialResult, ns, unix_now_ns};
-use crate::rto::{self, RecoveryArm};
+use crate::rto;
+use crate::tail_guard::{GuardInfo, GuardStream};
 use crate::tcpinfo::read_tcp_info;
 use crate::tlp_floor::{FloorRole, FloorState, FloorStream};
 use crate::transport::Transport;
@@ -98,8 +99,9 @@ impl Handshaker for ClientHandshaker {
         //    The `rto_low` arm needs its floor installed BEFORE the SYN exchange (that is where
         //    Linux takes the connection's first RTT sample, and the floor bounds the variance term
         //    it seeds -- see `rto`), so that arm creates the socket itself. `base` (and the
-        //    `tlp_floor_*` arms, which install their floor only after connect() returns) keeps
-        //    `TcpStream::connect_timeout` untouched: the control is the code that ran before.
+        //    `tlp_floor_*` arms, which install their floor only after connect() returns, and
+        //    `tail_guard`, which leaves the floor alone) keeps `TcpStream::connect_timeout`
+        //    untouched: the control is the code that ran before.
         let connect_start = Instant::now();
         result.timestamps.connect_start_ns = Some(ns(connect_start - t0));
         let tcp = if !self.config.recovery_arm.lowers_rto_floor() {
@@ -111,6 +113,7 @@ impl Handshaker for ClientHandshaker {
             match rto::connect_with_floor(
                 &self.connect,
                 remaining_budget(t0, timeout),
+                self.config.recovery_arm,
                 self.config.rto_min_us,
             ) {
                 Ok((s, info)) => {
@@ -161,10 +164,13 @@ impl Handshaker for ClientHandshaker {
             result.recovery = st.recovery.clone();
             Some(Arc::new(Mutex::new(st)))
         } else {
-            if self.config.recovery_arm == RecoveryArm::Base {
-                result.recovery = rto::apply(fd, RecoveryArm::Base, self.config.rto_min_us);
-            } else {
+            if self.config.recovery_arm.lowers_rto_floor() {
                 rto::confirm(fd, &mut result.recovery);
+            } else {
+                // base, and the arms whose intervention is not on the client's socket (`ack_hold`:
+                // tc on the server veth; `delack_srv`: the server's socket): the control's
+                // read-only path, with the arm's name recorded.
+                result.recovery = rto::apply(fd, self.config.recovery_arm, self.config.rto_min_us);
             }
             None
         };
@@ -184,16 +190,41 @@ impl Handshaker for ClientHandshaker {
         counters.set_deadline(deadline);
         let mut io = self.transport.wrap(counting)?;
         // The late floor goes back on the first read that returns server bytes (`FloorStream`), so
-        // it covers the ClientHello flight and nothing after it. Every other arm talks to the
-        // transport directly, so the control's byte stream and syscalls are untouched.
+        // it covers the ClientHello flight and nothing after it.
         if let Some(st) = &floor_state {
             io = Box::new(FloorStream::new(io, Arc::clone(st)));
         }
+        // The tail guard (DESIGN.md §13.42) sits between rustls and the transport (outside the late
+        // floor's read hook, which it passes through): it follows the ClientHello with the guard
+        // record(s), each its own end-of-record write, and drops rustls's own compatibility CCS.
+        // Every arm without a layer talks to the transport directly, so the control's byte stream
+        // and syscalls are untouched.
+        let guard_info = if self.config.recovery_arm.sends_tail_guard() {
+            let info = Arc::new(Mutex::new(GuardInfo::default()));
+            io = Box::new(GuardStream::new(
+                io,
+                Arc::clone(&counters),
+                self.config.tail_guard_variant,
+                Arc::clone(&info),
+            ));
+            Some(info)
+        } else {
+            None
+        };
 
         // 5. Handshake.
         let hs = drive_handshake(&mut conn, &mut *io, deadline, timeout);
         let handshake_end = Instant::now();
         let snap = counters.snapshot();
+        result.tail_guard = guard_info
+            .as_ref()
+            .and_then(|i| i.lock().ok().map(|g| g.clone()));
+        // `written_before_first_read` includes the guard (it is written before the first read);
+        // take it out so `client_hello_bytes` keeps meaning "the ClientHello" in every arm.
+        let guard_bytes = result.tail_guard.as_ref().map_or(0, |g| g.bytes_sent);
+        let client_hello_bytes = snap
+            .written_before_first_read
+            .map(|w| w.saturating_sub(guard_bytes));
         result.read_calls = snap.read_calls;
         result.write_calls = snap.write_calls;
         result.timestamps.first_write_ns = snap.first_write_ns;
@@ -218,7 +249,7 @@ impl Handshaker for ClientHandshaker {
             // close gracefully so the peer sees our alert rather than a reset.
             result.bytes_client_to_server = Some(snap.bytes_written);
             result.bytes_server_to_client = Some(snap.bytes_read);
-            result.client_hello_bytes = snap.written_before_first_read;
+            result.client_hello_bytes = client_hello_bytes;
             abort_close(
                 &mut conn,
                 &mut *io,
@@ -238,7 +269,7 @@ impl Handshaker for ClientHandshaker {
         result.total_ns = Some(ns(handshake_end - connect_start));
         result.bytes_client_to_server = Some(snap.bytes_written);
         result.bytes_server_to_client = Some(snap.bytes_read);
-        result.client_hello_bytes = snap.written_before_first_read;
+        result.client_hello_bytes = client_hello_bytes;
         // Total bytes read during the handshake == the server's first flight exactly: the
         // client's CCS may be written mid-flight (so "before second write" undercounts), and
         // the server sends nothing else before our Finished (tickets are disabled).
@@ -248,10 +279,22 @@ impl Handshaker for ClientHandshaker {
             result.cert_chain_len = Some(u32::try_from(chain.len()).unwrap_or(u32::MAX));
         }
 
-        // 7. Validation.
+        // 7. Validation. A tail-guard trial whose guard did not go out as configured is a
+        // configuration failure (exit 2), exactly like an RTO floor the kernel refused: a
+        // treatment row that silently ran as the control would poison the comparison.
         let mut failure: Option<PqbenchError> = None;
         if let Err(e) = validate_negotiation(&conn, self.config.kex) {
             failure = Some(e);
+        }
+        if let Some(g) = result.tail_guard.as_ref().filter(|g| g.failed()) {
+            failure.get_or_insert_with(|| {
+                PqbenchError::Config(format!(
+                    "recovery arm {}: tail guard {}: {}",
+                    self.config.recovery_arm.as_str(),
+                    g.variant.as_str(),
+                    g.failure_message()
+                ))
+            });
         }
 
         // 8. Close: send close_notify, drain the server's, bounded by min(remaining, 2 s).

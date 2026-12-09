@@ -24,3 +24,6 @@ calibration.json
 
 # local backups
 *.db.bak
+
+# compiled tc programs (make bpf)
+bpf/build/

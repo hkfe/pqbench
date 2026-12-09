@@ -60,12 +60,15 @@ def _recovery(arm: str, *, floor: bool) -> dict[str, object]:
 
 
 def test_the_arm_predicates_mirror_the_rust_enum() -> None:
-    late = {a: (a.late_floor_client, a.late_floor_server, a.needs_rto_min_us) for a in RecoveryArm}
+    late = {a: (a.late_floor_client, a.late_floor_server, a.needs_rto_min_us)
+            for a in RecoveryArm if not a.sends_tail_guard}
     assert late == {
         RecoveryArm.BASE: (False, False, False),
         RecoveryArm.RTO_LOW: (False, False, True),
         RecoveryArm.TLP_FLOOR_C: (True, False, True),
         RecoveryArm.TLP_FLOOR_CS: (True, True, True),
+        RecoveryArm.ACK_HOLD: (False, False, False),
+        RecoveryArm.DELACK_SRV: (False, False, False),
     }
     # the late floor is NOT the pre-SYN floor: those arms connect like base
     assert not RecoveryArm.TLP_FLOOR_C.lowers_rto_floor and not RecoveryArm.TLP_FLOOR_CS.lowers_rto_floor

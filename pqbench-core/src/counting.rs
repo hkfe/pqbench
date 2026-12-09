@@ -32,12 +32,19 @@
 //!   remaining budget ([`ArmTimeout`]) so no single blocking call can outlive it. Cost: one
 //!   `setsockopt` per call (a handful per handshake, ~1 µs each).
 //!
+//! * **Record boundaries can be requested per write (`MSG_EOR`).** The `tail_guard` arm
+//!   ([`crate::tail_guard`]) needs its ClientHello and each guard record to end a TCP segment that
+//!   nothing later may be appended to. While [`ByteCounters::set_eor`] is on, every `write()` is
+//!   one `send(2)` with `MSG_EOR` ([`ArmTimeout::send_eor`]); the number of writes that asked for
+//!   it and the number the kernel accepted it on are counted, so the result can prove it. Off by
+//!   default: no other arm ever sets a flag, so their syscalls are unchanged.
+//!
 //! The wrapper sits *below* the `Transport`, directly on the `TcpStream`, so the counts are
 //! bytes on the TCP stream regardless of any future FEC layer above it.
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -65,6 +72,12 @@ pub struct ByteCounters {
     first_write_at: OnceLock<Instant>,
     /// Trial deadline as a ns offset from `base`; [`NO_DEADLINE`] when unset.
     deadline_ns: AtomicU64,
+    /// While true, `write()` asks for `MSG_EOR` (see the module docs).
+    eor: AtomicBool,
+    /// `write()` calls issued while [`Self::eor`] was on.
+    eor_requested_writes: AtomicU64,
+    /// ... of which the kernel accepted `MSG_EOR` on (`send(2)` returned success).
+    eor_writes: AtomicU64,
 }
 
 /// A point-in-time copy of [`ByteCounters`].
@@ -99,7 +112,23 @@ impl ByteCounters {
             first_data_read_at: OnceLock::new(),
             first_write_at: OnceLock::new(),
             deadline_ns: AtomicU64::new(NO_DEADLINE),
+            eor: AtomicBool::new(false),
+            eor_requested_writes: AtomicU64::new(0),
+            eor_writes: AtomicU64::new(0),
         }
+    }
+
+    /// Ask for (`true`) or stop asking for (`false`) `MSG_EOR` on every subsequent `write()`.
+    pub fn set_eor(&self, on: bool) {
+        self.eor.store(on, Ordering::SeqCst);
+    }
+
+    /// `(writes that asked for MSG_EOR, writes the kernel accepted it on)`.
+    pub fn eor_counts(&self) -> (u64, u64) {
+        (
+            self.eor_requested_writes.load(Ordering::SeqCst),
+            self.eor_writes.load(Ordering::SeqCst),
+        )
     }
 
     /// `Instant` of the first `write()`/`write_vectored()` call, if any.
@@ -223,6 +252,16 @@ pub trait ArmTimeout {
         let _ = remaining;
         Ok(())
     }
+
+    /// Write `buf` as ONE `send(2)` carrying `MSG_EOR`, so the kernel marks the last buffer it
+    /// fills as end-of-record and never appends later data to it (Linux `tcp_sendmsg_locked` sets
+    /// `TCP_SKB_CB(skb)->eor`; `tcp_skb_can_collapse_to()` then refuses to grow that skb, which
+    /// also exempts it from autocorking and from collapsing on retransmission). `None` = this
+    /// stream / platform cannot do it, and the caller falls back to a plain write.
+    fn send_eor(&self, buf: &[u8]) -> Option<io::Result<usize>> {
+        let _ = buf;
+        None
+    }
 }
 
 impl ArmTimeout for TcpStream {
@@ -232,6 +271,29 @@ impl ArmTimeout for TcpStream {
 
     fn arm_write_timeout(&self, remaining: Duration) -> io::Result<()> {
         self.set_write_timeout(Some(remaining))
+    }
+
+    /// Linux only: the end-of-record semantics are Linux's (`MSG_EOR` on a TCP socket). Every
+    /// other platform reports `None`; the tail guard records that and a Mac row is never a
+    /// dataset row anyway (DESIGN.md §13.32).
+    #[cfg(target_os = "linux")]
+    fn send_eor(&self, buf: &[u8]) -> Option<io::Result<usize>> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `buf` is a valid, initialised slice of `buf.len()` bytes for the duration of
+        // the call; the fd is owned by `self`. MSG_NOSIGNAL is what std's own write() passes.
+        let rc = unsafe {
+            libc::send(
+                self.as_raw_fd(),
+                buf.as_ptr().cast::<libc::c_void>(),
+                buf.len(),
+                libc::MSG_EOR | libc::MSG_NOSIGNAL,
+            )
+        };
+        Some(if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(rc as usize)
+        })
     }
 }
 
@@ -293,7 +355,21 @@ impl<S: Write + ArmTimeout> Write for CountingStream<S> {
         if let Some(rem) = self.counters.remaining_before_deadline()? {
             self.inner.arm_write_timeout(rem)?;
         }
-        let n = self.inner.write(buf)?;
+        let n = if self.counters.eor.load(Ordering::SeqCst) {
+            self.counters
+                .eor_requested_writes
+                .fetch_add(1, Ordering::SeqCst);
+            match self.inner.send_eor(buf) {
+                Some(r) => {
+                    let n = r?;
+                    self.counters.eor_writes.fetch_add(1, Ordering::SeqCst);
+                    n
+                }
+                None => self.inner.write(buf)?,
+            }
+        } else {
+            self.inner.write(buf)?
+        };
         self.counters.after_write(n);
         Ok(n)
     }
@@ -302,6 +378,11 @@ impl<S: Write + ArmTimeout> Write for CountingStream<S> {
     /// one `write_calls`. `is_write_vectored` is deliberately NOT overridden (unstable API;
     /// rustls calls `write_vectored` unconditionally).
     fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        if self.counters.eor.load(Ordering::SeqCst) {
+            // MSG_EOR is a per-send(2) property: flatten into the single-buffer path.
+            let flat: Vec<u8> = bufs.iter().flat_map(|b| b.iter().copied()).collect();
+            return self.write(&flat);
+        }
         self.counters.before_write();
         if let Some(rem) = self.counters.remaining_before_deadline()? {
             self.inner.arm_write_timeout(rem)?;
@@ -863,5 +944,68 @@ mod tests {
             "client write_calls {}",
             client_snap.write_calls
         );
+    }
+
+    /// `MSG_EOR` is requested only while `set_eor(true)`, routed through `send_eor`, and counted;
+    /// a stream that cannot do it falls back to a plain write and the counts say so.
+    #[test]
+    fn eor_writes_are_routed_and_counted() {
+        struct EorSink {
+            plain: Vec<Vec<u8>>,
+            eor: RefCell<Vec<Vec<u8>>>,
+            supports_eor: bool,
+        }
+        impl Write for EorSink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.plain.push(buf.to_vec());
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl ArmTimeout for EorSink {
+            fn send_eor(&self, buf: &[u8]) -> Option<io::Result<usize>> {
+                if !self.supports_eor {
+                    return None;
+                }
+                self.eor.borrow_mut().push(buf.to_vec());
+                Some(Ok(buf.len()))
+            }
+        }
+        for supports_eor in [true, false] {
+            let sink = EorSink {
+                plain: Vec::new(),
+                eor: RefCell::new(Vec::new()),
+                supports_eor,
+            };
+            let mut cs = CountingStream::new(sink, Instant::now());
+            let counters = cs.counters();
+            cs.write_all(b"before").unwrap();
+            counters.set_eor(true);
+            cs.write_all(b"hello").unwrap();
+            let n = cs
+                .write_vectored(&[IoSlice::new(b"ab"), IoSlice::new(b"cd")])
+                .unwrap();
+            assert_eq!(n, 4);
+            counters.set_eor(false);
+            cs.write_all(b"after").unwrap();
+            let snap = counters.snapshot();
+            assert_eq!(snap.bytes_written, 6 + 5 + 4 + 5);
+            assert_eq!(snap.write_calls, 4);
+            let sink = cs.into_inner();
+            if supports_eor {
+                assert_eq!(counters.eor_counts(), (2, 2));
+                assert_eq!(
+                    *sink.eor.borrow(),
+                    vec![b"hello".to_vec(), b"abcd".to_vec()]
+                );
+                assert_eq!(sink.plain, vec![b"before".to_vec(), b"after".to_vec()]);
+            } else {
+                assert_eq!(counters.eor_counts(), (2, 0), "asked twice, never applied");
+                assert!(sink.eor.borrow().is_empty());
+                assert_eq!(sink.plain.len(), 4);
+            }
+        }
     }
 }

@@ -128,39 +128,141 @@ pub enum RecoveryArm {
     #[value(name = "tlp_floor_cs")]
     #[serde(rename = "tlp_floor_cs")]
     TlpFloorCS,
+    /// Server-side record-aware ACK withholding (DESIGN.md §13.40). The intervention is a tc/BPF
+    /// program on the server's veth, installed and switched by the Python orchestrator; neither
+    /// `pqbench-core` process touches a socket, so on this side the arm is a TAG only and both
+    /// peers run exactly the `base` code path.
+    #[value(name = "ack_hold")]
+    AckHold,
+    /// Stock delayed-ACK baseline for `ack_hold` (DESIGN.md §13.40): the SERVER puts its socket in
+    /// delayed-ACK (pingpong) mode with `TCP_QUICKACK = 0` -- on the listener before `accept` and
+    /// again on the accepted socket -- so it does not quick-ACK the first ClientHello segment.
+    /// See [`crate::delack`]. The client runs the `base` code path.
+    #[value(name = "delack_srv")]
+    DelackSrv,
+    /// Intervention (DESIGN.md §13.42): the client follows its ClientHello with a dummy TLS 1.3
+    /// `change_cipher_spec` record in its OWN TCP segment (the "tail guard", [`crate::tail_guard`]);
+    /// every socket option is left exactly as on [`RecoveryArm::Base`].
+    #[value(name = "tail_guard")]
+    TailGuard,
+    /// The tail guard AND the lowered pre-SYN `TCP_RTO_MIN_US` floor of [`RecoveryArm::RtoLow`].
+    #[value(name = "tail_guard_rto_low")]
+    TailGuardRtoLow,
+    /// The tail guard AND the client's late floor of [`RecoveryArm::TlpFloorC`]. Combined arms are
+    /// one enum value each, decomposed by the predicates below (DESIGN.md §13.42).
+    #[value(name = "tail_guard_tlp_floor_c")]
+    TailGuardTlpFloorC,
+    /// The tail guard AND both peers' late floors of [`RecoveryArm::TlpFloorCS`].
+    #[value(name = "tail_guard_tlp_floor_cs")]
+    #[serde(rename = "tail_guard_tlp_floor_cs")]
+    TailGuardTlpFloorCS,
+    /// The tail guard AND the server-side ACK withholding of [`RecoveryArm::AckHold`] (a tc
+    /// program the orchestrator installs; on this side only the client's guard differs from `base`).
+    #[value(name = "tail_guard_ack_hold")]
+    TailGuardAckHold,
+    /// The tail guard AND the delayed-ACK server of [`RecoveryArm::DelackSrv`] (the `ack_hold`
+    /// baseline, so the guard x ack_hold factorial has its own control).
+    #[value(name = "tail_guard_delack_srv")]
+    TailGuardDelackSrv,
 }
 
 impl RecoveryArm {
-    /// The arm name as it appears in JSON, the CLI and the database:
-    /// `base` | `rto_low` | `tlp_floor_c` | `tlp_floor_cs`.
+    /// Every arm, in declaration order (the CLI / database spelling is [`RecoveryArm::as_str`]).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const ALL: [Self; 12] = [
+        Self::Base,
+        Self::RtoLow,
+        Self::TlpFloorC,
+        Self::TlpFloorCS,
+        Self::AckHold,
+        Self::DelackSrv,
+        Self::TailGuard,
+        Self::TailGuardRtoLow,
+        Self::TailGuardTlpFloorC,
+        Self::TailGuardTlpFloorCS,
+        Self::TailGuardAckHold,
+        Self::TailGuardDelackSrv,
+    ];
+
+    /// The arm name as it appears in JSON, the CLI and the database: `base` | `rto_low` |
+    /// `tlp_floor_c` | `tlp_floor_cs` | `ack_hold` | `delack_srv`, and `tail_guard` plus
+    /// `tail_guard_<X>` for each non-control `X` of those.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Base => "base",
             Self::RtoLow => "rto_low",
             Self::TlpFloorC => "tlp_floor_c",
             Self::TlpFloorCS => "tlp_floor_cs",
+            Self::AckHold => "ack_hold",
+            Self::DelackSrv => "delack_srv",
+            Self::TailGuard => "tail_guard",
+            Self::TailGuardRtoLow => "tail_guard_rto_low",
+            Self::TailGuardTlpFloorC => "tail_guard_tlp_floor_c",
+            Self::TailGuardTlpFloorCS => "tail_guard_tlp_floor_cs",
+            Self::TailGuardAckHold => "tail_guard_ack_hold",
+            Self::TailGuardDelackSrv => "tail_guard_delack_srv",
         }
     }
 
-    /// Whether this arm installs the lowered `TCP_RTO_MIN_US` floor BEFORE the SYN (`rto_low`).
-    /// Every pre-SYN RTO code path in this module and in the handshakers branches on THIS, so an
-    /// arm that does not (`base`, and the late-floor `tlp_floor_*` arms) connects with the
-    /// control's socket code byte for byte.
+    /// Whether this arm installs the lowered `TCP_RTO_MIN_US` floor BEFORE the SYN (`rto_low`,
+    /// `tail_guard_rto_low`). Every pre-SYN RTO code path in this module and in the handshakers
+    /// branches on THIS, so an arm that does not (`base`, the late-floor `tlp_floor_*` arms, the
+    /// arms whose intervention lives elsewhere: `ack_hold` in tc, `delack_srv` in `TCP_QUICKACK`,
+    /// `tail_guard` in the client's write path) connects with the control's socket code byte for
+    /// byte.
     pub fn lowers_rto_floor(self) -> bool {
-        matches!(self, Self::RtoLow)
+        matches!(self, Self::RtoLow | Self::TailGuardRtoLow)
     }
 
     /// Whether the CLIENT installs the late, ClientHello-scoped floor ([`crate::tlp_floor`]):
     /// set after `connect()` returns, restored on the first read of server bytes. Disjoint from
     /// [`RecoveryArm::lowers_rto_floor`], so these arms connect exactly like `base`.
     pub fn late_floor_client(self) -> bool {
-        matches!(self, Self::TlpFloorC | Self::TlpFloorCS)
+        matches!(
+            self,
+            Self::TlpFloorC
+                | Self::TlpFloorCS
+                | Self::TailGuardTlpFloorC
+                | Self::TailGuardTlpFloorCS
+        )
     }
 
     /// Whether the SERVER installs the late floor on its accepted socket ([`crate::tlp_floor`]),
     /// restored when the client's next flight is read.
     pub fn late_floor_server(self) -> bool {
-        matches!(self, Self::TlpFloorCS)
+        matches!(self, Self::TlpFloorCS | Self::TailGuardTlpFloorCS)
+    }
+
+    /// True for the arms whose server puts its socket in delayed-ACK mode (`TCP_QUICKACK = 0`).
+    pub fn delays_server_acks(self) -> bool {
+        matches!(self, Self::DelackSrv | Self::TailGuardDelackSrv)
+    }
+
+    /// True for the arms whose intervention includes the server-side tc/BPF ACK withholding. A
+    /// TAG on this side: the orchestrator installs the program, neither process acts on it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn holds_server_acks(self) -> bool {
+        matches!(self, Self::AckHold | Self::TailGuardAckHold)
+    }
+
+    /// Whether the client sends the tail guard ([`crate::tail_guard`]) after its ClientHello.
+    /// Orthogonal to every other predicate: each `tail_guard_X` arm is `X` plus the guard.
+    pub fn sends_tail_guard(self) -> bool {
+        self.without_tail_guard() != self
+    }
+
+    /// The arm without its tail guard: `tail_guard_X` -> `X` (`tail_guard` -> `base`), any other
+    /// arm -> itself. The guard's factorial partner.
+    pub fn without_tail_guard(self) -> Self {
+        match self {
+            Self::TailGuard => Self::Base,
+            Self::TailGuardRtoLow => Self::RtoLow,
+            Self::TailGuardTlpFloorC => Self::TlpFloorC,
+            Self::TailGuardTlpFloorCS => Self::TlpFloorCS,
+            Self::TailGuardAckHold => Self::AckHold,
+            Self::TailGuardDelackSrv => Self::DelackSrv,
+            other => other,
+        }
     }
 }
 
@@ -189,6 +291,9 @@ pub struct RecoveryInfo {
     pub late_set: bool,
     /// The first `setsockopt` / `getsockopt` failure, if any.
     pub error: Option<String>,
+    /// `delack_srv` only (server side; `None` everywhere else): the delayed-ACK audit trail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delack: Option<crate::delack::DelackInfo>,
 }
 
 impl RecoveryInfo {
@@ -203,6 +308,9 @@ impl RecoveryInfo {
     /// floor of the `tlp_floor_*` arms ([`apply_late`]) is installed by one peer only on
     /// `tlp_floor_c`, so the arm alone does not say whether THIS process asked for anything.
     pub fn failed(&self) -> bool {
+        if self.delack.as_ref().is_some_and(|d| d.error.is_some()) {
+            return true;
+        }
         (self.arm.lowers_rto_floor() || self.requested_us.is_some())
             && (self.error.is_some() || self.applied_us.is_none())
     }
@@ -334,15 +442,17 @@ pub fn confirm(fd: RawFd, info: &mut RecoveryInfo) {
 /// Create a socket with the `rto_low` floor ALREADY installed and connect it, so the SYN/SYN-ACK
 /// RTT sample is taken under the low floor (see the module docs).
 ///
-/// Only [`RecoveryArm::RtoLow`] uses this; [`RecoveryArm::Base`] (and the late-floor `tlp_floor_*`
-/// arms) keep `TcpStream::connect_timeout` untouched, so the control path is byte-for-byte the code
-/// that ran before the arms existed.
+/// Only the arms that lower the floor ([`RecoveryArm::lowers_rto_floor`]) use this; the others keep
+/// `TcpStream::connect_timeout` untouched, so the control path is byte-for-byte the code that ran
+/// before the arms existed. `arm` is recorded in the returned [`RecoveryInfo`]; passing an arm that
+/// does not lower the floor is a caller bug and installs nothing.
 /// A `setsockopt` failure comes back in the [`RecoveryInfo`] (so the caller fails the trial with a
 /// configuration error), never as an `Err` — `Err` is reserved for real socket and connect failures.
 /// The returned stream is blocking, exactly like `connect_timeout`'s.
 pub fn connect_with_floor(
     addr: &std::net::SocketAddr,
     timeout: std::time::Duration,
+    arm: RecoveryArm,
     rto_min_us: u32,
 ) -> std::io::Result<(std::net::TcpStream, RecoveryInfo)> {
     use std::os::fd::FromRawFd;
@@ -372,7 +482,7 @@ pub fn connect_with_floor(
         set_nonblocking(fd, true)?;
     }
 
-    let info = apply(fd, RecoveryArm::RtoLow, rto_min_us);
+    let info = apply(fd, arm, rto_min_us);
     if info.failed() {
         return Ok((stream, info));
     }
@@ -678,14 +788,21 @@ mod tests {
         let fd = client.as_raw_fd();
         let before = read_rto_min_us(fd);
 
-        let mut info = apply(fd, RecoveryArm::Base, DEFAULT_RTO_MIN_US);
-        assert_eq!(info.requested_us, None);
-        assert_eq!(info.default_us, before);
-        assert_eq!(info.applied_us, before);
-        assert!(!info.failed());
-        restore(fd, &mut info);
-        assert_eq!(info.restored_us, None, "base never restores: it never set");
-        assert_eq!(read_rto_min_us(fd), before);
+        // `tail_guard` does not touch the RTO floor either: its RTO path IS the control's.
+        for arm in [RecoveryArm::Base, RecoveryArm::TailGuard] {
+            let mut info = apply(fd, arm, DEFAULT_RTO_MIN_US);
+            assert_eq!(info.arm, arm);
+            assert_eq!(info.requested_us, None);
+            assert_eq!(info.default_us, before);
+            assert_eq!(info.applied_us, before);
+            assert!(!info.failed());
+            restore(fd, &mut info);
+            assert_eq!(
+                info.restored_us, None,
+                "{arm:?} never restores: it never set"
+            );
+            assert_eq!(read_rto_min_us(fd), before);
+        }
     }
 
     /// A floor the kernel refuses must surface as an error, never as a silently unchanged
@@ -765,9 +882,13 @@ mod tests {
             DEFAULT_RTO_MIN_US,
         );
         assert!(!listener_info.failed(), "{:?}", listener_info.error);
-        let (mut client, mut client_info) =
-            connect_with_floor(&addr, std::time::Duration::from_secs(5), DEFAULT_RTO_MIN_US)
-                .unwrap();
+        let (mut client, mut client_info) = connect_with_floor(
+            &addr,
+            std::time::Duration::from_secs(5),
+            RecoveryArm::RtoLow,
+            DEFAULT_RTO_MIN_US,
+        )
+        .unwrap();
         assert!(!client_info.failed(), "{:?}", client_info.error);
         let (mut server, _) = listener.accept().unwrap();
         let mut server_info = listener_info.clone();
@@ -816,9 +937,13 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             drop(listener);
-            let err =
-                connect_with_floor(&addr, std::time::Duration::from_secs(2), DEFAULT_RTO_MIN_US)
-                    .expect_err("a refused connect must be an Err");
+            let err = connect_with_floor(
+                &addr,
+                std::time::Duration::from_secs(2),
+                RecoveryArm::RtoLow,
+                DEFAULT_RTO_MIN_US,
+            )
+            .expect_err("a refused connect must be an Err");
             assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused, "{err}");
         }
         // an unusable floor never reaches connect(): it comes back in the info, not as an Err
@@ -826,6 +951,7 @@ mod tests {
         let (stream, info) = connect_with_floor(
             &listener.local_addr().unwrap(),
             std::time::Duration::from_secs(2),
+            RecoveryArm::RtoLow,
             1,
         )
         .unwrap();
@@ -886,17 +1012,114 @@ mod tests {
         assert_eq!(RecoveryArm::RtoLow.as_str(), "rto_low");
         assert_eq!(RecoveryArm::TlpFloorC.as_str(), "tlp_floor_c");
         assert_eq!(RecoveryArm::TlpFloorCS.as_str(), "tlp_floor_cs");
-        // only `rto_low` lowers the floor before the SYN; the late arms connect like the control
-        assert!(!RecoveryArm::Base.lowers_rto_floor());
+        assert_eq!(RecoveryArm::AckHold.as_str(), "ack_hold");
+        assert_eq!(RecoveryArm::DelackSrv.as_str(), "delack_srv");
+        assert_eq!(RecoveryArm::TailGuard.as_str(), "tail_guard");
+        assert_eq!(RecoveryArm::TailGuardRtoLow.as_str(), "tail_guard_rto_low");
+        assert_eq!(
+            RecoveryArm::TailGuardTlpFloorC.as_str(),
+            "tail_guard_tlp_floor_c"
+        );
+        assert_eq!(
+            RecoveryArm::TailGuardTlpFloorCS.as_str(),
+            "tail_guard_tlp_floor_cs"
+        );
+        assert_eq!(
+            RecoveryArm::TailGuardAckHold.as_str(),
+            "tail_guard_ack_hold"
+        );
+        assert_eq!(
+            RecoveryArm::TailGuardDelackSrv.as_str(),
+            "tail_guard_delack_srv"
+        );
+        // only the rto_low arms lower the floor before the SYN; every other arm connects like the
+        // control
         assert!(RecoveryArm::RtoLow.lowers_rto_floor());
-        assert!(!RecoveryArm::TlpFloorC.lowers_rto_floor());
-        assert!(!RecoveryArm::TlpFloorCS.lowers_rto_floor());
         for arm in [
             RecoveryArm::Base,
-            RecoveryArm::RtoLow,
             RecoveryArm::TlpFloorC,
             RecoveryArm::TlpFloorCS,
+            RecoveryArm::AckHold,
+            RecoveryArm::DelackSrv,
         ] {
+            assert!(
+                !arm.lowers_rto_floor(),
+                "{arm:?} must take the control's socket path"
+            );
+        }
+        assert!(RecoveryArm::DelackSrv.delays_server_acks());
+        // Each component as a tuple: (pre-SYN floor, client late floor, server late floor,
+        // delayed-ACK server, tc ACK hold, tail guard). A `tail_guard_X` arm is exactly `X` plus the
+        // guard, and only the guard arms send one.
+        let parts = |a: RecoveryArm| {
+            (
+                a.lowers_rto_floor(),
+                a.late_floor_client(),
+                a.late_floor_server(),
+                a.delays_server_acks(),
+                a.holds_server_acks(),
+                a.sends_tail_guard(),
+            )
+        };
+        assert_eq!(
+            parts(RecoveryArm::Base),
+            (false, false, false, false, false, false)
+        );
+        assert_eq!(
+            parts(RecoveryArm::RtoLow),
+            (true, false, false, false, false, false)
+        );
+        assert_eq!(
+            parts(RecoveryArm::TlpFloorC),
+            (false, true, false, false, false, false)
+        );
+        assert_eq!(
+            parts(RecoveryArm::TlpFloorCS),
+            (false, true, true, false, false, false)
+        );
+        assert_eq!(
+            parts(RecoveryArm::AckHold),
+            (false, false, false, false, true, false)
+        );
+        assert_eq!(
+            parts(RecoveryArm::DelackSrv),
+            (false, false, false, true, false, false)
+        );
+        for arm in RecoveryArm::ALL {
+            let inner = arm.without_tail_guard();
+            assert!(!inner.sends_tail_guard(), "{arm:?}");
+            if arm.sends_tail_guard() {
+                assert_ne!(inner, arm);
+                let (a, b, c, d, e, _) = parts(arm);
+                let (x, y, z, u, v, _) = parts(inner);
+                assert_eq!(
+                    (a, b, c, d, e),
+                    (x, y, z, u, v),
+                    "{arm:?} = {inner:?} + guard"
+                );
+                assert_eq!(arm.as_str(), {
+                    if inner == RecoveryArm::Base {
+                        "tail_guard".to_string()
+                    } else {
+                        format!("tail_guard_{}", inner.as_str())
+                    }
+                });
+            } else {
+                assert_eq!(inner, arm);
+            }
+        }
+        // every non-guard arm has exactly one guard partner
+        for arm in RecoveryArm::ALL.iter().filter(|a| !a.sends_tail_guard()) {
+            assert_eq!(
+                RecoveryArm::ALL
+                    .iter()
+                    .filter(|g| g.sends_tail_guard() && g.without_tail_guard() == *arm)
+                    .count(),
+                1,
+                "{arm:?}"
+            );
+        }
+        for arm in RecoveryArm::ALL {
             let json = serde_json::to_string(&arm).unwrap();
             assert_eq!(json, format!("\"{}\"", arm.as_str()));
             assert_eq!(

@@ -76,7 +76,7 @@ TRIALS_CAPTURE_COLUMNS = {
     "foreign_frames", "bytes_c2s_wire", "bytes_s2c_wire", "client_hello_record_bytes",
     "server_flight_payload_bytes", "server_flight_wire_bytes", "server_flight_aligned",
     "hello_retry_request", "offered_groups", "selected_group", "syn_mss", "syn_to_synack_ns",
-    "client_port", "capture_ok", "capture_issues",
+    "client_port", "capture_ok", "capture_issues", "pre_reply_ccs_records", "pre_reply_ccs_frames", "hello_head_ns", "hello_tail_ns",
 }
 
 
@@ -1016,3 +1016,111 @@ def test_first_ack_after_the_syn_ack_is_a_dup_ack_whatever_its_window(tmp_path: 
     dups = [p for p in s.packets if p.is_dup_ack]
     assert s.dup_ack_count == 1 and len(dups) == 1 and dups[0].direction == "s2c"
     assert s.retransmit_count == 0
+
+
+# --------------------------------------------------------------------------- tail guard wire proof
+
+
+def test_pre_reply_ccs_is_zero_without_a_guard(tmp_path: Path) -> None:
+    """rustls's own CCS leaves with the Finished, after the server's reply: never counted (base = 0/0)."""
+    s = _analyze(HandshakeFixture(), tmp_path)
+    assert (s.pre_reply_ccs_records, s.pre_reply_ccs_frames) == (0, 0)
+    row = s.to_row_dict()
+    assert row["pre_reply_ccs_records"] == 0 and row["pre_reply_ccs_frames"] == 0
+
+
+@pytest.mark.parametrize("guards", [1, 2])
+def test_pre_reply_ccs_counts_guards_that_left_as_their_own_frame(tmp_path: Path, guards: int) -> None:
+    fx = HandshakeFixture(tail_guards=guards, client_hello_target=1749)
+    s = _analyze(fx, tmp_path)
+    assert s.capture_ok, s.anomalies
+    assert (s.pre_reply_ccs_records, s.pre_reply_ccs_frames) == (guards, guards)
+    # the hello is still 2 segments; the guards are extra, 6-byte data frames
+    c2s_data = _packets(s, "c2s", data_only=True)
+    assert [p.payload_len for p in c2s_data[:2 + guards]] == [1448, 301] + [6] * guards
+
+
+def test_pre_reply_ccs_flags_a_guard_coalesced_into_the_hello_tail(tmp_path: Path) -> None:
+    """records > frames is the signature of a guard that did NOT get its own segment."""
+    s = _analyze(HandshakeFixture(tail_guards=1, guard_coalesced=True, client_hello_target=1749), tmp_path)
+    assert (s.pre_reply_ccs_records, s.pre_reply_ccs_frames) == (1, 0)
+
+
+# --------------------------------------------------------------------------- arm-agnostic tail-loss classifier
+
+
+def _delay_c2s_frame(fx: HandshakeFixture, payload_len: int, delay_s: float) -> list[Any]:
+    """The fixture's frames with the c2s data frame of ``payload_len`` bytes first leaving ``delay_s``
+    later -- what the post-qdisc tap sees when netem dropped it and the kernel re-sent it: the drop is
+    invisible, only the lateness of the (single) captured copy remains."""
+    pkts = fx.packets()
+    hits = [p for p in pkts if p.haslayer("TCP") and p["IP"].src == fx.client_ip and len(bytes(p["TCP"].payload)) == payload_len]
+    assert len(hits) == 1
+    hits[0].time = hits[0].time + delay_s
+    return pkts
+
+
+@pytest.mark.parametrize("guards", [0, 1])
+def test_hello_timing_on_a_clean_trial(tmp_path: Path, guards: int) -> None:
+    """Clean: both bytes leave together, one client-egress delay (here RTT/2) after the SYN-ACK."""
+    fx = HandshakeFixture(tail_guards=guards, client_hello_target=1749)
+    s = _analyze(fx, tmp_path)
+    assert s.hello_head_ns is not None and s.hello_tail_ns is not None
+    assert 0 < s.hello_head_ns <= s.hello_tail_ns < s.hello_head_ns + 1_000_000
+    row = s.to_row_dict()
+    assert (row["hello_head_ns"], row["hello_tail_ns"]) == (s.hello_head_ns, s.hello_tail_ns)
+
+
+@pytest.mark.parametrize("guards", [0, 1])
+def test_hello_timing_flags_a_lost_tail_the_same_way_on_every_arm(tmp_path: Path, guards: int) -> None:
+    """The dropped tail never reaches the tap, so its resend is NOT a retransmission at the capture --
+    on base it is merely a late in-order frame, on a guard arm an out-of-order one.  Its lateness
+    against the clean baseline is the one signal both arms share."""
+    fx = HandshakeFixture(tail_guards=guards, client_hello_target=1749)
+    clean = _analyze(fx, tmp_path, name="clean.pcap")
+    s = PcapAnalyzer(fx.client_ip, fx.server_ip).analyze(_write(_delay_c2s_frame(fx, 301, 0.264), tmp_path / "t.pcap"), fx.server_port)
+    tail = next(p for p in s.packets if p.direction == "c2s" and p.payload_len == 301)
+    assert not tail.is_retransmit
+    assert s.hello_head_ns == clean.hello_head_ns
+    assert s.hello_tail_ns is not None and clean.hello_tail_ns is not None
+    assert s.hello_tail_ns - clean.hello_tail_ns >= 264_000_000
+
+
+def test_hello_timing_ignores_a_lost_guard(tmp_path: Path) -> None:
+    """Guard-only loss must never enter the tail-loss subset (it does not exist on base)."""
+    fx = HandshakeFixture(tail_guards=1, client_hello_target=1749)
+    clean = _analyze(fx, tmp_path, name="clean.pcap")
+    s = PcapAnalyzer(fx.client_ip, fx.server_ip).analyze(_write(_delay_c2s_frame(fx, 6, 0.05), tmp_path / "t.pcap"), fx.server_port)
+    assert (s.hello_head_ns, s.hello_tail_ns) == (clean.hello_head_ns, clean.hello_tail_ns)
+
+
+def test_hello_timing_one_segment_hello_head_equals_tail(tmp_path: Path) -> None:
+    s = _analyze(HandshakeFixture(), tmp_path)
+    assert s.client_hello_record_bytes is not None and s.client_hello_record_bytes <= 1448
+    assert s.hello_head_ns is not None and s.hello_head_ns == s.hello_tail_ns
+
+
+@pytest.mark.parametrize(("knobs", "expected"), [
+    ({}, 6),  # base: rustls's compat CCS, riding with the Finished
+    ({"compat_ccs_early": True}, 6),  # base: the compat CCS on its own, right after the ServerHello
+    ({"tail_guards": 1}, 6),
+    ({"tail_guards": 2}, 12),
+    ({"tail_guards": 1, "guard_repair_after_s2c": 1}, 6),  # timing is irrelevant: the byte stream decides
+    ({"tail_guards": 2, "guard_repair_after_s2c": 1}, 12),
+    ({"hrr": True}, 0),  # the HRR fixture's second ClientHello follows directly, no CCS
+])
+def test_ccs_run_after_hello(tmp_path: Path, knobs: dict[str, Any], expected: int) -> None:
+    """The CCS run right after the hello in the client's byte stream (DESIGN §13.42), which the
+    first-flight attribution skips when it looks for the client's second flight."""
+    from pqbench.capture import FrameDecoder, PcapFrameReader, TcpFlowAnalyzer, TlsRecordScanner, ccs_run_after_hello
+
+    fx = HandshakeFixture(client_hello_target=1749, **knobs)
+    path = fx.write(tmp_path / "g.pcap")
+    with path.open("rb") as fh:
+        reader = PcapFrameReader(fh)
+        decoder = FrameDecoder(reader.linktype)
+        frames = [d for d in (decoder.decode(raw) for raw in reader) if d is not None]
+    flow = TcpFlowAnalyzer(fx.client_ip, fx.server_ip, fx.server_port).analyze(frames)
+    tls = TlsRecordScanner().summarize(flow)
+    assert ccs_run_after_hello(tls.client_records, tls.client_hello_bytes) == expected
+    assert ccs_run_after_hello(tls.client_records, None) == 0

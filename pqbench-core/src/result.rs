@@ -4,6 +4,7 @@
 use crate::config::KeyExchangeConfig;
 use crate::error::PqbenchError;
 use crate::rto::RecoveryInfo;
+use crate::tail_guard::GuardInfo;
 use crate::tcpinfo::TcpInfoSummary;
 use crate::tlp_floor::FloorInfo;
 
@@ -24,8 +25,13 @@ pub const PQBENCH_CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// floor that merely manufactures spurious retransmissions; 3 = the TLP-only floor — `tlp_floor`
 /// (`crate::tlp_floor::FloorInfo`: the kernel timer state at set and at restore, the floor read
 /// back just before the restore, when and why it was restored; `null` on every process that
-/// installed no late floor) and the `tlp_floor_c` / `tlp_floor_cs` values of `recovery.arm`.
-pub const SCHEMA_VERSION: u32 = 3;
+/// installed no late floor) and the `tlp_floor_c` / `tlp_floor_cs` values of `recovery.arm` (the
+/// `ack_hold` / `delack_srv` arms of DESIGN.md §13.40 added only optional keys and kept 3); 4 = the
+/// tail guard (DESIGN.md §13.42) — `tail_guard` (`crate::tail_guard::GuardInfo`: guard records /
+/// bytes written, the `MSG_EOR` read-back and rustls's suppressed compatibility CCS; `null` on the
+/// server and on every arm without a guard) and the `tail_guard` / `tail_guard_<arm>` values of
+/// `recovery.arm`.
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// The key-exchange group the two peers agreed on.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -101,6 +107,8 @@ pub struct TrialResult {
     /// The late, flight-scoped floor of the `tlp_floor_*` arms (schema v3); `None` on every
     /// process that installed none (both peers on other arms, the server on `tlp_floor_c`).
     pub tlp_floor: Option<FloorInfo>,
+    /// What the tail guard did (schema v4); `None` on the server and on arms without a guard.
+    pub tail_guard: Option<GuardInfo>,
     pub timestamps: Timestamps,
     pub transport: String,
     pub rustls_version: String,
@@ -150,6 +158,7 @@ impl TrialResult {
             tcp_info: None,
             recovery: RecoveryInfo::base(),
             tlp_floor: None,
+            tail_guard: None,
             timestamps: Timestamps {
                 epoch_start_ns,
                 ..Timestamps::default()
@@ -238,6 +247,7 @@ mod tests {
         "tcp_info",
         "recovery",
         "tlp_floor",
+        "tail_guard",
         "timestamps",
         "transport",
         "rustls_version",
@@ -280,6 +290,10 @@ mod tests {
         assert!(
             v["tlp_floor"].is_null(),
             "no late floor unless the arm sets one"
+        );
+        assert!(
+            v["tail_guard"].is_null(),
+            "no guard unless the arm sends one"
         );
         assert_eq!(v["timestamps"]["epoch_start_ns"], 42);
         assert!(v["timestamps"]["ready_ns"].is_null());
