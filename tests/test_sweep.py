@@ -598,6 +598,11 @@ def test_build_trial_maps_the_first_flight_attribution_with_each_senders_rto() -
         rtt_ns=50_000_000,
     )
     outcome = dataclasses.replace(outcome, capture=dataclasses.replace(outcome.capture, first_flights=attribution))
+    # the fixture's server retransmitted nothing, so it cannot have lost a segment: the gate clears it
+    assert build_trial(1, config, outcome, _verdict(50.0), None, None).sf_lost_segments == "[]"
+    assert outcome.server is not None
+    server = dataclasses.replace(outcome.server, tcp_info={**(outcome.server.tcp_info or {}), "total_retrans": 1})
+    outcome = dataclasses.replace(outcome, server=server)
     trial = build_trial(1, config, outcome, _verdict(50.0), None, None)
     assert (trial.ch_segments, trial.ch_lost_segments, trial.ch_lost_count) == (2, "[1]", 1)
     assert trial.ch_tail_lost is True and trial.ch_head_lost is False

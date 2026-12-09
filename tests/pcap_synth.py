@@ -112,6 +112,8 @@ class HandshakeFixture:
     the tap sees only its repair, one second later (TCP_TIMEOUT_INIT), and nothing else differs.
     ``ch_cwnd_one`` sends each ClientHello segment only after the previous one's ACK (Linux sets
     cwnd = 1 after more than one SYN retransmission): a late segment that is NOT a loss.
+    ``server_compute_ms`` / ``client_compute_ms`` delay the whole server flight / ClientHello (a slow
+    key exchange or signature, a busy host): late first sends, never losses.
 
     Client ACKs during the server flight are cumulative: each acknowledges the
     contiguous prefix received so far, so in the ``reorder`` scenario the ACK
@@ -150,6 +152,8 @@ class HandshakeFixture:
     tail_recovery: str = "rto"  # 'rto' | 'tlp': how a dropped tail segment is repaired
     client_syn_lost: bool = False
     ch_cwnd_one: bool = False  # cwnd = 1 (after two SYN timeouts): each CH segment waits for the previous one's ACK
+    server_compute_ms: float = 0.0  # extra server time between the ClientHello and its first flight (kex + signature)
+    client_compute_ms: float = 0.0  # extra client time between connect() returning and the ClientHello write
 
     # -- derived sizes (so tests can assert against the same numbers) ------
 
@@ -259,7 +263,7 @@ class HandshakeFixture:
         ch_sent: list[float] = []  # logical send time of the copy that reaches the server
         for i, seg in enumerate(ch_segs):
             flags = "PA" if i == len(ch_segs) - 1 else "A"
-            sent = t + i * 0.01
+            sent = t + self.client_compute_ms + i * 0.01
             if self.ch_cwnd_one and i > 0:  # ACK-clocked: the previous segment's ACK made a round trip
                 sent = ch_sent[i - 1] + self.rtt_ms + 2 * eps
             if i in self.ch_drop:
@@ -287,9 +291,10 @@ class HandshakeFixture:
         if self.scenario == "reorder" and len(segs) >= 3:
             order[1], order[2] = order[2], order[1]  # jitter reorders two segments at the tap
         seg_offsets = [sum(len(x) for x in segs[:i]) for i in range(len(segs) + 1)]
-        tap_at = {i: t_server_has_ch + half + k * 0.02 for k, i in enumerate(order)}
+        t_flight = t_server_has_ch + self.server_compute_ms
+        tap_at = {i: t_flight + half + k * 0.02 for k, i in enumerate(order)}
         for i in self.server_drop:  # dropped by the server's netem: only the repair reaches the tap
-            tap_at[i] = t_server_has_ch + half + i * 0.02 + self.repair_delay_ms(i, self.server_drop, len(segs))
+            tap_at[i] = t_flight + half + i * 0.02 + self.repair_delay_ms(i, self.server_drop, len(segs))
         received: set[int] = set()
         for i in sorted(tap_at, key=lambda k: tap_at[k]):
             seg = segs[i]

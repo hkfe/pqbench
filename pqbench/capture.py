@@ -1287,7 +1287,11 @@ BURST_GAP_MIN_NS: Final[int] = 2_000_000
 threshold is max(this, RTT/2) -- far above back-to-back spacing, far below any timer (TLP >= 2 RTT + 8 ms)."""
 ANCHOR_SLACK_NS: Final[Mapping[str, int]] = MappingProxyType({C2S: 5_000_000, S2C: 25_000_000})
 """Extra allowance between the anchor event and a flight's first original: the client writes its
-ClientHello right after connect() returns (sub-ms); the server must first run the key exchange and sign."""
+ClientHello right after connect() returns (sub-ms); the server must first run the key exchange and sign.
+
+Exceeding it only makes the flight's head a SUSPECT (:attr:`FlightAttribution.head_repair`): compute
+time varies by kex, certificate and chain, so a late head is confirmed as a repair only by the sender's
+own retransmission counter or, without one, by a timer-sized delay (DESIGN.md §13.38)."""
 SYN_RTO_INIT_NS: Final[int] = 1_000_000_000
 """TCP_TIMEOUT_INIT: the SYN / SYN-ACK retransmission timer.  A connect() that took more than half
 of it beyond the RTT lost something in the SYN exchange, even when the pcap cannot show it."""
@@ -1326,6 +1330,41 @@ class FlightAttribution:
     segments: int
     lost: tuple[int, ...]
     first_retx_delay_ns: int | None
+    head_repair: FlightAttribution | None = None
+    """The attribution IF the flight's late head is a repair rather than a late first send.
+
+    Set when the earliest in-order segment(s) reached the tap later than the anchor allows with no
+    on-time segment before them.  The pcap alone cannot tell a lost-and-repaired head from a sender
+    that was simply slow (the server's key exchange and signature, a busy host), so ``lost`` treats
+    the head as on time and :meth:`resolve` picks this alternative only on independent evidence."""
+    head_delay_ns: int | None = None
+    """How far after the anchor the suspect head reached the tap (``None`` without a suspect)."""
+
+    def resolve(self, *, total_retrans: int | None, phase_retrans: int = 0,
+                rtt_ns: int | None = None, rto_ns: int | None = None) -> FlightAttribution:
+        """The final attribution given the sender's own ``tcpi_total_retrans``.
+
+        A sender that retransmitted nothing lost nothing: ``total_retrans == 0`` clears every hole.
+        A suspect head (:attr:`head_repair`) is accepted when the sender's retransmissions, less the
+        ``phase_retrans`` it spent on the SYN exchange, cover every hole of that alternative; when the
+        counter is unknown (Darwin, missing tcp_info) only a timer-sized delay accepts it -- at least
+        :data:`RTO_FRACTION` of the sender's RTO (RTT + 200 ms without one), which a lone outstanding
+        packet's TLP (2·SRTT + rto_min) also meets.  Never a cascade: the head decides for its run.
+        """
+        base = FlightAttribution(self.direction, self.segments, self.lost, self.first_retx_delay_ns)
+        if total_retrans == 0:
+            return FlightAttribution(self.direction, self.segments, (), None)
+        alt = self.head_repair
+        if alt is None or self.head_delay_ns is None:
+            return base
+        if total_retrans is not None:
+            accepted = total_retrans - phase_retrans >= len(alt.lost)
+        elif rtt_ns is None and rto_ns is None:
+            accepted = False
+        else:
+            reference = rto_ns if rto_ns else (rtt_ns or 0) + LINUX_RTO_MIN_NS
+            accepted = self.head_delay_ns >= RTO_FRACTION * reference
+        return alt if accepted else base
 
     @property
     def lost_count(self) -> int:
@@ -1392,20 +1431,33 @@ class FirstFlightSummary:
     """The RTT the classification uses: the clean SYN RTT, else the caller's hint, else ``None``."""
 
     def row_dict(self, *, client_rto_us: int | None = None, server_rto_us: int | None = None,
-                 tcp_connect_ns: int | None = None) -> dict[str, Any]:
+                 tcp_connect_ns: int | None = None, client_total_retrans: int | None = None,
+                 server_total_retrans: int | None = None) -> dict[str, Any]:
         """The schema-v4 ``trials`` columns (DESIGN.md §13.38), keyed by column name.
 
         ``client_rto_us`` / ``server_rto_us`` are each socket's ``tcpi_rto`` (the client repairs the
         ClientHello, the server its own flight); ``tcp_connect_ns`` is the client's connect() time,
-        the only witness of a client SYN dropped before the tap.
+        the only witness of a client SYN dropped before the tap.  ``client_total_retrans`` /
+        ``server_total_retrans`` are each socket's ``tcpi_total_retrans``: they settle whether a late
+        flight head was lost or merely sent late (:meth:`FlightAttribution.resolve`).
         """
+        syn_lost = self.syn.lost(tcp_connect_ns, self.rtt_ns)
+        # Retransmissions each sender spent on the SYN exchange, which the first flights cannot claim:
+        # the client's repeated SYNs (a hidden SYN drop counts once), the server's repeated SYN-ACKs.
+        client_phase = self.syn.syn_retransmits or (
+            1 if syn_lost and not self.syn.synack_retransmits else 0)
+        server_phase = self.syn.synack_retransmits
         out: dict[str, Any] = {}
-        for prefix, flight, rto_us in (("ch", self.client, client_rto_us), ("sf", self.server, server_rto_us)):
-            if flight is None:
+        for prefix, raw, rto_us, retrans, phase in (
+                ("ch", self.client, client_rto_us, client_total_retrans, client_phase),
+                ("sf", self.server, server_rto_us, server_total_retrans, server_phase)):
+            if raw is None:
                 out.update({f"{prefix}_{k}": None for k in (
                     "segments", "lost_segments", "lost_count", "head_lost", "tail_lost",
                     "recovery_mode", "recovery_delay_us")})
                 continue
+            flight = raw.resolve(total_retrans=retrans, phase_retrans=phase, rtt_ns=self.rtt_ns,
+                                 rto_ns=rto_us * 1000 if rto_us else None)
             out[f"{prefix}_segments"] = flight.segments
             out[f"{prefix}_lost_segments"] = "[" + ",".join(str(i) for i in flight.lost) + "]"
             out[f"{prefix}_lost_count"] = flight.lost_count
@@ -1417,7 +1469,7 @@ class FirstFlightSummary:
                 flight.first_retx_delay_ns // 1000 if flight.lost and flight.first_retx_delay_ns is not None else None)
         out["syn_retransmits"] = self.syn.syn_retransmits
         out["synack_retransmits"] = self.syn.synack_retransmits
-        out["syn_phase_loss"] = self.syn.lost(tcp_connect_ns, self.rtt_ns)
+        out["syn_phase_loss"] = syn_lost
         out["syn_rtt_us"] = self.syn.syn_rtt_ns // 1000 if self.syn.syn_rtt_ns is not None else None
         return out
 
@@ -1480,45 +1532,63 @@ def _attribute_flight(
     peer = S2C if direction == C2S else C2S
     peer_acks = [p.timestamp_ns for p in packets if p.direction == peer and _is_ack(p)]
     n = len(starts)
-    late = [False] * n
-    for i in range(n):
-        overtaken_by = min((first_ts[j] for j in range(i + 1, n)), default=None)
-        if overtaken_by is not None and overtaken_by < first_ts[i]:
-            # A later segment beat it to the tap.  A repair needs the peer's SACK to make a round trip
-            # first, so anything less than half an RTT behind is reordering (netem jitter), not loss.
-            if first_ts[i] - overtaken_by > half_rtt:
-                late[i] = True  # its original was dropped
-            continue
-        prev = next((j for j in range(i - 1, -1, -1) if not late[j]), None)
-        if prev is None:
-            if anchor_ns is not None and first_ts[i] > anchor_ns + gap_ns + ANCHOR_SLACK_NS[direction]:
-                late[i] = True
-            continue
-        if first_ts[i] - first_ts[prev] <= gap_ns:
-            continue
-        if any(first_ts[prev] < a < first_ts[i] and first_ts[i] - a <= half_rtt + gap_ns for a in peer_acks):
-            # Clocked out by the peer's ACK (a cwnd-limited send: a large flight beyond initcwnd, or
-            # cwnd = 1 after a SYN timeout -- Linux tcp_init_transfer), not a repair: an ACK-clocked
-            # segment reaches the tap RTT/2 after that ACK, a TLP >= 1.5 RTT + 8 ms, an RTO far later.
-            continue
-        late[i] = True
-    lost = tuple(i for i in range(n) if late[i])
-    delay: int | None = None
-    if lost:
-        k = min(lost, key=lambda i: first_ts[i])
-        below = next((j for j in range(k - 1, -1, -1) if not late[j]), None)
-        above = next((j for j in range(k + 1, n) if not late[j]), None)
-        if below is not None:
-            reference: int | None = first_ts[below]
-        elif above is not None:
-            reference = first_ts[above]
-        elif anchor_ns is not None:
-            reference = anchor_ns
-        else:
-            reference = None
-        if reference is not None:
-            delay = max(0, first_ts[k] - reference)
-    return FlightAttribution(direction, n, lost, delay), max(first_ts)
+    limit = anchor_ns + gap_ns + ANCHOR_SLACK_NS[direction] if anchor_ns is not None else None
+
+    def classify(head_is_repair: bool) -> tuple[tuple[int, ...], int | None, int | None]:
+        """(lost, first repair delay, suspect head index).  ``head_is_repair`` False: a segment with no
+        on-time predecessor is a late first send, whatever the anchor says; True: past the anchor's
+        limit it is a repair, and so is every in-order segment after it (an original sent on time
+        would have overtaken the repaired head)."""
+        late = [False] * n
+        suspect: int | None = None
+        for i in range(n):
+            overtaken_by = min((first_ts[j] for j in range(i + 1, n)), default=None)
+            if overtaken_by is not None and overtaken_by < first_ts[i]:
+                # A later segment beat it to the tap.  A repair needs the peer's SACK to make a round
+                # trip first, so anything less than half an RTT behind is reordering (netem jitter).
+                if first_ts[i] - overtaken_by > half_rtt:
+                    late[i] = True  # its original was dropped
+                continue
+            prev = next((j for j in range(i - 1, -1, -1) if not late[j]), None)
+            if prev is None:
+                if limit is not None and first_ts[i] > limit:
+                    suspect = i if suspect is None else suspect
+                    late[i] = head_is_repair
+                continue
+            if first_ts[i] - first_ts[prev] <= gap_ns:
+                continue
+            if any(first_ts[prev] < a < first_ts[i] and first_ts[i] - a <= half_rtt + gap_ns for a in peer_acks):
+                # Clocked out by the peer's ACK (a cwnd-limited send: a large flight beyond initcwnd,
+                # or cwnd = 1 after a SYN timeout -- Linux tcp_init_transfer), not a repair: an
+                # ACK-clocked segment reaches the tap RTT/2 after that ACK, a TLP >= 1.5 RTT + 8 ms.
+                continue
+            late[i] = True
+        lost = tuple(i for i in range(n) if late[i])
+        delay: int | None = None
+        if lost:
+            k = min(lost, key=lambda i: first_ts[i])
+            below = next((j for j in range(k - 1, -1, -1) if not late[j]), None)
+            above = next((j for j in range(k + 1, n) if not late[j]), None)
+            if below is not None:
+                reference: int | None = first_ts[below]
+            elif above is not None:
+                reference = first_ts[above]
+            elif anchor_ns is not None:
+                reference = anchor_ns
+            else:
+                reference = None
+            if reference is not None:
+                delay = max(0, first_ts[k] - reference)
+        return lost, delay, suspect
+
+    lost, delay, suspect = classify(head_is_repair=False)
+    head_repair: FlightAttribution | None = None
+    head_delay: int | None = None
+    if suspect is not None and anchor_ns is not None:
+        alt_lost, alt_delay, _ = classify(head_is_repair=True)
+        head_repair = FlightAttribution(direction, n, alt_lost, alt_delay)
+        head_delay = first_ts[suspect] - anchor_ns
+    return FlightAttribution(direction, n, lost, delay, head_repair, head_delay), max(first_ts)
 
 
 def attribute_first_flights(
@@ -1560,8 +1630,13 @@ def attribute_first_flights(
             packets, C2S, ch_end, anchor_ns=anchor, rtt_ns=rtt_ns)
 
     server: FlightAttribution | None = None
+    # The client's second flight is its first data beyond the ClientHello sent AFTER server data
+    # arrived: c2s bytes past ch_end that precede every s2c byte (a middlebox-compat dummy CCS
+    # written right after the ClientHello, PR #3's tail_guard arm) belong to the first flight's tail.
+    first_s2c_ts = next((p.timestamp_ns for p in data if p.direction == S2C), None)
     second_c2s = next((p.timestamp_ns for p in data
-                       if p.direction == C2S and ch_end is not None and p.rel_seq + p.payload_len > ch_end), None)
+                       if p.direction == C2S and ch_end is not None and p.rel_seq + p.payload_len > ch_end
+                       and first_s2c_ts is not None and p.timestamp_ns > first_s2c_ts), None)
     sf_ends = [p.rel_seq + p.payload_len for p in data
                if p.direction == S2C and (second_c2s is None or p.timestamp_ns < second_c2s)]
     if sf_ends:
@@ -1740,6 +1815,12 @@ class PcapAnalyzer:
         if anomalies:
             self._log.debug("%s: anomalies %s", path.name, ",".join(anomalies))
         server_flight = flow.first_flight(S2C)
+        try:
+            first_flights: FirstFlightSummary | None = attribute_first_flights(
+                flow.packets, client_hello_bytes=tls.client_hello_bytes, rtt_hint_ns=rtt_hint_ns)
+        except Exception:  # noqa: BLE001 - an attribution bug must never cost the trial its capture columns
+            self._log.exception("%s: first-flight attribution failed; its columns stay NULL", path.name)
+            first_flights = None
         return CaptureSummary(
             packet_count_c2s=flow.frames_c2s,
             packet_count_s2c=flow.frames_s2c,
@@ -1768,8 +1849,7 @@ class PcapAnalyzer:
             truncated_tail=truncated_tail,
             anomalies=anomalies,
             packets=flow.packets,
-            first_flights=attribute_first_flights(
-                flow.packets, client_hello_bytes=tls.client_hello_bytes, rtt_hint_ns=rtt_hint_ns),
+            first_flights=first_flights,
         )
 
     def _anomalies(

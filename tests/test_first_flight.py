@@ -259,3 +259,121 @@ def test_row_dict_uses_each_senders_rto() -> None:
     assert r["ch_recovery_mode"] == RECOVERY_RTO   # 100 ms >= 0.75 x 120 ms
     assert r["sf_recovery_mode"] == RECOVERY_TLP   # 100 ms <  0.75 x 400 ms
     assert r["ch_recovery_delay_us"] == 100_000
+
+
+# ------------------------------------------------------------------------------------------------
+# a slow sender is not a lossy one (review of PR #2: the anchor rule must not cascade)
+# ------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("rtt_ms", "compute_ms"), [(0.0, 30.0), (0.0, 120.0), (20.0, 60.0), (200.0, 200.0)])
+@pytest.mark.parametrize("server_total_retrans", [None, 0, 1])
+def test_slow_server_compute_is_not_a_lost_flight(
+    tmp_path: Path, rtt_ms: float, compute_ms: float, server_total_retrans: int | None
+) -> None:
+    """Kex + signature time varies by arm; a late flight must never read as five lost segments."""
+    _, summary = analyze(tmp_path, rtt_ms=rtt_ms, server_compute_ms=compute_ms)
+    assert summary.first_flights is not None and summary.first_flights.server is not None
+    assert summary.first_flights.server.head_repair is not None  # the head IS late against the anchor ...
+    rto_us = int((rtt_ms + 204) * 1000)  # tcpi_rto ~ SRTT + rto_min after a clean handshake
+    r = row(summary, server_rto_us=rto_us, server_total_retrans=server_total_retrans)
+    assert r["sf_segments"] == 5 and r["sf_lost_segments"] == "[]"  # ... but nothing confirms a repair
+    assert r["sf_recovery_mode"] is None and r["sf_recovery_delay_us"] is None
+    assert r["ch_lost_segments"] == "[]"
+
+
+@pytest.mark.parametrize("rtt_ms", [0.0, 20.0])
+def test_slow_client_is_not_a_lost_clienthello(tmp_path: Path, rtt_ms: float) -> None:
+    _, summary = analyze(tmp_path, rtt_ms=rtt_ms, client_compute_ms=20.0)
+    for retrans in (None, 0, 1):
+        r = row(summary, client_rto_us=204_000, client_total_retrans=retrans)
+        assert r["ch_lost_segments"] == "[]" and r["ch_recovery_mode"] is None
+
+
+@pytest.mark.parametrize("rtt_ms", [0.0, 20.0])
+def test_slow_server_with_a_real_tail_loss_keeps_only_the_tail(tmp_path: Path, rtt_ms: float) -> None:
+    _, summary = analyze(tmp_path, rtt_ms=rtt_ms, server_compute_ms=60.0, server_drop=(4,))
+    for retrans in (None, 1):
+        r = row(summary, server_rto_us=204_000, server_total_retrans=retrans)
+        assert r["sf_lost_segments"] == "[4]" and r["sf_tail_lost"] is True and r["sf_head_lost"] is False
+        assert r["sf_recovery_mode"] == RECOVERY_RTO
+
+
+def test_whole_clienthello_loss_is_confirmed_by_the_retransmission_counter(tmp_path: Path) -> None:
+    _, summary = analyze(tmp_path, ch_drop=(0, 1))
+    assert row(summary, client_total_retrans=2)["ch_lost_segments"] == "[0,1]"
+    # two holes need two retransmissions: one (or one spent on a repeated SYN) cannot be both
+    assert row(summary, client_total_retrans=1)["ch_lost_segments"] == "[]"
+    # a sender that retransmitted nothing lost nothing
+    assert row(summary, client_total_retrans=0)["ch_lost_segments"] == "[]"
+
+
+def test_zero_rtt_whole_hello_loss_needs_the_counter(tmp_path: Path) -> None:
+    """At 0 ms RTT under rto_low a ~12 ms timer looks exactly like a slow client: only tcpi decides."""
+    _, summary = analyze(tmp_path, rtt_ms=0.0, client_hello_target=None, ch_drop=(0,))
+    assert row(summary, client_total_retrans=1)["ch_lost_segments"] == "[0]"
+    assert row(summary, client_total_retrans=0)["ch_lost_segments"] == "[]"
+
+
+def test_resolve_rules() -> None:
+    alt = FlightAttribution("c2s", 1, (0,), 10 * MS)
+    suspect = FlightAttribution("c2s", 1, (), None, alt, 10 * MS)
+    # counter known: the retransmissions left after the SYN exchange must cover every hole
+    assert suspect.resolve(total_retrans=1).lost == (0,)
+    assert suspect.resolve(total_retrans=1, phase_retrans=1).lost == ()
+    # counter unknown: a timer-sized delay against the sender's own RTO (rto_low: ~12 ms)
+    assert suspect.resolve(total_retrans=None, rtt_ns=0, rto_ns=12 * MS).lost == (0,)
+    assert suspect.resolve(total_retrans=None, rtt_ns=0, rto_ns=204 * MS).lost == ()
+    assert suspect.resolve(total_retrans=None).lost == ()  # no reference at all: not accepted
+    # a pcap-structural hole is cleared only by a zero counter
+    plain = FlightAttribution("s2c", 5, (4,), 220 * MS)
+    assert plain.resolve(total_retrans=None).lost == (4,)
+    assert plain.resolve(total_retrans=0).lost == ()
+
+
+def test_hidden_syn_drop_is_charged_to_the_client_phase(tmp_path: Path) -> None:
+    _, summary = analyze(tmp_path, client_syn_lost=True, ch_drop=(0, 1))
+    # connect() took the SYN timer: one of the client's two retransmissions repaired the SYN
+    r = row(summary, tcp_connect_ns=1_020 * MS, client_total_retrans=2)
+    assert r["syn_phase_loss"] is True and r["ch_lost_segments"] == "[]"
+    r = row(summary, tcp_connect_ns=1_020 * MS, client_total_retrans=3)
+    assert r["ch_lost_segments"] == "[0,1]"
+
+
+def test_dummy_ccs_after_the_hello_does_not_end_the_server_flight() -> None:
+    """A middlebox-compat CCS written right after the ClientHello (tail_guard) is not the second flight."""
+    from pqbench.capture import C2S, S2C, CapturedPacket
+
+    syn, ack, psh = 0x02, 0x10, 0x08
+    pkts: list[CapturedPacket] = []
+
+    def add(direction: str, ms: float, rel_seq: int, payload: int, flags: int) -> None:
+        pkts.append(CapturedPacket(len(pkts), direction, 54 + payload, int(ms * MS), False, payload, flags, rel_seq))
+
+    add(C2S, 0.0, 0, 0, syn)
+    add(S2C, 10.0, 0, 0, syn | ack)
+    add(C2S, 20.0, 1, 1448, ack)
+    add(C2S, 20.01, 1449, 301, ack | psh)
+    add(C2S, 20.02, 1750, 6, ack | psh)  # dummy ChangeCipherSpec, its own segment
+    for k in range(3):
+        add(S2C, 30.5 + k * 0.02, 1 + k * 1448, 1448, ack)
+    add(C2S, 40.6, 1756, 80, ack | psh)  # the client's Finished
+    add(S2C, 50.6, 1 + 3 * 1448, 200, ack | psh)  # post-handshake ticket: NOT the first flight
+    summary = attribute_first_flights(pkts, client_hello_bytes=1749)
+    r = summary.row_dict()
+    assert r["ch_segments"] == 2 and r["ch_lost_segments"] == "[]"
+    assert r["sf_segments"] == 3 and r["sf_lost_segments"] == "[]"
+
+
+def test_attribution_failure_keeps_the_capture_columns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import pqbench.capture as capture_mod
+
+    def boom(*_a: Any, **_k: Any) -> FirstFlightSummary:
+        raise RuntimeError("attribution bug")
+
+    monkeypatch.setattr(capture_mod, "attribute_first_flights", boom)
+    fx = HandshakeFixture(client_hello_target=BROWSER_HELLO)
+    pcap = fx.write(tmp_path / "trial.pcap")
+    summary = PcapAnalyzer(fx.client_ip, fx.server_ip).analyze(pcap, fx.server_port)
+    assert summary.first_flights is None
+    assert summary.data_packet_count_s2c and summary.client_hello_record_bytes
