@@ -67,6 +67,12 @@ HELLOS = {
         lambda port, work: ["openssl", "s_client", "-connect", f"127.0.0.1:{port}",
                             "-servername", SNI],
     ),
+    "openssl_hrr": (
+        "openssl s_client -tls1_3 -groups P-256:X25519: key share for P-256 only, so a server "
+        "without P-256 (openssl-x25519) must answer with a HelloRetryRequest",
+        lambda port, work: ["openssl", "s_client", "-connect", f"127.0.0.1:{port}",
+                            "-servername", SNI, "-tls1_3", "-groups", "P-256:X25519"],
+    ),
 }
 
 #: Which pqbench-core server --kex serves each hello (it offers exactly one group).
@@ -74,6 +80,7 @@ RUSTLS_KEX_FOR_HELLO = {
     "rustls_hybrid_chrome": "hybrid",
     "rustls_classical": "classical",
     "openssl_default": "hybrid",
+    "openssl_hrr": "classical",  # X25519 only: rustls answers the P-256 share with an HRR
 }
 
 
@@ -154,6 +161,9 @@ def server_defs(work: Path, enabled: set[str] | None) -> list[Server]:
         Server("openssl-default", PORT_BASE + 2, "openssl s_server, library defaults (1.2+1.3)",
                ["openssl", "s_server", "-accept", f"127.0.0.1:{PORT_BASE + 2}", "-cert", str(cert),
                 "-key", str(key), "-www", "-no_ticket"]),
+        Server("openssl-x25519", PORT_BASE + 9, "openssl s_server, TLS 1.3, X25519 only (HRR)",
+               ["openssl", "s_server", "-accept", f"127.0.0.1:{PORT_BASE + 9}", "-cert", str(cert),
+                "-key", str(key), "-tls1_3", "-groups", "X25519", "-www", "-no_ticket"]),
         Server("go", PORT_BASE + 3, "Go crypto/tls, defaults",
                [str(work / "bin/goserver"), "-addr", f"127.0.0.1:{PORT_BASE + 3}", "-cert",
                 str(cert), "-key", str(key)]),
@@ -250,12 +260,13 @@ def start(s: Server, logdir: Path) -> None:
 
 
 def listening(port: int) -> bool:
-    """True if a TCP socket listens on 127.0.0.1:port (reads /proc, connects to nothing)."""
-    want = f"0100007F:{port:04X}"
+    """True if a TCP socket listens on port, reachable via 127.0.0.1 (reads /proc, connects to
+    nothing). gnutls-serv has no bind-address option and listens on 0.0.0.0 and ::."""
+    want = {f"0100007F:{port:04X}", f"00000000:{port:04X}"}
     try:
         for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
             parts = line.split()
-            if parts[1] == want and parts[3] == "0A":
+            if parts[1] in want and parts[3] == "0A":
                 return True
     except OSError:
         pass

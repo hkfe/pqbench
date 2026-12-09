@@ -12,7 +12,7 @@ with an explicit TCP segmentation plan, and reports how the server reacted:
 * and how the connection ended: still open (server waiting), clean close (FIN) or reset.
 
 Segmentation: TCP_NODELAY is always set and every planned write is one ``send()`` with
-``MSG_EOR`` (where the platform has it), so Linux never appends a later write to the same skb.
+``MSG_EOR`` (on Linux; macOS rejects it on TCP), so Linux never appends a later write to the same skb.
 Whether the *server's* ``read()`` sees one write or several is a matter of timing; the cases that
 need a server to see a part on its own put a delay between the writes. ``matrix.py
 --pcap`` verifies the client-to-server segment sizes on the wire after the fact.
@@ -500,7 +500,9 @@ def run_case(host: str, port: int, hello: bytes, case: Case, timing: Timing | No
     """Run one case against one server and return a JSON-able result."""
     timing = timing or Timing()
     check_client_hello(hello)
-    eor_flag = getattr(socket, "MSG_EOR", 0) if eor else 0
+    # MSG_EOR on TCP is a Linux feature (it stops the kernel appending a later write to this
+    # skb); macOS rejects it on a TCP socket with EINVAL, so it is only passed on Linux.
+    eor_flag = getattr(socket, "MSG_EOR", 0) if eor and sys.platform.startswith("linux") else 0
     stream = ServerStream()
     state: dict = {"end": None}
     writes: list[int] = []
@@ -541,7 +543,9 @@ def run_case(host: str, port: int, hello: bytes, case: Case, timing: Timing | No
             _collect(sock, stream, t0, time.monotonic() + timing.observe, state)
     finally:
         sock.close()
-    return summarise(case, stream, state["end"], writes, send_error, mark_t, local_port)
+    res = summarise(case, stream, state["end"], writes, send_error, mark_t, local_port)
+    res["eor"] = bool(eor_flag)
+    return res
 
 
 def summarise(case: Case, stream: ServerStream, end, writes, send_error, mark_t,
