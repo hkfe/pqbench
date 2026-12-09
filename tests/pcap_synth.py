@@ -159,6 +159,12 @@ class HandshakeFixture:
     #: client's second flight then carries no CCS (pqbench-core suppresses rustls's own)
     tail_guards: int = 0
     guard_coalesced: bool = False
+    #: the FIRST guard's original was dropped by the client's netem.  The guard is the client's tail
+    #: (the server's ACKs show no hole), so it is repaired by the client's TLP/RTO timer, independent
+    #: of the server's data; the repair reaches the tap right after server first-flight segment
+    #: ``guard_repair_after_s2c`` (0-based) -- AFTER the server started replying and before the
+    #: client's Finished: the 5 %-loss case that must not be read as the client's second flight
+    guard_repair_after_s2c: int | None = None
 
     # -- derived sizes (so tests can assert against the same numbers) ------
 
@@ -288,9 +294,13 @@ class HandshakeFixture:
                 while n_ok in got:
                     n_ok += 1
                 s2c("A", sisn + 1, cisn + 1 + ch_offsets[n_ok], ms=ch_sent[i] + half + eps + half)
+        guard_repair_seq: int | None = None
         if not self.guard_coalesced:
             for k in range(self.tail_guards):
-                c2s("PA", cseq, sisn + 1, guard, ms=t + self.client_compute_ms + cdelay + (len(ch_segs) + k) * 0.01)
+                if k == 0 and self.guard_repair_after_s2c is not None:
+                    guard_repair_seq = cseq  # dropped before the tap: only the repair is captured, later
+                else:
+                    c2s("PA", cseq, sisn + 1, guard, ms=t + self.client_compute_ms + cdelay + (len(ch_segs) + k) * 0.01)
                 cseq += len(guard)
         t_server_has_ch = max(ch_sent) + half + eps
         # --- Server first flight: SH (plaintext) [+ CCS] + encrypted records.
@@ -323,6 +333,8 @@ class HandshakeFixture:
                 n += 1
             ack_to = sseq + seg_offsets[n]
             c2s("A", cseq, ack_to, ms=ts + eps + cdelay)
+            if guard_repair_seq is not None and i == self.guard_repair_after_s2c:
+                c2s("PA", guard_repair_seq, ack_to, guard, ms=ts + 0.01)  # timer-driven: lands before server frame k+1
         if self.scenario == "server_seg_dup" and len(segs) >= 2:
             s2c("A", sseq + len(segs[0]), cseq, segs[1], ms=arrival[-1] + 220.0)  # spurious RTO retransmit of segment 2
         sseq_end = sseq + len(flight)

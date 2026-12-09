@@ -2276,14 +2276,25 @@ depend on it, so I7 writes it from the storage contract).
       and renumbered when the first-flight attribution (§13.38) took v4 first.
     * **Interaction with the first-flight attribution (§13.38).** The guard record sits right after
       the ClientHello in the client's byte stream, so it is neither part of the ClientHello flight nor
-      the start of the client's second flight. `attribute_first_flights` takes the guard's byte span
-      (`guard_bytes`: the CCS records directly after the hello that were first seen before any server
-      data, or, on a guard arm, the count the client reported) and (a) ends the ClientHello flight at
-      the hello's last byte in every case, including the fallback without a parsed hello length, so
-      the guard never counts as a `ch_*` segment, and (b) starts the second flight at the first c2s
-      data beyond the hello AND the guard that arrives after the first server data, so a guard repaired
-      after the server replied (5 % loss) does not truncate `sf_*`. Before the fix the guard frame was
-      taken as the second flight and every `sf_*` column read NULL on the guard arms.
+      the start of the client's second flight. `attribute_first_flights(..., guard_bytes=)` takes the
+      guard's span: the runner passes the size the client REPORTED (`tail_guard.bytes_sent`; absent,
+      i.e. `None`, on every non-guard arm), and without a report `PcapAnalyzer` reads it off the
+      capture (`pre_reply_guard_bytes`: the contiguous complete CCS records starting at the hello's
+      last byte that were seen before the server's first data, 0 on `base` by construction). Then
+      (a) the guard is never a `ch_*` segment: with a parsed hello length the flight ends at the
+      hello's last byte, and in the fallback without one the pre-reply c2s high-water mark is trimmed
+      by the guard when the guard rode its own frame(s) (a frame ends exactly where it starts and none
+      straddles that point; a dropped guard was not seen, so the mark is the hello's end already); and
+      (b) the second flight starts at the first c2s data beyond the hello AND the guard that arrives
+      after the first server data. Main already ignored c2s data seen before the reply (PR #2), so a
+      guard that left on time was handled; what (b) adds is the 5 %-loss case where the guard's
+      original was dropped: the guard is the client's tail (the server's ACKs show no hole), so it is
+      repaired by the client's TLP/RTO timer, independently of the server's data, and the repair can
+      reach the tap between server first-flight segments. Taken as the second flight it cut `sf_*`
+      short (`sf_segments` = the segments seen before it), silently. Without the client's report a
+      late guard repair is byte-for-byte the control arm's own compatibility CCS, so the capture alone
+      cannot skip it; the runner's report is what makes this exact. Tested on synthetic captures
+      (`tests/test_first_flight.py`, `HandshakeFixture(guard_repair_after_s2c=k)`).
     * **Measured so far (not data).** Loopback: all four arms × both variants handshake; wire check in
       throwaway namespaces in the Lima VM (20 ms target RTT, hybrid browser hello): first flight
       `1448 | 301 | 6` (`guard_ccs`) and `1448 | 301 | 6 | 6` (`guard_ccs_x2`), Finished flight 58 B.

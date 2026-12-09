@@ -377,3 +377,95 @@ def test_attribution_failure_keeps_the_capture_columns(tmp_path: Path, monkeypat
     summary = PcapAnalyzer(fx.client_ip, fx.server_ip).analyze(pcap, fx.server_port)
     assert summary.first_flights is None
     assert summary.data_packet_count_s2c and summary.client_hello_record_bytes
+
+
+# ------------------------------------------------------------------------------------------------
+# the tail guard (DESIGN.md §13.39): the dummy CCS right after the hello is neither a ClientHello
+# segment nor the start of the client's second flight
+# ------------------------------------------------------------------------------------------------
+
+
+def _guard_analyze(tmp_path: Path, *, guard_bytes: int | None, **knobs: Any) -> CaptureSummary:
+    knobs.setdefault("client_hello_target", BROWSER_HELLO)
+    fx = HandshakeFixture(**knobs)
+    pcap = fx.write(tmp_path / "trial.pcap")
+    summary = PcapAnalyzer(fx.client_ip, fx.server_ip).analyze(
+        pcap, fx.server_port, rtt_hint_ns=int(fx.rtt_ms * MS), guard_bytes=guard_bytes)
+    assert summary.first_flights is not None
+    return summary
+
+
+@pytest.mark.parametrize("guards", [1, 2])
+@pytest.mark.parametrize("reported", [True, False])
+def test_clean_guard_trial_attributes_both_flights(tmp_path: Path, guards: int, reported: bool) -> None:
+    """With or without the client's report, a guard seen before the server replied is skipped."""
+    summary = _guard_analyze(tmp_path, guard_bytes=6 * guards if reported else None, tail_guards=guards)
+    r = row(summary)
+    assert r["ch_segments"] == 2 and r["ch_lost_segments"] == "[]"
+    assert r["sf_segments"] == 5 and r["sf_lost_segments"] == "[]"
+    assert r["sf_head_lost"] is False and r["sf_tail_lost"] is False
+
+
+@pytest.mark.parametrize("after", [0, 2, 4])
+def test_guard_repaired_after_the_server_replied_is_not_the_second_flight(tmp_path: Path, after: int) -> None:
+    """5 % loss: the guard's original was dropped and its repair reaches the tap mid server flight.
+
+    With the client's reported guard size it is skipped, so the server flight keeps all five
+    segments (before the fix it ended at the repair: ``sf_segments`` = ``after + 1``).
+    """
+    summary = _guard_analyze(tmp_path, guard_bytes=6, tail_guards=1, guard_repair_after_s2c=after)
+    r = row(summary)
+    assert r["ch_segments"] == 2 and r["ch_lost_segments"] == "[]"
+    assert r["sf_segments"] == 5 and r["sf_lost_segments"] == "[]"
+
+
+def test_late_guard_repair_without_a_report_still_attributes_the_hello(tmp_path: Path) -> None:
+    """Without the client's report a late guard repair is indistinguishable from the base arm's own
+    compat CCS (same bytes), so the server flight ends there -- but the hello is still intact."""
+    summary = _guard_analyze(tmp_path, guard_bytes=None, tail_guards=1, guard_repair_after_s2c=2)
+    r = row(summary)
+    assert r["ch_segments"] == 2 and r["ch_lost_segments"] == "[]"
+    assert r["sf_segments"] == 3
+
+
+def test_base_arm_is_unchanged_by_the_guard_logic(tmp_path: Path) -> None:
+    """``guard_bytes=0`` (or None) on base: rustls's compat CCS after the server reply IS the second flight."""
+    for gb in (None, 0):
+        r = row(_guard_analyze(tmp_path, guard_bytes=gb))
+        assert r["ch_segments"] == 2 and r["sf_segments"] == 5
+
+
+def _guard_packets(*, guard_ms: float) -> list[Any]:
+    """Hand-built guard trial: 2-segment hello, one 6-byte guard at ``guard_ms``, 3-segment server flight."""
+    from pqbench.capture import C2S, S2C, CapturedPacket
+
+    syn, ack, psh = 0x02, 0x10, 0x08
+    pkts: list[CapturedPacket] = []
+
+    def add(direction: str, ms: float, rel_seq: int, payload: int, flags: int) -> None:
+        pkts.append(CapturedPacket(len(pkts), direction, 54 + payload, int(ms * MS), False, payload, flags, rel_seq))
+
+    add(C2S, 0.0, 0, 0, syn)
+    add(S2C, 10.0, 0, 0, syn | ack)
+    add(C2S, 20.0, 1, 1448, ack)
+    add(C2S, 20.01, 1449, 301, ack | psh)
+    add(C2S, guard_ms, 1750, 6, ack | psh)  # the guard (or its repair)
+    for k in range(3):
+        add(S2C, 30.5 + k * 0.02, 1 + k * 1448, 1448, ack)
+    add(C2S, 40.6, 1756, 58, ack | psh)  # the client's Finished
+    add(S2C, 50.6, 1 + 3 * 1448, 200, ack | psh)  # post-handshake ticket: NOT the first flight
+    return sorted(pkts, key=lambda p: p.timestamp_ns)
+
+
+@pytest.mark.parametrize("guard_ms", [20.02, 30.53])
+def test_guard_is_not_a_clienthello_segment_without_a_parsed_hello(guard_ms: float) -> None:
+    """Fallback (no parsed hello length): the hello ends at the c2s high-water mark before the server
+    replied, minus the reported guard -- the guard is never a ``ch_*`` segment."""
+    r = attribute_first_flights(_guard_packets(guard_ms=guard_ms), client_hello_bytes=None, guard_bytes=6).row_dict()
+    assert r["ch_segments"] == 2 and r["ch_lost_segments"] == "[]"
+    assert r["sf_segments"] == 3 and r["sf_lost_segments"] == "[]"
+
+
+def test_guard_repair_between_server_segments_keeps_the_whole_server_flight() -> None:
+    r = attribute_first_flights(_guard_packets(guard_ms=30.51), client_hello_bytes=1749, guard_bytes=6).row_dict()
+    assert r["ch_segments"] == 2 and r["sf_segments"] == 3 and r["sf_lost_segments"] == "[]"
