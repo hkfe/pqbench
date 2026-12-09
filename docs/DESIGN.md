@@ -2461,18 +2461,24 @@ depend on it, so I7 writes it from the storage contract).
       is recorded rather than gated: every block's `profile_verifications` row keeps `rtt_p95_ms`,
       `rtt_max_ms` and `rtt_mdev_ms`, and the sweep's log line for each block now prints p95 and max
       next to the median. Compare those across runs before pooling them.
-      Cost: ~3 % of guest CPU. **The keeper also changes handshake timing; it does not leave it
-      unchanged.** pq_only at 0 ms RTT, N=40 (TSV sections I and I7): on the quiet host a 0.5 ms
-      keeper took the median from 0.988 to 0.633 ms (-36 %) and p90 from 1.92 to 1.08 ms, because the
-      client and server no longer wait for an idle vCPU to wake; on the busy host the shipped 1 ms
-      keeper gave 0.927 ms against 0.850 idle (p90 1.445 vs 1.492), and 0.5 ms gave 0.962. The
-      shipped 1 ms keeper has not yet been measured against idle on a quiet host (PR #5 attempted it
-      twice on 2026-12-09 and the host was busy both times); until it is, take the quiet-host effect
-      to be the 0.5 ms one, a large drop in wake-up latency. So keeper and non-keeper runs differ in
-      handshake time as well as in RTT, and are **never pooled**. Within a run every arm and block
-      sees the same keeper, so arm comparisons are unaffected. SCHED_IDLE spinners fix the offset
-      equally but double or triple the handshake time (median 1.97 ms quiet, 3.04 ms busy) by
-      competing for host cores, so they were rejected; so was kernel `idle=poll` (same cost, and a
+      Cost: ~3 % of guest CPU. **Handshake timing with the keeper depends on the host's state, so
+      keeper and non-keeper runs are never pooled.** pq_only at 0 ms RTT, N=40 (TSV sections I, I7,
+      I8), handshake median / p90 in ms:
+
+      | host | idle | 1 ms keeper (shipped) | 0.5 ms keeper | SCHED_IDLE spin |
+      |---|---|---|---|---|
+      | quiet, first probe (I) | 0.988 / 1.92 | -- | 0.633 / 1.08 | 1.97 / 5.03 |
+      | busy foreground app (I7) | 0.850 / 1.49 | 0.927 / 1.45 | 0.962 / 1.45 | 3.04 / 4.14 |
+      | usual swarm load (I8) | 0.285 / 0.384 | 0.289 / 0.332 | 0.304 / 0.376 | 1.76 / 2.05 |
+
+      In I8, the only probe of the shipped 1 ms keeper against idle on a host that was not starved,
+      the median is unchanged (+0.004 ms) and the p90 is lower. The -36 % of the first probe was not
+      reproduced. The absolute level also moved threefold between probes, so these numbers are a
+      property of the host's state at the time. Within a run every arm and block sees the same
+      keeper, so arm comparisons are unaffected. At 50 ms RTT in I8 the keeper also cut the handshake
+      tail: idle p90 55.2 ms, 1 ms keeper 50.6 ms. SCHED_IDLE spinners fix the offset
+      equally but multiply the handshake time by two to six (1.76..3.04 ms medians) by competing for
+      host cores, so they were rejected; so was kernel `idle=poll` (same cost, and a
       permanent VM reconfiguration).
     * **When it runs.** `sweep`/`smoke --timer-keeper auto` (the default) measures the median
       overshoot of 20 idle 25 ms sleeps before the run and engages the keeper if it exceeds 0.5 ms
