@@ -516,12 +516,17 @@ compares them to `PRAGMA table_info` on open:
 - `pqbench/storage/schema.sql`: the new columns, with a comment saying what each one *proves*; add
   the arm column to the `trials` `UNIQUE (…)` key and to `idx_trials_condition`;
 - `pqbench/storage/models.py`: the same fields on the `Trial` dataclass, same names;
-- `pqbench/storage/repository.py`: bump `SCHEMA_VERSION` (currently **3**), and add every new
+- `pqbench/storage/repository.py`: bump `SCHEMA_VERSION` (currently **4**), and add every new
   *numeric* column to `METRIC_COLUMNS` — that frozenset is the whitelist `fetch_metric_rows()` may
   select from, and `tests/test_storage.py` checks it against `PRAGMA table_info(trials)`.
 
-**There is no migration path.** A bumped schema means a **new database file**; `check_schema()`
-refuses a file whose `PRAGMA user_version` is neither 0 nor the current version, naming both. Write
+**A migration exists only for purely additive bumps.** If your bump changes a key or a constraint
+(as v3 did), it means a **new database file**: `check_schema()` refuses a file whose `PRAGMA
+user_version` is neither 0 nor the current version, naming both. If it only *appends* nullable
+`trials` columns (as v4 did, DESIGN §13.38), register a `Migration` in `repository.MIGRATIONS` (one
+`ALTER TABLE … ADD COLUMN` per column, declarations identical to `schema.sql`, columns appended at
+the end of the table): the old file then stays readable with the new columns as NULL, refuses
+writes, and is upgraded only by an explicit `pqbench migrate-db --db PATH`. Write
 this in your config header the way `sweep-arms.yaml` does ("A NEW DATABASE IS REQUIRED… Use
 `--db results-arms.db`"), and leave the old databases frozen as baselines.
 
