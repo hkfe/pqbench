@@ -338,3 +338,19 @@ def test_parse_plan_hex_part():
 def test_parse_plan_rejects(bad):
     with pytest.raises(ValueError):
         probe.parse_plan(bad)
+
+
+def test_server_log_verdict():
+    assert matrix.server_log_verdict("") == "silent"
+    assert matrix.server_log_verdict("127.0.0.1:5: handshake ok version=304 group=X25519MLKEM768") == "ok"
+    assert matrix.server_log_verdict("x: handshake error: tls: unexpected message") == "error"
+    assert matrix.server_log_verdict("Error in handshake: ...") == "error"
+    assert matrix.server_log_verdict("ACCEPT") == "no-error"
+
+
+def test_render_e2e_counts():
+    def r(ok, verdict, err=None):
+        return {"hello": "classical", "arm": "guard_ccs", "server": "go", "client_success": ok,
+                "client_error": err, "server_verdict": verdict}
+    md = matrix.render_e2e([r(True, "ok"), r(False, "error", "tls: alert")], ["go"])
+    assert "| `classical` | `guard_ccs` | 1/2 (tls) srv:ok×1,error×1 |" in md

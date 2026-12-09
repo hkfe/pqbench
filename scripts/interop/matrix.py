@@ -5,6 +5,9 @@ Subcommands (run from the repository root, after scripts/interop/setup.sh):
 
 ``capture``   capture the ClientHellos the probe replays, from the real clients:
               pqbench-core (rustls) in the configurations the sweeps use, and openssl s_client.
+``e2e``       complete real handshakes: a pqbench-core client binary (e.g. a tail_guard build)
+              per arm and hello configuration against every real server; client JSON plus the
+              server's own verdict.
 ``report``    re-render ``summary.json`` and ``matrix.md`` of a run directory from its
               ``results.jsonl`` (no probing).
 ``run``       start every server on 127.0.0.1, run every probe case against every
@@ -617,6 +620,176 @@ def cmd_report(args) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------------------------
+# e2e: the real client (any pqbench-core build, e.g. the tail_guard branch) against every server
+# --------------------------------------------------------------------------------------------
+
+#: name -> extra client argv. The rustls client offers TLS 1.3 only.
+E2E_HELLOS = {
+    "hybrid_chrome_filler": ["--kex", "hybrid", "--fallback-x25519", "--client-hello-extra", "307"],
+    "hybrid_chrome": ["--kex", "hybrid", "--fallback-x25519"],
+    "classical": ["--kex", "classical"],
+}
+#: The pqbench-core server offers exactly one group: the one each client config leads with.
+E2E_RUSTLS_KEX = {"hybrid_chrome_filler": "hybrid", "hybrid_chrome": "hybrid",
+                  "classical": "classical"}
+#: name -> client argv selecting the arm. Arms the binary does not know fail as `config`.
+E2E_ARMS = {
+    "base": ["--recovery-arm", "base"],
+    "guard_ccs": ["--recovery-arm", "tail_guard", "--tail-guard-variant", "guard_ccs"],
+    "guard_ccs_x2": ["--recovery-arm", "tail_guard", "--tail-guard-variant", "guard_ccs_x2"],
+}
+#: Server log lines that mean the server's side of the handshake failed.
+SERVER_FAIL_MARKERS = ("error", "alert", "fail", "unexpected", "bad record")
+
+
+def server_log_verdict(text: str) -> str:
+    low = text.lower()
+    if not low.strip():
+        return "silent"
+    if "handshake ok" in low:  # goserver
+        return "ok"
+    return "error" if any(m in low for m in SERVER_FAIL_MARKERS) else "no-error"
+
+
+def run_e2e_one(s: Server, work: Path, client: Path, server_bin: Path, hello: str, arm: str,
+                timeout_ms: int = 3000) -> dict:
+    cmd = [str(client), "client", "--connect", f"127.0.0.1:{s.port}", "--ca",
+           str(work / "certs/ecdsa_p256/depth1/ca.pem"), "--sni", SNI,
+           "--timeout-ms", str(timeout_ms), *E2E_HELLOS[hello], *E2E_ARMS[arm]]
+    srv = None
+    if s.per_connection:
+        srv = subprocess.Popen(
+            [str(server_bin), "server", "--bind", f"127.0.0.1:{s.port}", "--kex",
+             E2E_RUSTLS_KEX[hello], "--cert-dir", str(work / "certs/ecdsa_p256/depth1"),
+             "--timeout-ms", str(timeout_ms + 1000)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        line = srv.stderr.readline()
+        if not line.startswith("READY"):
+            srv.kill()
+            raise RuntimeError(f"rustls server: {line!r}")
+    else:
+        off = s.log.stat().st_size
+    cp = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                        timeout=timeout_ms / 1000 + 10)
+    row: dict = {"server": s.name, "hello": hello, "arm": arm, "client_rc": cp.returncode}
+    try:
+        j = json.loads(cp.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        j = {}
+    err = j.get("error") or {}
+    tg = j.get("tail_guard") or {}
+    row.update(
+        client_success=bool(j.get("success")),
+        client_error=f"{err.get('kind')}: {err.get('message')}" if err else (
+            None if j else (cp.stdout + cp.stderr).strip()[-300:]),
+        tls_version=j.get("tls_version"),
+        group=(j.get("kex_group_negotiated") or {}).get("name"),
+        guard_records=tg.get("records_sent"),
+        guard_eor=tg.get("eor"),
+        compat_ccs_suppressed=tg.get("compat_ccs_suppressed"),
+        post_handshake_bytes_read=j.get("post_handshake_bytes_read"),
+    )
+    if srv is not None:
+        try:
+            out, _ = srv.communicate(timeout=timeout_ms / 1000 + 5)
+        except subprocess.TimeoutExpired:
+            srv.kill()
+            out, _ = srv.communicate()
+        try:
+            sj = json.loads(out.strip().splitlines()[-1])
+            se = sj.get("error")
+            row["server_log"] = f"{se['kind']}: {se['message']}" if se else "handshake ok"
+            row["server_verdict"] = "error" if se else "ok"
+        except (ValueError, IndexError, KeyError, TypeError):
+            row["server_log"] = out.strip()[-300:]
+            row["server_verdict"] = "unparsed"
+    else:
+        time.sleep(0.2)  # let the server log the connection
+        with open(s.log, "rb") as f:
+            f.seek(off)
+            text = f.read().decode(errors="replace").strip()
+        row["server_log"] = text[-600:]
+        row["server_verdict"] = server_log_verdict(text)
+    return row
+
+
+def render_e2e(rows: list[dict], servers: list[str]) -> str:
+    groups: dict[tuple, list[dict]] = collections.defaultdict(list)
+    for r in rows:
+        groups[(r["hello"], r["arm"], r["server"])].append(r)
+    lines = ["| hello | arm | " + " | ".join(servers) + " |",
+             "|---|---|" + "---|" * len(servers)]
+    for hello in E2E_HELLOS:
+        for arm in E2E_ARMS:
+            cells = []
+            for sname in servers:
+                rs = groups.get((hello, arm, sname))
+                if not rs:
+                    cells.append("n/a")
+                    continue
+                ok = sum(r["client_success"] for r in rs)
+                sv = collections.Counter(r["server_verdict"] for r in rs)
+                txt = f"{ok}/{len(rs)}"
+                if ok < len(rs):
+                    errs = collections.Counter(
+                        (r["client_error"] or "?").split(":")[0] for r in rs if not r["client_success"])
+                    txt += " (" + ", ".join(f"{k}" for k in errs) + ")"
+                txt += " srv:" + ",".join(f"{k}" + (f"×{v}" if v != len(rs) else "")
+                                          for k, v in sv.items())
+                cells.append(txt)
+            lines.append(f"| `{hello}` | `{arm}` | " + " | ".join(cells) + " |")
+    lines.append("\nk/n = client handshakes that completed (the client received and verified the "
+                 "server Finished and sent its own); srv: the server's own verdict (rustls: its "
+                 "JSON; go: its log; others: error markers in the log delta, `silent` = it logged "
+                 "nothing).")
+    return "\n".join(lines) + "\n"
+
+
+def cmd_e2e(args) -> int:
+    if sys.platform != "linux":
+        print("e2e needs Linux", file=sys.stderr)
+        return 2
+    work = Path(args.work).expanduser()
+    client = Path(args.client).expanduser() if args.client else CORE
+    server_bin = Path(args.server_bin).expanduser() if args.server_bin else client
+    servers = [s for s in server_defs(work, set(args.server) if args.server else None)
+               if s.name not in ("oneread", "onerecord")]  # models answer a fake ServerHello
+    out = Path(args.out).expanduser() if args.out else work / time.strftime("e2e-%Y%m%dT%H%M%S")
+    out.mkdir(parents=True, exist_ok=True)
+    logdir = out / "logs"
+    logdir.mkdir(exist_ok=True)
+    rows: list[dict] = []
+    lock = threading.Lock()
+
+    def per_server(s: Server) -> None:
+        for hello in E2E_HELLOS:
+            for arm in E2E_ARMS:
+                for rep in range(args.reps):
+                    r = run_e2e_one(s, work, client, server_bin, hello, arm)
+                    r["rep"] = rep
+                    with lock:
+                        rows.append(r)
+            if s.proc and s.proc.poll() is not None:
+                raise RuntimeError(f"{s.name} died")
+
+    try:
+        for s in servers:
+            start(s, logdir)
+        with concurrent.futures.ThreadPoolExecutor(len(servers)) as ex:
+            for f in [ex.submit(per_server, s) for s in servers]:
+                f.result()
+    finally:
+        for s in servers:
+            stop(s)
+    (out / "e2e.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    md = render_e2e(rows, [s.name for s in servers])
+    (out / "e2e.md").write_text(md)
+    print(md)
+    print(f"results: {out}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -632,8 +805,16 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--out", help="output directory (default: WORK/run-<timestamp>)")
     rp = sub.add_parser("report", help="re-render summary.json / matrix.md from results.jsonl")
     rp.add_argument("--out", required=True, help="a run directory")
+    e = sub.add_parser("e2e", help="full handshakes of a real pqbench-core client per arm")
+    e.add_argument("--client", help="pqbench-core binary for the client (default: this repo's)")
+    e.add_argument("--server-bin", help="pqbench-core binary for the rustls server "
+                   "(default: --client)")
+    e.add_argument("--reps", type=int, default=5)
+    e.add_argument("--server", action="append", help="only this server (repeatable)")
+    e.add_argument("--out", help="output directory (default: WORK/e2e-<timestamp>)")
     args = ap.parse_args(argv)
-    return {"capture": cmd_capture, "run": cmd_run, "report": cmd_report}[args.cmd](args)
+    return {"capture": cmd_capture, "run": cmd_run, "report": cmd_report,
+            "e2e": cmd_e2e}[args.cmd](args)
 
 
 if __name__ == "__main__":
