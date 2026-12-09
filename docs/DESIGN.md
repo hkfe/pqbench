@@ -2392,6 +2392,21 @@ depend on it, so I7 writes it from the storage contract).
       a CHECK, so `MIGRATIONS[5]` rebuilds `trials` from its live definition (rows copied with their
       ids, indexes recreated, `foreign_key_check` before the stamp), in the same transaction as the
       `ALTER TABLE`s; a v4 file runs both rebuilds in one `migrate()` (tested).
+    * **After review (before any sweep).** (i) An observe-only mode (`cfg.observe`, set on EVERY arm
+      by `TcConfig.for_trial`) counts each pure partial ACK of the ClientHello and times the first
+      one from the head's arrival (`server_partial_acks_seen`, `server_first_partial_ack_us`), so
+      base, delack_srv and ack_hold are compared on the same read-back; it changes no packet. (ii)
+      The programs assume one skb is one segment (offloads off); an skb with `gso_segs > 1` is passed
+      untouched and counted (`tc_gso_skipped`, must be 0). (iii) Record-end validity is a flag bit,
+      not a 0 sentinel: 0 is a legal sequence number. (iv) `srv_tail` records `drop_seq_rel` from the
+      server ISN (learned off the SYN-ACK). (v) `scripts/ackhold_prog_test.py` runs the built object
+      under `BPF_PROG_TEST_RUN` on the model's own scenarios and compares every verdict and counter;
+      on kernel 7.0 it caught a remaining 0-sentinel in `record_end` (fixed), and all 11 scenarios
+      now match. (vi) H3 was re-predicted: at RTT 20 the delayed ACK (~RTT/2 + 40 ms) races the
+      ~42 ms PTO, so delack_srv should be bimodal; at RTT 100 it should equal base. H3 uses
+      client-side metrics only (pingpong mode persists after the handshake). (vii) A double-loss
+      failure criterion covers the GE cells: with the partial ACK withheld, a lost tail plus a lost
+      probe makes the RTO resend the head from `snd_una` (spurious retransmission, DSACK, extra RTT).
     * **Not done:** the client-mirror program (Spec 1's 2x2 cell) and the safety cells that need
       features this branch does not add (per-direction rate, double loss). Per-namespace sysctls now
       exist on main (§13.39) and can be combined with these arms in a later config.

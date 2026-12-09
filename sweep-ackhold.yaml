@@ -17,8 +17,13 @@
 # not an RTO: the 200 ms term is the PTO's FlightSize==1 allowance.
 #
 # ARMS (interleaved and shuffled inside every netem profile block):
-#   base       control.  The tc programs ARE attached (this sweep needs them) but their config is
-#              all-zero: every program parses and returns TC_ACT_OK.  pqbench-core: no setsockopt.
+#   base       control.  The tc programs ARE attached (this sweep needs them); the config drops and
+#              withholds nothing, every program returns TC_ACT_OK.  pqbench-core: no setsockopt.
+#              EVERY arm (base, delack_srv, rto_low too) runs with the observe-only counters on:
+#              server_partial_acks_seen and server_first_partial_ack_us record what the server's
+#              partial ACK did without touching a packet, so the arms are compared on the same
+#              read-back.  Because clsact is attached, compare arms WITHIN this run only, never
+#              against base from an older database.
 #   ack_hold   the intervention above (tc config ack_hold = 1).  pqbench-core: base code path.
 #   delack_srv stock delayed-ACK baseline: server TCP_QUICKACK = 0 on the listener before accept
 #              (inherited by the accepted socket -- recorded per trial in server_delack_inherited)
@@ -51,10 +56,25 @@
 #      loss class is tail-only (ch_tail_lost = 1, ch_head_lost = 0; schema v4 attribution).
 #   H2 (unconditional): the pooled share of GE-lossy hybrid + pq_only trials with excess > 150 ms is
 #      lower under ack_hold than base; bootstrap (10k) on the difference in proportions.
-#   H3 (novelty discriminator): ack_hold < delack_srv on the ch_seg2 excess at RTT 100.  Prediction:
-#      roughly equal at 20 ms, ack_hold clearly better at 100 ms.  (Smoke observation, NOT a result:
-#      on a clean link delack_srv already suppresses the partial ACK, because the tail arrives before
-#      the delayed-ACK timer; the arms can only differ when the tail is lost.)
+#   H3 (novelty discriminator): ack_hold < delack_srv on the ch_seg2 excess at each RTT.  CLIENT-SIDE
+#      metrics only (handshake_ns, client tcpi_*): delack_srv's pingpong mode stays on after the
+#      handshake, so server_total_ns differs for a reason unrelated to the claim.
+#      Prediction (revised before any run, after review): when the tail is lost, delack_srv still
+#      sends its partial ACK, only late -- the delayed-ACK timer (~40 ms, the minimum ATO) fires after
+#      the head arrives, so the ACK reaches the client ~RTT/2 + 40 ms after the head left.
+#        RTT 20:  that is ~50 ms, racing the client's PTO (2*SRTT + 2 ms ~= 42 ms with packets_out
+#                 == 2).  If the PTO wins, the tail is repaired as under ack_hold (~50 ms); if the
+#                 delayed ACK wins, packets_out drops to 1 and the PTO is re-armed at 2*SRTT +
+#                 200 ms as in base (~250 ms).  Predicted: delack_srv BIMODAL at 20 ms (modes near
+#                 ack_hold and near base), median between them; ack_hold < delack_srv on the median
+#                 and on the share of trials > 150 ms.
+#        RTT 100: the delayed ACK (~90 ms after the head left) beats the PTO (~202 ms) every time, so
+#                 delack_srv ~= base.  Predicted: ack_hold << delack_srv, delack_srv within 10 % of
+#                 base.
+#      Mechanism read-back: server_first_partial_ack_us (~40 ms on delack_srv, < 1 ms on base) and,
+#      for the race at 20 ms, whether the PTO or the delayed ACK came first (pcap order).  (Smoke
+#      observation, NOT a result: on a clean link delack_srv already sends no partial ACK, because the
+#      tail arrives before the delayed-ACK timer -- server_partial_acks_seen == 0 there.)
 #   H4 (mechanism): ch_seg2 cells -- client tcpi_total_retrans the same, handshake shorter; ch_seg1
 #      cells -- excess distribution unchanged by ack_hold (two-sided KS p > 0.05 and |median diff|
 #      < 5 ms): the head-loss/RACK path is not disturbed (server_acks_withheld must be 0 there).
@@ -70,15 +90,24 @@
 #       "stock delayed ACK suffices";
 #   deployability: in the 0 %-loss no-drop cells, ack_hold shows more spurious retransmissions /
 #       DSACKs than base (client_tcpi_dsack_dups, client_tcpi_total_retrans; one-sided exact test), or
-#       a median handshake shift > 1 ms.
+#       a median handshake shift > 1 ms;
+#   double-loss harm (GE lossy cells, hybrid + pq_only): withholding keeps snd_una at the head, so
+#       when the tail AND its TLP probe are both lost the client's RTO retransmits from snd_una -- the
+#       HEAD, which the server already has: a spurious retransmission, a server DSACK and an extra
+#       RTT before the tail is resent.  Refuted if, among GE-lossy trials with server_acks_withheld
+#       == 1, client_tcpi_dsack_dups > 0 or client_tcpi_total_rto > 0 is more frequent than among
+#       base's tail-only trials of the same cells (one-sided Fisher exact, alpha 0.05), OR the p95
+#       excess of ack_hold exceeds base's at either loss rate by > 1 RTT.  Reported with the count
+#       of such events whatever the outcome (expected rare: ~1.9 % tail-only x the probe's loss).
 #
 # SAFETY CELLS: included here -- (1) the 0 %-loss cells for every kex at both RTTs (expected:
 # server_acks_withheld == 1 on every 2-segment hybrid / pq_only handshake, 0 on classical; no
 # retransmissions or DSACKs; median within 1 ms of base) and the classical ch_seg2 cells (no tail
 # exists: drop_done must be 0).  NOT included, need harness features this branch does not add and
 # are deferred to a follow-up file: (2) 1 Mbit/s uplink (needs a per-direction rate), (3) jitter,
-# (4) no-TLP client (client tcp_early_retrans = 0; the tlp-floor branch adds client_sysctls),
-# (5) double loss (drop seg2 and its first retransmission), (7) the client-mirror 2x2 cell (the
+# (4) no-TLP client (client tcp_early_retrans = 0; client_sysctls now exists on main, §13.39 -- a
+# follow-up file can add it), (5) a DETERMINISTIC double loss (drop seg2 and its first
+# retransmission; the GE cells carry the random version, covered by the double-loss criterion above), (7) the client-mirror 2x2 cell (the
 # client mirror program is not implemented).  (6) the pcap audit of the seg1 first-ACK delay can be
 # run on this file's pcaps.
 #
