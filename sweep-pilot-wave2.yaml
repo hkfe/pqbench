@@ -1,0 +1,45 @@
+# sweep-pilot-wave2.yaml -- MECHANISM PILOT for the wave-2 arms. NOT a pre-registered measurement.
+#
+# Purpose: one short run (~30-45 min of VM time) that puts every merged recovery arm through the
+# deterministic forced-drop cells, so we can see on the wire which mechanisms actually move the
+# recovery before scheduling the full pre-registered sweeps (sweep-ackhold.yaml, sweep-tlpfloor.yaml).
+# No hypothesis is tested here; nothing from this file may be cited as a result of Spec 1 or Spec 2.
+#
+# Arms (every arm merged on main at commit 1ead09e; tail_guard / ccs (PR #3) not merged, not included):
+#   base         control (tc programs attached, observe-only, no drop/withhold beyond the cell's drop)
+#   ack_hold     server withholds the one partial ClientHello ACK (Spec 1, DESIGN §13.40)
+#   delack_srv   stock delayed-ACK baseline on the server (Spec 1's novelty discriminator)
+#   tlp_floor_c  client 8 ms TCP_RTO_MIN_US after connect(), restored on first server bytes (Spec 2)
+#   tlp_floor_cs tlp_floor_c + server floor on the accepted socket (Spec 2)
+#   rto_low      existing worked example: 8 ms floor on both sockets before the SYN
+#
+# Cells: RTT {20, 100} ms x drop {none, ch_seg1, ch_seg2, srv_tail} at 0 % random loss;
+#   classical + hybrid; RSA-2048 depth 2; Chrome key-share layout + 307 B padding (browser size:
+#   classical 527 B / 1 segment, hybrid 1,749 B / 2 segments at MTU 1500).
+#   8 profiles x 2 kex x 6 arms = 96 cells x 24 measured reps (+2 warm-up) = 2,496 trials.
+#
+# Host: Lima/vz VM on Apple M4, lima-guestagent stopped for the run. Not comparable with data/*.db.
+# A NEW DATABASE IS REQUIRED (schema v6). `make bpf` first.
+recovery_arms: [base, ack_hold, delack_srv, tlp_floor_c, tlp_floor_cs, rto_low]
+rto_min_us: 8000
+drop_targets: [none, ch_seg1, ch_seg2, srv_tail]
+
+mtu: 1500
+latencies_ms: [20, 100]
+jitter_ms: [0]
+losses_pct: [0]
+
+kex_configs: [classical, hybrid]
+cert_profiles: [rsa2048]
+chain_depths: [2]
+client_hello_extra_bytes: 307
+client_fallback_x25519: true
+
+repetitions: 26
+warmup: 2
+pcap: true
+capture_packets: false
+loss_probe: false
+rtt_tolerance: {abs_ms: 15.0, rel: 0.10}
+trial_timeout_s: 20
+notes: "sweep-pilot-wave2.yaml: mechanism pilot, all merged arms x forced-drop cells, RTT 20/100, 0 % loss; Lima VM, guest agent stopped; not a pre-registered measurement"
