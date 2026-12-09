@@ -14,15 +14,22 @@ each its own TCP segment; PR #3) and, as far as TLS can see it, the `ack_hold` s
 1. **Every real TLS 1.3 server tested ignores an early CCS exactly as RFC 8446 §5 requires**:
    OpenSSL 3.5.5 `s_server` (3 configurations), nginx 1.28.3 (http and stream), Go 1.26.8
    `crypto/tls`, GnuTLS 3.8.12 and rustls 0.23.45. One or two CCS records right after the hello,
-   coalesced with it, 100 ms late, after the server's flight, before and after the flight, after a
-   hello split at any of 6 offsets, and before a HelloRetryRequest all gave the same server
-   reaction as the control, in 5 of 5 repetitions per cell. A junk record afterwards drew the same
+   coalesced with it, 100 ms late, after the server's flight, both before and after the flight,
+   after a hello split at the 1448-byte MSS boundary (with the CCS alone or riding on the tail),
+   and before a HelloRetryRequest all gave the same server reaction as the control, in 5 of 5
+   repetitions per cell. Without a CCS, the hello split at all 6 offsets was also handled like
+   the control. A junk record afterwards drew the same
    19-byte encrypted alert as the control, so the record layer was still alive and waiting for
    the client Finished.
 2. **Complete handshakes with the actual `tail_guard` client agree** (`e2e`, PR #3 build at
    24402c2): `base`, `guard_ccs` and `guard_ccs_x2` finished 10/10 against every TLS 1.3 server.
-   The server's own verdict agrees: Go and GnuTLS logged success, rustls reported success, and
-   OpenSSL/nginx sent NewSessionTickets, which they only do after verifying the client Finished.
+   The server's own verdict agrees where it is observable: Go and GnuTLS logged success and
+   rustls reported success. OpenSSL and nginx log nothing on success, so their evidence is
+   weaker. After the handshake they sent the same bytes on every arm. For `openssl s_server` those
+   bytes are 182 B = two NewSessionTickets (158 B) plus a close_notify (24 B): with
+   `-num_tickets 0` the count drops to 24 B on both `base` and `tail_guard`. OpenSSL sends
+   tickets only after it has processed the client Finished. nginx's 158/207 B are consistent
+   with the same tickets, but this was not checked separately.
    Every failure cell (TLS 1.2-only servers, GnuTLS's missing ML-KEM, nginx http's ALPN check)
    failed the same way on all three arms.
 3. **rustls aborts the handshake on a third CCS** (`IllegalMiddleboxChangeCipherSpec`: rustls
@@ -42,8 +49,9 @@ each its own TCP segment; PR #3) and, as far as TLS can see it, the `ack_hold` s
    ClientHello arrives in one `read()` (`oneread`) already fails on any split hello, including the
    realistic 1448-byte MSS split of every post-quantum hello, so the guard cannot make it worse.
    The guard does not trip it on its own. A server that assumes the first read is exactly one
-   record (`onerecord`) is broken by an early CCS whenever the CCS lands in the same read (5/5 on
-   loopback with no gap, 0/5 with a 100 ms gap). No real stack tested behaves like either model.
+   record (`onerecord`) is broken by an early CCS whenever the CCS lands in the same read: always
+   when coalesced, 2 to 5 of 5 per cell with no gap (a scheduling race on loopback), and 0/5 with
+   a 100 ms gap or with the CCS after the flight. No real stack tested behaves like either model.
 6. **`ack_hold`: no TLS-visible change, so no TLS interop risk and also no evidence here.**
    ack_hold withholds one pure TCP ACK in the server's kernel and leaves every TLS byte unchanged.
    The risk sits in *client TCP stacks* (how a client's TLP/RTO reacts when the partial ACK is
@@ -87,7 +95,8 @@ class* an intervention would trip. They do not show that any deployed server has
 
 ### Cases (`probe.py cases`)
 
-Each case is a list of writes. Every write is one `send()` with `TCP_NODELAY` and `MSG_EOR`.
+Each case is a list of writes. Every write is exactly one `send()` call with `TCP_NODELAY` and
+`MSG_EOR`. A short send is recorded as an error and never completed with a second call.
 `CCS` = `14 03 03 00 01 01`. `JUNK` = a 38-byte application_data record of 0xAA.
 
 | case | writes (hybrid hello) | what it stands for |
@@ -127,22 +136,27 @@ the probe watches for 1 s. Custom plans run with `probe.py run --plan 'H[0:1448]
   gave the control's exact outcome string (progress, plaintext alert, records after the mark, and
   open/FIN/RST). `‡` marks a cell whose control *already failed* (a TLS 1.3-only hello at a TLS
   1.2-only server, the ALPN filler at nginx http). It is not a verdict. Its only variation is FIN
-  versus RST, which depends on whether the CCS was still unread when the server closed, and is a
-  kernel race.
+  versus RST (whether the CCS was still unread when the server closed, a kernel race) and
+  whether the later writes were still sent.
+* **A case whose later writes were never sent is marked "cut short"** (`(cut)` below). The server
+  had already ended the connection, so the stimulus did not run in full. A cut-short outcome never
+  counts as equal to the control. Without this rule, an early CCS that kills a TLS 1.2 handshake
+  would match the junk control, which dies with the same alert for a different reason.
 * **The probe never completes a handshake.** It holds no key-share secrets, so "progressed" means
   "sent a ServerHello/HRR and then behaved like the control". The `e2e` table closes that gap with
-  real completed handshakes.
+  real completed handshakes. No application data is exchanged in either.
 * **Encrypted alerts are reported by length only.** `enc[19]` is the size of a TLS 1.3 alert
   record; its contents cannot be read without the keys.
 * **What the matrix does not cover:** middleboxes, other kernels/OSes, BoringSSL/Chrome, NSS,
-  SChannel, s2n, Cloudflare/AWS front ends, anything after the client Finished, and loss. Each cell
+  SChannel, s2n, Cloudflare/AWS front ends, application data, and loss. Each cell
   has n = 5 (probe) or n = 10 (e2e), so a failure rarer than about 1 in 5 or 1 in 10 could be missed.
 
 ## Results 1: probe matrix (`matrix.py run --reps 5 --pcap`)
 
 `=` same as control (5/5) · `ctl` control row · `‡` control already failed, no verdict ·
-`✗ x` differs, unanimous (`x` = alert received, or `FIN` = closed with no visible alert) ·
-`✗ k/5` differs in k of 5 repetitions (timing-dependent) · MODEL columns are `oneread`/`onerecord`.
+`✗ x` differs, unanimous (`x` = alert received, or `FIN` = closed with no visible alert;
+`(cut)` = the server ended the connection before the case's later writes) · `✗ k/5` differs in k
+of 5 repetitions (timing-dependent) · MODEL columns are `oneread`/`onerecord`.
 
 #### Hello `rustls_hybrid_chrome`
 
@@ -152,22 +166,22 @@ the probe watches for 1 s. Custom plans run with `probe.py run --plan 'H[0:1448]
 | `ccs_coalesced` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ decode_error |
 | `ccs` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ decode_error |
 | `ccs_x2` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ decode_error |
-| `ccs_x3` | = | = | = | ‡ | = | = | = | ✗ FIN | ‡ | ‡ | ‡ | = | ✗ decode_error |
+| `ccs_x3` | = | = | = | ‡ | = | = | = | ✗ FIN | ‡ | ‡ | ‡ | = | ✗ 4/5 |
 | `ccs_delayed` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | = | = |
 | `ccs_after_flight` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | = | = |
-| `ccs_early_and_after_flight` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ decode_error |
-| `ccs_x2_and_after_flight` | = | = | = | ‡ | = | = | = | ✗ FIN | ‡ | ‡ | ‡ | = | ✗ 3/5 |
+| `ccs_early_and_after_flight` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ decode_error (cut) |
+| `ccs_x2_and_after_flight` | = | = | = | ‡ | = | = | = | ✗ FIN | ‡ | ‡ | ‡ | = | ✗ decode_error (cut) |
 | `junk_after_flight` | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl |
-| `ccs_then_junk_after_flight` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ 3/5 |
+| `ccs_then_junk_after_flight` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ decode_error (cut) |
 | `ccs_after_flight_then_junk` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | = | = |
-| `split_1` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error | ✗ decode_error |
-| `split_5` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error | ✗ decode_error |
-| `split_9` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error | ✗ decode_error |
-| `split_mid` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error | ✗ decode_error |
-| `split_last` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error | ✗ decode_error |
-| `split_1448` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error | ✗ decode_error |
-| `split_1448_tail_ccs_coalesced` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error | ✗ decode_error |
-| `split_1448_tail_then_ccs` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error | ✗ decode_error |
+| `split_1` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error (cut) | ✗ decode_error (cut) |
+| `split_5` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error (cut) | ✗ decode_error (cut) |
+| `split_9` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error (cut) | ✗ decode_error (cut) |
+| `split_mid` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error (cut) | ✗ decode_error (cut) |
+| `split_last` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error (cut) | ✗ decode_error (cut) |
+| `split_1448` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error (cut) | ✗ decode_error (cut) |
+| `split_1448_tail_ccs_coalesced` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error (cut) | ✗ decode_error (cut) |
+| `split_1448_tail_then_ccs` | = | = | = | ‡ | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error (cut) | ✗ decode_error (cut) |
 
 #### Hello `openssl_default`
 
@@ -175,24 +189,24 @@ the probe watches for 1 s. Custom plans run with `probe.py run --plan 'H[0:1448]
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `plain` | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl |
 | `ccs_coalesced` | = | = | = | = | = | = | = | = | ✗ unexpected_message | ✗ unexpected_message | ✗ unexpected_message | = | ✗ decode_error |
-| `ccs` | = | = | = | = | = | = | = | = | ✗ unexpected_message | ✗ unexpected_message | ✗ unexpected_message | = | ✗ decode_error |
+| `ccs` | = | = | = | = | = | = | = | = | ✗ unexpected_message | ✗ unexpected_message | ✗ unexpected_message | = | ✗ 4/5 |
 | `ccs_x2` | = | = | = | = | = | = | = | = | ✗ unexpected_message | ✗ unexpected_message | ✗ unexpected_message | = | ✗ decode_error |
-| `ccs_x3` | = | = | = | = | = | = | = | ✗ FIN | ✗ unexpected_message | ✗ unexpected_message | ✗ unexpected_message | = | ✗ decode_error |
+| `ccs_x3` | = | = | = | = | = | = | = | ✗ FIN | ✗ 5/5 | ✗ 5/5 | ✗ unexpected_message | = | ✗ 4/5 |
 | `ccs_delayed` | = | = | = | = | = | = | = | = | ✗ unexpected_message | ✗ unexpected_message | ✗ unexpected_message | = | = |
 | `ccs_after_flight` | = | = | = | = | = | = | = | = | ✗ unexpected_message | ✗ unexpected_message | ✗ unexpected_message | = | = |
-| `ccs_early_and_after_flight` | = | = | = | = | = | = | = | = | ✗ unexpected_message | ✗ unexpected_message | ✗ unexpected_message | = | ✗ decode_error |
-| `ccs_x2_and_after_flight` | = | = | = | = | = | = | = | ✗ FIN | ✗ unexpected_message | ✗ unexpected_message | ✗ unexpected_message | = | ✗ decode_error |
+| `ccs_early_and_after_flight` | = | = | = | = | = | = | = | = | ✗ unexpected_message (cut) | ✗ unexpected_message (cut) | ✗ unexpected_message (cut) | = | ✗ decode_error (cut) |
+| `ccs_x2_and_after_flight` | = | = | = | = | = | = | = | ✗ FIN | ✗ unexpected_message (cut) | ✗ unexpected_message (cut) | ✗ unexpected_message (cut) | = | ✗ decode_error (cut) |
 | `junk_after_flight` | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl |
-| `ccs_then_junk_after_flight` | = | = | = | = | = | = | = | = | = | = | = | = | ✗ decode_error |
-| `ccs_after_flight_then_junk` | = | = | = | = | = | = | = | = | = | = | = | = | = |
-| `split_1` | = | = | = | = | = | = | = | = | = | = | = | ✗ decode_error | ✗ decode_error |
-| `split_5` | = | = | = | = | = | = | = | = | = | = | = | ✗ decode_error | ✗ decode_error |
-| `split_9` | = | = | = | = | = | = | = | = | = | = | = | ✗ decode_error | ✗ decode_error |
-| `split_mid` | = | = | = | = | = | = | = | = | = | = | = | ✗ decode_error | ✗ decode_error |
-| `split_last` | = | = | = | = | = | = | = | = | = | = | = | ✗ decode_error | ✗ decode_error |
-| `split_1448` | = | = | = | = | = | = | = | = | = | = | = | ✗ decode_error | ✗ decode_error |
-| `split_1448_tail_ccs_coalesced` | = | = | = | = | = | = | = | = | ✗ unexpected_message | ✗ unexpected_message | ✗ unexpected_message | ✗ decode_error | ✗ decode_error |
-| `split_1448_tail_then_ccs` | = | = | = | = | = | = | = | = | ✗ unexpected_message | ✗ unexpected_message | ✗ unexpected_message | ✗ decode_error | ✗ decode_error |
+| `ccs_then_junk_after_flight` | = | = | = | = | = | = | = | = | ✗ unexpected_message (cut) | ✗ unexpected_message (cut) | ✗ unexpected_message (cut) | = | ✗ 2/5 |
+| `ccs_after_flight_then_junk` | = | = | = | = | = | = | = | = | ✗ unexpected_message (cut) | ✗ unexpected_message (cut) | ✗ unexpected_message (cut) | = | = |
+| `split_1` | = | = | = | = | = | = | = | = | = | = | = | ✗ decode_error (cut) | ✗ decode_error (cut) |
+| `split_5` | = | = | = | = | = | = | = | = | = | = | = | ✗ decode_error (cut) | ✗ decode_error (cut) |
+| `split_9` | = | = | = | = | = | = | = | = | = | = | = | ✗ decode_error (cut) | ✗ decode_error (cut) |
+| `split_mid` | = | = | = | = | = | = | = | = | = | = | = | ✗ decode_error (cut) | ✗ decode_error (cut) |
+| `split_last` | = | = | = | = | = | = | = | = | = | = | = | ✗ decode_error (cut) | ✗ decode_error (cut) |
+| `split_1448` | = | = | = | = | = | = | = | = | = | = | = | ✗ decode_error (cut) | ✗ decode_error (cut) |
+| `split_1448_tail_ccs_coalesced` | = | = | = | = | = | = | = | = | ✗ unexpected_message | ✗ unexpected_message | ✗ unexpected_message | ✗ decode_error (cut) | ✗ decode_error (cut) |
+| `split_1448_tail_then_ccs` | = | = | = | = | = | = | = | = | ✗ unexpected_message | ✗ unexpected_message | ✗ unexpected_message | ✗ decode_error (cut) | ✗ decode_error (cut) |
 
 #### Hello `rustls_classical`
 
@@ -201,20 +215,20 @@ the probe watches for 1 s. Custom plans run with `probe.py run --plan 'H[0:1448]
 | `plain` | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl |
 | `ccs_coalesced` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ decode_error |
 | `ccs` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ decode_error |
-| `ccs_x2` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ decode_error |
-| `ccs_x3` | = | = | = | = | = | = | = | ✗ FIN | ‡ | ‡ | ‡ | = | ✗ decode_error |
+| `ccs_x2` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ 4/5 |
+| `ccs_x3` | = | = | = | = | = | = | = | ✗ FIN | ‡ | ‡ | ‡ | = | ✗ 5/5 |
 | `ccs_delayed` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | = | = |
 | `ccs_after_flight` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | = | = |
-| `ccs_early_and_after_flight` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ decode_error |
-| `ccs_x2_and_after_flight` | = | = | = | = | = | = | = | ✗ FIN | ‡ | ‡ | ‡ | = | ✗ decode_error |
+| `ccs_early_and_after_flight` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ 4/5 |
+| `ccs_x2_and_after_flight` | = | = | = | = | = | = | = | ✗ FIN | ‡ | ‡ | ‡ | = | ✗ decode_error (cut) |
 | `junk_after_flight` | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl |
-| `ccs_then_junk_after_flight` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ 4/5 |
+| `ccs_then_junk_after_flight` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ decode_error (cut) |
 | `ccs_after_flight_then_junk` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | = | = |
-| `split_1` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error | ✗ decode_error |
-| `split_5` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error | ✗ decode_error |
-| `split_9` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error | ✗ decode_error |
-| `split_mid` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error | ✗ decode_error |
-| `split_last` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error | ✗ decode_error |
+| `split_1` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error (cut) | ✗ decode_error (cut) |
+| `split_5` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error (cut) | ✗ decode_error (cut) |
+| `split_9` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error (cut) | ✗ decode_error (cut) |
+| `split_mid` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error (cut) | ✗ decode_error (cut) |
+| `split_last` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error (cut) | ✗ decode_error (cut) |
 
 #### Hello `openssl_hrr`
 
@@ -222,21 +236,21 @@ the probe watches for 1 s. Custom plans run with `probe.py run --plan 'H[0:1448]
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `plain` | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl |
 | `ccs_coalesced` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ decode_error |
-| `ccs` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ decode_error |
-| `ccs_x2` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ decode_error |
-| `ccs_x3` | = | = | = | = | = | = | = | ✗ FIN | ‡ | ‡ | ‡ | = | ✗ decode_error |
+| `ccs` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ 4/5 |
+| `ccs_x2` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ 2/5 |
+| `ccs_x3` | = | = | = | = | = | = | = | ✗ FIN | ‡ | ‡ | ‡ | = | ✗ 4/5 |
 | `ccs_delayed` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | = | = |
 | `ccs_after_flight` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | = | = |
-| `ccs_early_and_after_flight` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ decode_error |
-| `ccs_x2_and_after_flight` | = | = | = | = | = | = | = | ✗ FIN | ‡ | ‡ | ‡ | = | ✗ decode_error |
+| `ccs_early_and_after_flight` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ 4/5 |
+| `ccs_x2_and_after_flight` | = | = | = | = | = | = | = | ✗ FIN | ‡ | ‡ | ‡ | = | ✗ decode_error (cut) |
 | `junk_after_flight` | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl | ctl |
-| `ccs_then_junk_after_flight` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ decode_error |
+| `ccs_then_junk_after_flight` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | = | ✗ 4/5 |
 | `ccs_after_flight_then_junk` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | = | = |
-| `split_1` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error | ✗ decode_error |
-| `split_5` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error | ✗ decode_error |
-| `split_9` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error | ✗ decode_error |
-| `split_mid` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error | ✗ decode_error |
-| `split_last` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error | ✗ decode_error |
+| `split_1` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error (cut) | ✗ decode_error (cut) |
+| `split_5` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error (cut) | ✗ decode_error (cut) |
+| `split_9` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error (cut) | ✗ decode_error (cut) |
+| `split_mid` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error (cut) | ✗ decode_error (cut) |
+| `split_last` | = | = | = | = | = | = | = | = | ‡ | ‡ | ‡ | ✗ decode_error (cut) | ✗ decode_error (cut) |
 
 Reading the tables:
 
@@ -248,9 +262,8 @@ Reading the tables:
   TLS 1.2 flight (ServerHello … ServerHelloDone) and then rejects the CCS because it expects a
   ClientKeyExchange. The `ccs_delayed`, `ccs_after_flight` and split + CCS rows show that *any*
   position before ClientKeyExchange is fatal. For a real TLS 1.2 client, `ccs_after_flight` is a
-  protocol violation by construction, so that row says nothing about `base`. The `=` on the 1.2
-  servers in `ccs_then_junk_after_flight` is masked: the early CCS was already fatal, and the
-  control (`junk_after_flight`) dies with the same alert.
+  protocol violation by construction, so that row says nothing about `base`. `(cut)`: the first
+  CCS was already fatal, so the later records were never sent.
 * **`‡` everywhere under `nginx` for `rustls_hybrid_chrome`.** nginx's http module answers the
   sweep's ALPN filler (DESIGN §13.33: 307 B of made-up protocol names) with a fatal
   `no_application_protocol`, so the hello never reaches a handshake there. `nginx-stream` (same
@@ -258,19 +271,25 @@ Reading the tables:
   is a property of the **filler**, not of any intervention. Never send the filler hello at real
   servers and read the result as a handshake.
 * **MODEL columns.** `oneread` fails on every split (5/5) and on nothing else. `onerecord` fails
-  whenever an early CCS shares the first read: always when coalesced, 5/5 with no gap, and
-  `✗ 3/5` / `✗ 4/5` where scheduling sometimes let the server read the hello alone. It never
-  fails with a 100 ms gap or with a CCS after the flight.
+  whenever an early CCS shares the first read: always when coalesced, and 2 to 5 of 5 per cell
+  with no gap, depending on whether scheduling let the server read the hello alone. Since the
+  probe now polls the socket between writes, the CCS leaves a few microseconds later than in the
+  first run, and that shifted some cells from 5/5 to 4/5. It never fails with a 100 ms gap or
+  with a CCS after the flight.
 * **Negotiated groups** (`plain`, from the ServerHello): X25519MLKEM768 from OpenSSL, nginx, Go and
   rustls for the hybrid hellos. x25519 from GnuTLS (no ML-KEM in this build) and `openssl-x25519`.
   secp256r1 from every server that has P-256 for `openssl_hrr`, and an HRR (to x25519) from
   `openssl-tls13`, `openssl-x25519` and `rustls`.
 
-An earlier, superseded run (same day, before the pcap fix and the 1.2-only Go/GnuTLS servers) had
-two `gnutls` cells where 1 of 5 repetitions showed no ServerHello within the 1 s window
-(`ccs_x3`, `ccs_delayed`). A 20-repetition rerun of those cells gave 20/20 progressed, and the
-final run gave 5/5. The likely cause is a scheduling delay in the single-threaded `gnutls-serv`
-while the VM was busy, but this is not proven.
+Superseded runs from the same day. (1) Before the pcap fix and the TLS 1.2-only Go/GnuTLS servers:
+two `gnutls` cells where 1 of 5 repetitions showed no ServerHello within the 1 s window (`ccs_x3`,
+`ccs_delayed`). A 20-repetition rerun of those cells gave 20/20 progressed, and both later runs
+gave 5/5. The likely cause is a scheduling delay in the single-threaded `gnutls-serv` while the
+VM was busy, but this is not proven. (2) Before the review fixes (no cut-short marking, no
+socket poll between writes): the same verdict for every real-stack cell, except that the masked
+TLS 1.2 `ccs_*_junk` cells showed as `=`. (3) A first attempt at the final run stopped when the
+one-shot rustls server failed to start once with no output. The rustls server is now restarted
+up to twice, with its output logged, and the rerun below needed no restart.
 
 ## Results 2: complete handshakes with the tail_guard client (`matrix.py e2e --reps 10`)
 
@@ -285,27 +304,29 @@ Cell = client handshakes completed / attempts.
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `hybrid_chrome_filler` | `base` | 10/10 | 10/10 | 0/10 kex_mismatch | 0/10 tls | 10/10 | 10/10 | 0/10 kex_mismatch | 10/10 | 0/10 tls | 0/10 tls | 0/10 tls |
 | `hybrid_chrome_filler` | `guard_ccs` | 10/10 | 10/10 | 0/10 kex_mismatch | 0/10 tls | 10/10 | 10/10 | 0/10 kex_mismatch | 10/10 | 0/10 tls | 0/10 tls | 0/10 tls |
-| `hybrid_chrome_filler` | `guard_ccs_x2` | 10/10 | 10/10 | 0/10 kex_mismatch | 0/10 io+tls | 10/10 | 10/10 | 0/10 kex_mismatch | 10/10 | 0/10 tls | 0/10 io+tls | 0/10 tls |
+| `hybrid_chrome_filler` | `guard_ccs_x2` | 10/10 | 10/10 | 0/10 kex_mismatch | 0/10 io+tls | 10/10 | 10/10 | 0/10 kex_mismatch | 10/10 | 0/10 tls | 0/10 tls | 0/10 tls |
 | `hybrid_chrome` | `base` | 10/10 | 10/10 | 0/10 kex_mismatch | 10/10 | 10/10 | 10/10 | 0/10 kex_mismatch | 10/10 | 0/10 tls | 0/10 tls | 0/10 tls |
 | `hybrid_chrome` | `guard_ccs` | 10/10 | 10/10 | 0/10 kex_mismatch | 10/10 | 10/10 | 10/10 | 0/10 kex_mismatch | 10/10 | 0/10 tls | 0/10 tls | 0/10 tls |
-| `hybrid_chrome` | `guard_ccs_x2` | 10/10 | 10/10 | 0/10 kex_mismatch | 10/10 | 10/10 | 10/10 | 0/10 kex_mismatch | 10/10 | 0/10 tls | 0/10 io+tls | 0/10 io+tls |
+| `hybrid_chrome` | `guard_ccs_x2` | 10/10 | 10/10 | 0/10 kex_mismatch | 10/10 | 10/10 | 10/10 | 0/10 kex_mismatch | 10/10 | 0/10 tls | 0/10 io+tls | 0/10 tls |
 | `classical` | `base` | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 0/10 tls | 0/10 tls | 0/10 tls |
 | `classical` | `guard_ccs` | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 0/10 tls | 0/10 tls | 0/10 tls |
-| `classical` | `guard_ccs_x2` | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 0/10 tls | 0/10 tls | 0/10 tls |
+| `classical` | `guard_ccs_x2` | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 0/10 tls | 0/10 tls | 0/10 io+tls |
 
 * **The guard really ran.** On every completed guard handshake the client reported
   `records_sent` = 1 (`guard_ccs`) or 2 (`guard_ccs_x2`), `compat_ccs_suppressed` = 1 and
   `eor` = true (190/190 each). On loopback (MTU 65536) the hello itself is one segment.
-* **The server agreed**, which the client alone cannot prove. rustls reported success in its own
-  JSON (90/90). The Go server logged `handshake ok` (90/90). gnutls-serv printed its post-handshake
-  session description (30/30). The OpenSSL servers and nginx sent 158 to 207 B of
-  NewSessionTicket(s) after the handshake (the `ph` column of `e2e.md`), and an OpenSSL TLS 1.3
-  server only does that after verifying the client Finished. Server logs were otherwise silent.
+* **The server agreed where that is observable**, which the client alone cannot prove. rustls
+  reported success in its own JSON (90/90). The Go server logged `handshake ok` (90/90).
+  gnutls-serv printed its post-handshake session description (30/30, and also on the 60
+  `kex_mismatch` rows). The OpenSSL servers and nginx log nothing on success. Their evidence is
+  the post-handshake bytes (`ph` in `e2e.md`), identical on every arm: 182 B from `s_server`,
+  which the `-num_tickets 0` control identifies as two NewSessionTickets plus a close_notify, and
+  158 B (http) / 207 B (stream) from nginx, consistent with tickets but not separately verified.
 * **Every failure is arm-independent.** `kex_mismatch` = the server picked X25519 from the
   fallback key share (GnuTLS has no ML-KEM; `openssl-x25519` by design), and pqbench-core rejects a
   group it was not asked to measure. The TLS handshake itself completed: GnuTLS logged success and
   OpenSSL sent its tickets. `tls` = TLS 1.2-only servers refusing a TLS 1.3-only hello
-  (`protocol_version` / `handshake_failure`), and nginx http refusing the ALPN filler. `io` (6 of
+  (`protocol_version` / `handshake_failure`), and nginx http refusing the ALPN filler. `io` (5 of
   the 300 TLS 1.2 + nginx failures, all on `guard_ccs_x2`) = the client's second guard write hit
   EPIPE because the server had already sent its alert and closed. It is the same refusal, seen one
   syscall earlier.
@@ -316,7 +337,7 @@ Cell = client handshakes completed / attempts.
 |---|---|
 | `tail_guard` / `guard_ccs` (TLS 1.3-only client, compat CCS suppressed) | **No interop failure found** against OpenSSL 3.5.5, nginx 1.28.3, Go 1.26.8, GnuTLS 3.8.12 or rustls 0.23.45, in the probe or in complete handshakes. Deployability restriction: **do not send it from a client that offers TLS 1.2** (finding 4). |
 | `tail_guard` / `guard_ccs_x2` | Same as above, **provided the client's own compatibility CCS stays suppressed**. Otherwise a rustls server sees 3 CCS and aborts (finding 3). |
-| a guard that keeps the compat CCS (`ccs_early_and_after_flight`) | 2 CCS per handshake: accepted by every stack tested. |
+| a guard that keeps the compat CCS (`ccs_early_and_after_flight`) | 2 CCS per handshake: accepted by every TLS 1.3 stack tested. TLS 1.2 restriction as above. |
 | `ack_hold` (server) | Changes no TLS bytes, so no TLS-level interop risk; **this matrix gives no evidence about its real risk** (client TCP stacks, middleboxes). |
 | buggy servers of the `onerecord` class | An early CCS breaks them. No tested real stack behaves like this. A deployment would need field data (e.g. a canary) to bound how common such servers are. |
 
@@ -350,7 +371,8 @@ python3 scripts/interop/probe.py run --port 44303 --hello ~/interop-work/hellos/
 The snapshot in `docs/interop/run-2026-12-09/`: `matrix.md` (full outcome strings per cell),
 `results.jsonl.gz` (every probe: records with timestamps, alerts, writes, wire segments, server
 log excerpt), `e2e.md` / `e2e.jsonl.gz`, `hellos.json`, `versions.txt`. The probe run used
-branch commit d4477e9. `versions.txt` was written afterwards at 53d94e9 by `SKIP_APT=1 setup.sh`.
-Only reporting and e2e code changed between the two, and the software versions are the same.
+branch commit 65be20f and the e2e run 6079702 (they differ only in the rustls-server restart).
+`versions.txt` was written earlier, at 53d94e9, by `SKIP_APT=1 setup.sh`. Nothing was installed
+or upgraded in between.
 To re-derive the tables: `gunzip -k results.jsonl.gz && python3 scripts/interop/matrix.py report
 --out docs/interop/run-2026-12-09`.
