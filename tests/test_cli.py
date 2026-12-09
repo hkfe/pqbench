@@ -1711,7 +1711,8 @@ def test_timer_keeper_runs_around_the_executor_when_auto_engages(repo_root: Path
     with storage.ResultRepository(tmp_path / "out" / "r.db") as repo:
         notes = repo.get_run(1).notes
     assert "timer_keeper=on mode=auto idle_overshoot_median=2.750ms period_us=1000 cpus=4" in notes
-    assert "idle_overshoot_with_keeper=2.750ms" in notes
+    assert "idle_overshoot_with_keeper=2.750ms WARNING host too busy" in notes  # the stub stays late
+    assert "timers still wake 2.750 ms late with the timer keeper running" in captured.err
 
 
 def test_timing_flags_survive_the_sudo_reexec(tmp_path: Path) -> None:

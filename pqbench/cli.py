@@ -2311,10 +2311,16 @@ def execute_sweep(inv: SweepInvocation, args: argparse.Namespace) -> tuple[int, 
         keeper = timing_mod.TimerKeeper(runner, keeper_decision.enabled)
         try:
             with keeper:
-                with_keeper = (
-                    f" idle_overshoot_with_keeper={timing_mod.measure_timer_overshoot():.3f}ms"
-                    if keeper_decision.enabled else ""
-                )
+                with_keeper = ""
+                if keeper_decision.enabled:
+                    residual = timing_mod.measure_timer_overshoot()
+                    with_keeper = f" idle_overshoot_with_keeper={residual:.3f}ms"
+                    if residual > timing_mod.KEEPER_RESIDUAL_WARN_MS:
+                        # Host-side starvation, not idle lateness: the keeper cannot fix it, and the
+                        # per-block RTT verification is what will stop the run (DESIGN §13.39).
+                        with_keeper += " WARNING host too busy: timers still late with the keeper running"
+                        _err(f"warning: timers still wake {residual:.3f} ms late with the timer keeper running; "
+                             "the host is busy (DESIGN §13.39) and block RTT verification may abort the run")
                 append_run_note(repository, run_id, keeper_decision.note(len(keeper.cpus)) + with_keeper)
                 result = executor.execute(planned.plan, run_id, resume=resume is not None)
         except sweep_mod.SweepAborted as exc:

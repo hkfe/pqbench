@@ -2250,6 +2250,15 @@ depend on it, so I7 writes it from the storage contract).
       the 50 ms step under the same decision. The recovery arms are unaffected: the keeper is part of
       the environment, identical for every arm and block. **Comparability:** VM runs made before
       this decision carry the +5..7 ms offset and its jitter; do not pool them with keeper runs.
+    * **A second regime: a busy host.** Later the same evening, with a CPU-heavy foreground
+      application on the Mac (about 100 % of a core) and the VMM process at about 5 %, the same probe
+      gave a 25 ms sleep a median 10.5 ms late (p90 65 ms, max 77 ms) and a 1 ms sleep 3.7 ms late.
+      The keeper cut this to 4.2 ms (p90 11 ms) but could not remove it. A 100 ms block measured
+      218.5 ms with the keeper off and 115 ms with it on, and the per-block RTT verification aborted
+      both runs, which is correct. That lateness is the host starving the VM, and nothing inside the
+      guest fixes it. When the overshoot re-measured with the keeper running is above 1 ms, the sweep
+      therefore prints a warning and appends `WARNING host too busy` to the keeper note. **Run
+      sweeps on a quiet host.**
     * **Clock-step guard.** Lima's guest agent steps `CLOCK_REALTIME` when the guest drifts from the
       host (journal `SyncTime: system time synchronized with host (drift was …)`), at times every
       ~70 s; ping and pcap timestamps are wall-clock, so a step corrupts them. Before any run row is

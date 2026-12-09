@@ -41,6 +41,7 @@ __all__ = [
     "CLOCK_GUARD_WINDOW_S",
     "KEEPER_MODES",
     "KEEPER_PERIOD_US",
+    "KEEPER_RESIDUAL_WARN_MS",
     "KEEPER_THRESHOLD_MS",
     "ClockSnapshot",
     "ClockStep",
@@ -66,6 +67,10 @@ KEEPER_PERIOD_US = 1000
 #: Median idle overshoot of a 25 ms sleep above which ``auto`` engages the keeper.  A bare-metal or
 #: WSL2 kernel overshoots by tens of microseconds; the Lima VM by ~2..3 ms.
 KEEPER_THRESHOLD_MS = 0.5
+#: Median overshoot *with the keeper running* above which the sweep warns that the host itself is
+#: starving the VM (seen with a CPU-heavy foreground app on the Mac: 25 ms sleeps 10 ms late idle,
+#: still 4 ms late with the keeper).  Quiet host with the keeper: ~0.1 ms.
+KEEPER_RESIDUAL_WARN_MS = 1.0
 #: Sleep length and sample count of the overshoot probe (25 ms = the per-direction delay at 50 ms RTT).
 OVERSHOOT_SLEEP_MS = 25.0
 OVERSHOOT_SAMPLES = 20

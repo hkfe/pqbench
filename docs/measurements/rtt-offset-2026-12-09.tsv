@@ -100,3 +100,14 @@ spin-all	50	30	0.011	0.033	0.073	0.489
 spin-all	100	30	0.017	0.031	0.059	0.118
 idle-after	25	30	0.048	3.182	5.044	5.197
 idle-after	50	30	0.156	2.887	5.052	5.268
+# second regime, 21:54: CPU-heavy foreground app on the host; timer_overshoot.py, idle vs 1 ms keeper on all 8 CPUs
+host-busy-idle	1	20	0.309	3.728	21.345	25.939
+host-busy-idle	5	20	0.058	13.139	52.375	81.745
+host-busy-idle	25	20	0.037	10.467	64.829	77.148
+host-busy-idle	50	20	0.388	10.700	61.147	69.016
+host-busy-keeper	1	20	0.262	2.919	9.002	24.546
+host-busy-keeper	5	20	0.140	1.762	7.612	11.840
+host-busy-keeper	25	20	0.329	4.232	11.020	19.389
+host-busy-keeper	50	20	0.118	2.276	14.499	20.084
+# same regime, verification sweeps (20/50/100 ms, smoke grid): --timer-keeper off -> block 100 ms median 218.5 (abort);
+# --timer-keeper auto -> keeper on (idle overshoot 57.2 ms, 5.4 ms with keeper), block 100 ms median 115.0 (abort)
