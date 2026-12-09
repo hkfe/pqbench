@@ -123,9 +123,14 @@ ARM_CSV_HEADER: Final[tuple[str, ...]] = (
 """Tidy CSV columns of :data:`ARM_FIGURE` (its own header: the arm split has its own key columns)."""
 
 ARM_STYLE: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
-    {CONTROL_ARM: ("#4c4c4c", "o"), "rto_low": ("#d62728", "s")}
+    {
+        CONTROL_ARM: ("#4c4c4c", "o"),
+        "rto_low": ("#d62728", "s"),
+        "tail_guard": ("#1f77b4", "^"),
+        "tail_guard_rto_low": ("#9467bd", "D"),
+    }
 )
-"""``{arm: (colour, marker)}``; the control is grey, the intervention red."""
+"""``{arm: (colour, marker)}``; the control is grey, ``rto_low`` red, the tail-guard arms blue / purple."""
 
 CSV_HEADER: Final[tuple[str, ...]] = (
     "figure",

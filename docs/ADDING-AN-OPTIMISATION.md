@@ -526,7 +526,9 @@ user_version` is neither 0 nor the current version, naming both. If it only *app
 `trials` columns (as v4 did, DESIGN §13.38), register a `Migration` in `repository.MIGRATIONS` (one
 `ALTER TABLE … ADD COLUMN` per column, declarations identical to `schema.sql`, columns appended at
 the end of the table): the old file then stays readable with the new columns as NULL, refuses
-writes, and is upgraded only by an explicit `pqbench migrate-db --db PATH`. Write
+writes, and is upgraded only by an explicit `pqbench migrate-db --db PATH`. A widened CHECK can
+be migrated too (v5, DESIGN §13.39): set `Migration.check_rewrite` and the step rebuilds `trials`
+from its live definition in the same transaction. Write
 this in your config header the way `sweep-arms.yaml` does ("A NEW DATABASE IS REQUIRED… Use
 `--db results-arms.db`"), and leave the old databases frozen as baselines.
 

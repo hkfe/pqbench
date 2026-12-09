@@ -2192,3 +2192,84 @@ depend on it, so I7 writes it from the storage contract).
       available) upgrades it in one transaction. A migrated file is column-for-column identical to a
       fresh v4 schema (tested). Migrated rows read NULL: their pcaps cannot be re-analysed safely
       (HANDOFF §8, `pcap_path` lies across databases).
+39. **The tail guard: two more recovery arms, `tail_guard` and `tail_guard_rto_low`** (speculative;
+    built so it is ready if chosen; no sweep has run it). The control and every earlier arm are
+    unchanged: their argv, socket syscalls and byte streams are what they were.
+    * **Mechanism.** Immediately after the client's ClientHello, `pqbench-core` writes a 6-byte TLS 1.3
+      dummy `change_cipher_spec` record (`14 03 03 00 01 01`) as its OWN TCP segment, so that when the
+      hello's last segment is lost a later segment still reaches the server, gets SACKed, and RACK
+      recovers it in ~1 RTT instead of a full RTO. RFC 8446 §5 obliges the server to drop the record
+      unprocessed; Appendix D.4 names "immediately after the first ClientHello" as the dummy CCS's
+      position when early data is offered.
+    * **Arms are a value of `recovery_arm`, not a new axis.** `RecoveryArm` gains `tail_guard` and the
+      composite `tail_guard_rto_low` (underscore, not `+`, following `rto_low` / `pq_only`), so the
+      2x2 factorial {guard, floor} lives in the existing arm column and UNIQUE key, interleaved inside
+      every netem block. `RecoveryArm::lowers_rto_floor()` / `sends_tail_guard()` split the two
+      components; every RTO code path branches on `lowers_rto_floor()`, so `tail_guard`'s socket code
+      IS the control's. The variant (`guard_ccs`: one record; `guard_ccs_x2`: two separate records)
+      is a run-level parameter like `rto_min_us` (`tail_guard_variant`, `--tail-guard-variant`, client
+      only, passed only on the guard arms), recorded per trial in `trials.tail_guard_variant` as the
+      client REPORTED it.
+    * **rustls's own compatibility CCS is suppressed.** rustls 0.23.45 always emits one dummy CCS when
+      it processes the ServerHello (no option turns it off), and a rustls server accepts at most TWO CCS
+      records per handshake (`TemperCounters::allowed_middlebox_ccs = 2`); a third is fatal
+      (`IllegalMiddleboxChangeCipherSpec`, pinned by `a_third_ccs_is_fatal_to_a_rustls_server`). The
+      guard layer (`tail_guard.rs::GuardStream`, between rustls and the transport) therefore drops the
+      first CCS record rustls writes after the guard. Consequence, verified on the wire: `guard_ccs`
+      sends exactly the same bytes as `base` (the CCS only moves; the Finished flight shrinks from 64 to
+      58 B), `guard_ccs_x2` sends 6 more, and the server never sees more than two CCS records.
+    * **Own segment via `MSG_EOR`, verified on the wire.** `TCP_NODELAY` alone does not stop Linux from
+      appending the guard to the hello's partially filled tail skb if it is still unsent (autocork).
+      The hello (held back until its record is complete, so it is ONE write) and every guard record are
+      sent with `MSG_EOR`; `tcp_sendmsg_locked` marks the skb end-of-record and
+      `tcp_skb_can_collapse_to()` refuses to append to it (also exempting it from autocorking and from
+      retransmission collapsing). `CountingStream` applies the flag on request
+      (`ByteCounters::set_eor`, `ArmTimeout::send_eor`, Linux only) and counts requests vs acceptances;
+      `GuardInfo.eor` is true iff every one was accepted, and on Linux a guard without it FAILS the
+      trial (`config`, exit 2), as does a wrong record count or a write error — a treatment row that ran
+      as the control would poison the comparison. Off Linux the guard is written without the mark,
+      `eor: false`, and not failed (a Mac row is never a dataset row, §13.32).
+    * **Proof per trial (schema v5).** From the client: `guard_records_sent`, `guard_bytes_sent`,
+      `guard_eor_writes`, `guard_compat_ccs_suppressed`, `guard_error` (always NULL in a clean run).
+      From the capture (`capture.pre_reply_ccs`): `pre_reply_ccs_records` = client CCS records that left
+      before the server's first data frame, `pre_reply_ccs_frames` = those alone in a frame. 0/0 on
+      `base` by construction; equal to the guard count when every guard was its own segment. The tap is
+      post-qdisc (§13.4), so under loss they are lower bounds; at 0 % loss they are exact, which is why
+      a guard sweep must keep zero-loss cells.
+    * **`client_hello_bytes`.** The client's value is corrected by the guard bytes (they are written
+      before the first read), so it still means the hello in every arm. The SERVER's
+      `server_client_hello_bytes` is "bytes read before the first write" and may include the guard
+      (observed: 1,755 / 1,761 B for a 1,749 B hello); do not use it as the hello size on guard arms.
+    * **Schema v5, the second migration, and the first that rebuilds a table.** v5 appends the eight
+      guard columns after the v4 attribution columns and widens the `recovery_arm` CHECK. SQLite cannot
+      alter a CHECK, so `repository.MIGRATIONS[4]` adds the columns with `ALTER TABLE … ADD COLUMN` and
+      then (`Migration.check_rewrite`) rebuilds `trials` from its LIVE definition in `sqlite_master`
+      with only the CHECK text substituted: rows copied with their `trial_id` (so `packets` still
+      points at them), indexes recreated from their stored SQL, `PRAGMA foreign_keys` off for the
+      rebuild and a clean `foreign_key_check` required before the stamp — all in the same single
+      transaction as every other step, so a failure leaves the file as it was (tested). Working from
+      the live definition rather than `schema.sql` keeps the step valid when a later version appends
+      columns of its own. A v3 file migrates through both steps at once; a v3 or v4 file (or a
+      never-stamped one laid out like either) opens for reading with the absent columns as NULL and
+      refuses writes until `pqbench migrate-db --db COPY`. A migrated file matches a fresh v5 schema
+      column for column (tested). This item was drafted as §13.38 / schema v4 on the tail-guard branch
+      and renumbered when the first-flight attribution (§13.38) took v4 first.
+    * **Interaction with the first-flight attribution (§13.38).** The guard record sits right after
+      the ClientHello in the client's byte stream, so it is neither part of the ClientHello flight nor
+      the start of the client's second flight. `attribute_first_flights` takes the guard's byte span
+      (`guard_bytes`: the CCS records directly after the hello that were first seen before any server
+      data, or, on a guard arm, the count the client reported) and (a) ends the ClientHello flight at
+      the hello's last byte in every case, including the fallback without a parsed hello length, so
+      the guard never counts as a `ch_*` segment, and (b) starts the second flight at the first c2s
+      data beyond the hello AND the guard that arrives after the first server data, so a guard repaired
+      after the server replied (5 % loss) does not truncate `sf_*`. Before the fix the guard frame was
+      taken as the second flight and every `sf_*` column read NULL on the guard arms.
+    * **Measured so far (not data).** Loopback: all four arms × both variants handshake; wire check in
+      throwaway namespaces in the Lima VM (20 ms target RTT, hybrid browser hello): first flight
+      `1448 | 301 | 6` (`guard_ccs`) and `1448 | 301 | 6 | 6` (`guard_ccs_x2`), Finished flight 58 B.
+      A deterministic single-frame drop at the server's ingress (n = 3 per row): tail lost 274–285 ms on
+      `base`, 56–62 ms on `tail_guard`, first segment lost 55–59 ms on `base`. Pre-registered grid:
+      `sweep-guard.yaml` (not run).
+    * **Deployability caveat.** Every TLS 1.3 server must drop the CCS (RFC 8446 §5); rustls accepts at
+      most two per handshake, BoringSSL 32. Other stacks and middleboxes were not tested; `guard_ccs`
+      (one record, the same count as a normal compatibility-mode handshake) is the conservative variant.
