@@ -1,0 +1,17 @@
+# ack_hold / forced-drop SMOKE (DESIGN.md §13.40): a few trials per cell to see the mechanism columns
+# populated end to end in the VM. Not a measurement; never analyse it as one.
+latencies_ms: [20]
+losses_pct: [0]
+drop_targets: [none, ch_seg1, ch_seg2, srv_tail]
+mtu: 1500
+kex_configs: [classical, hybrid]
+cert_profiles: [rsa2048]
+chain_depths: [2]
+recovery_arms: [base, ack_hold, delack_srv]
+client_hello_extra_bytes: 307
+client_fallback_x25519: true
+repetitions: 6
+warmup: 1
+pcap: true
+loss_probe: false
+notes: "ack_hold smoke (not a measurement)"
