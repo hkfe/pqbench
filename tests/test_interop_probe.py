@@ -295,6 +295,8 @@ def test_summary_control_comparison():
         row("c", "plain", "ServerHello; open"),
         row("c", "ccs", "ServerHello; open", 0),
         row("c", "ccs", "none; alert decode_error(50,fatal); close", 1),
+        row("d", "plain", "none; alert protocol_version(70,fatal); close"),
+        row("d", "ccs", "none; alert protocol_version(70,fatal); reset"),
     ]
     cells = matrix.summarise(rows)
     assert cells[("h", "a", "ccs")]["same_as_control"] is True
@@ -304,8 +306,11 @@ def test_summary_control_comparison():
     assert cells[("h", "a", "plain")]["same_as_control"] is None
     # A split verdict across repetitions is never "same".
     assert cells[("h", "c", "ccs")]["same_as_control"] is False
-    md = matrix.render_markdown(cells, ["a", "b", "c"], ["h"], ["plain", "ccs"])
-    assert "(1/2)" in md and "≠" in md
+    assert [cells[("h", x, "ccs")]["verdict"] for x in "abcd"] == [
+        "same", "differs", "differs", "control-fails"]
+    assert cells[("h", "a", "plain")]["verdict"] == "control"
+    md = matrix.render_markdown(cells, ["a", "b", "c", "d"], ["h"], ["plain", "ccs"])
+    assert "(1/2)" in md and "≠" in md and "reset ‡" in md
 
 
 def test_parse_plan_writes_and_steps():

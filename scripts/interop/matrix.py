@@ -5,6 +5,8 @@ Subcommands (run from the repository root, after scripts/interop/setup.sh):
 
 ``capture``   capture the ClientHellos the probe replays, from the real clients:
               pqbench-core (rustls) in the configurations the sweeps use, and openssl s_client.
+``report``    re-render ``summary.json`` and ``matrix.md`` of a run directory from its
+              ``results.jsonl`` (no probing).
 ``run``       start every server on 127.0.0.1, run every probe case against every
               (server, hello) pair ``--reps`` times, and write ``results.jsonl``,
               ``summary.json`` and ``matrix.md`` into the work directory.
@@ -469,11 +471,23 @@ def summarise(rows: list[dict]) -> dict:
         cell["control"] = ctrl
         if ctrl is None:
             cell["same_as_control"] = None
+            cell["verdict"] = "control"
             continue
         cc = cells.get((hello, server, ctrl))
         cell["same_as_control"] = bool(
             cc and cell["unanimous"] and cc["unanimous"] and cell["modal"] == cc["modal"]
         )
+        if cc is None:
+            cell["verdict"] = "no-control"
+        elif any(o.startswith("none") for o in cc["outcomes"]):
+            # The server already refused the control (e.g. a TLS 1.3-only hello at a TLS 1.2-only
+            # server, or the ALPN filler at nginx http): the case cannot be judged. Differences
+            # here are close-vs-reset races (unread client bytes at close make the kernel RST).
+            cell["verdict"] = "control-fails"
+        elif cell["same_as_control"]:
+            cell["verdict"] = "same"
+        else:
+            cell["verdict"] = "differs"
     return cells
 
 
@@ -503,13 +517,17 @@ def render_markdown(cells: dict, servers: list[str], hellos: list[str], cases: l
                     txt = " / ".join(f"{short(o)} ({k}/{cell['n']})"
                                      for o, k in sorted(cell["outcomes"].items(),
                                                         key=lambda kv: -kv[1]))
-                if cell["same_as_control"] is False:
+                if cell["verdict"] == "differs":
                     txt = f"**{txt}** ≠"
+                elif cell["verdict"] == "control-fails":
+                    txt += " ‡"
                 if cell["wire_ok"] is False:
                     txt += " (wire!)"
                 row.append(txt)
             if present:
                 lines.append("| " + " | ".join(row) + " |")
+    lines.append("\n≠ differs from the control on the same (server, hello); ‡ the control itself "
+                 "failed, so the cell is not a verdict; (k/n) repetitions split.")
     return "\n".join(lines) + "\n"
 
 
@@ -568,13 +586,34 @@ def cmd_run(args) -> int:
         print(f"pcap: {len(rows) - len(bad)}/{len(rows)} probes left exactly one segment per write")
         for r in bad[:10]:
             print(f"  {r['server']} {r['hello']} {r['case']}: writes {r['writes']} wire {r['wire_segments']}")
+    write_reports(out, rows, [s.name for s in servers], list(hellos), [c.name for c in cases])
+    return 0
+
+
+def write_reports(out: Path, rows: list[dict], servers: list[str], hellos: list[str],
+                  cases: list[str]) -> None:
     cells = summarise(rows)
     (out / "summary.json").write_text(json.dumps(
         {"|".join(k): v for k, v in sorted(cells.items())}, indent=1) + "\n")
-    md = render_markdown(cells, [s.name for s in servers], list(hellos), [c.name for c in cases])
+    md = render_markdown(cells, servers, hellos, cases)
     (out / "matrix.md").write_text(md)
     print(md)
     print(f"results: {out}")
+
+
+def cmd_report(args) -> int:
+    """Re-render summary.json and matrix.md from an existing results.jsonl (no probing)."""
+    out = Path(args.out).expanduser()
+    rows = [json.loads(line) for line in (out / "results.jsonl").read_text().splitlines()]
+
+    def order(key: str, ref: list[str]) -> list[str]:
+        seen = list(dict.fromkeys(r[key] for r in rows))
+        return [x for x in ref if x in seen] + [x for x in seen if x not in ref]
+
+    work = Path(args.work).expanduser()
+    server_order = [s.name for s in server_defs(work, None)]
+    write_reports(out, rows, order("server", server_order), sorted({r["hello"] for r in rows}),
+                  order("case", [c.name for c in probe.CASES]))
     return 0
 
 
@@ -591,8 +630,10 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--case", action="append", choices=sorted(probe.CASE_BY_NAME))
     r.add_argument("--pcap", action="store_true", help="verify segmentation with tcpdump (sudo)")
     r.add_argument("--out", help="output directory (default: WORK/run-<timestamp>)")
+    rp = sub.add_parser("report", help="re-render summary.json / matrix.md from results.jsonl")
+    rp.add_argument("--out", required=True, help="a run directory")
     args = ap.parse_args(argv)
-    return cmd_capture(args) if args.cmd == "capture" else cmd_run(args)
+    return {"capture": cmd_capture, "run": cmd_run, "report": cmd_report}[args.cmd](args)
 
 
 if __name__ == "__main__":
