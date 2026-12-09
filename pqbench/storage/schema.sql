@@ -106,7 +106,7 @@ CREATE TABLE IF NOT EXISTS trials (
   -- *_floor_before_restore_us: TCP_RTO_MIN_US read back just BEFORE the restore (the floor was still
   -- low).  *_tcpi_backoff_at_restore: non-zero = an RTO fired and doubled the timer, so the trial is
   -- excluded from H2.  server_tcpi_rto_at_set_us: the server's tcpi_rto right after accept() (its RTO
-  -- can take a quarter-step BEFORE the restore, see DESIGN.md §13.41).
+  -- can take a quarter-step BEFORE the restore, see DESIGN.md §13.39).
   -- client_sysctls / server_sysctls: the per-namespace sysctl OVERRIDES the sweep applied for the
   -- block (e.g. the early_retrans=0 ablation), as the JSON object READ BACK from the namespace;
   -- NULL when the sweep set none.  APPENDED after the v4 columns, like them.

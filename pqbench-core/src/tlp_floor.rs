@@ -46,10 +46,35 @@
 //! # Side effect, disclosed
 //!
 //! `tcp_delack_max(sk)` is `min(icsk_delack_max, rto_min - 1 jiffy)` (upstream bbf80d713fe7), so
-//! while the floor is low this socket's own delayed-ACK ceiling is also lowered (to 4 ms at
-//! `CONFIG_HZ=250`). During the client window the client has received no data yet, and Linux is in
-//! quick-ACK mode at connection start anyway, so no ACK of the client is expected to change; on the
-//! server (`tlp_floor_cs`) the window ends when the client's Finished is read.
+//! while the floor is low this socket's own delayed-ACK ceiling is also lowered (7 ms at
+//! `CONFIG_HZ=1000`, 4 ms at 250). The client's window is NOT data-free: the server flight's
+//! segments arrive (and are ACKed by the kernel) before the userspace `read()` that restores the
+//! floor returns, so the capped ceiling applies to those ACKs. Linux is in quick-ACK mode at
+//! connection start, so they are normally immediate anyway; any that are delayed are delayed by at
+//! most the lower cap. This is a CROSS-PEER effect: on `tlp_floor_cs` the SERVER's lower delack cap
+//! applies to its ACKs of the client's ClientHello / CCS, which shortens the ACK the client's TLP
+//! and RTO wait for -- part of what `tlp_floor_cs` minus `tlp_floor_c` measures, not only the
+//! server's own probe.
+//!
+//! # Quarter-step on every late-floor trial, disclosed
+//!
+//! `tcp_rtt_estimator` resets `mdev_max_us` to the LIVE floor at each RTT-window rollover. The
+//! client's first rollover is the ACK of the ClientHello, which the kernel processes while the
+//! floor is still low (the restore waits for the userspace read of the server flight), so
+//! `mdev_max_us = floor`; the NEXT rollover (the ACK of the client's CCS/Finished) then always
+//! takes one quarter-step: `rttvar -= (rttvar - floor) / 4`, e.g. 200 -> 152 ms, RTO ~153 ms at
+//! 0 ms RTT. `tlp_floor_c` is therefore "TLP floor on the ClientHello flight + one RTO quarter-step
+//! on the client's later flights"; `at_restore.rto_us` (before that ACK) is unaffected, while
+//! `tcp_info.rto_us` at handshake end reflects whether that ACK raced ahead of the final read. The
+//! server on `tlp_floor_cs` can take the same step BEFORE its restore (its flight-completing ACK is
+//! processed while the floor is low), which is why `at_set` is recorded on both peers.
+//!
+//! # HelloRetryRequest
+//!
+//! A HelloRetryRequest would be the server's first write, and the second ClientHello the read that
+//! restores the server floor, before the real flight. pqbench never sends HRR (the client always
+//! offers a key share for the configured group); `handshake::validate` fails any HRR handshake
+//! (`hello_retry_request`) and the pcap `HRR` guard flags it, so no such trial is analysed.
 
 use std::io::{self, Read, Write};
 use std::os::fd::RawFd;

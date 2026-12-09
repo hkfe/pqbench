@@ -545,11 +545,11 @@ fn set_nonblocking(fd: RawFd, on: bool) -> std::io::Result<()> {
 /// `late_set` stays `false`: it flags an UNINTENDED late install of the `rto_low` floor, and here
 /// the late install is the design.
 ///
-/// A floor the kernel rejects with `EINVAL` below [`DEFAULT_RTO_MIN_US`] is retried once at
-/// [`DEFAULT_RTO_MIN_US`] (two jiffies even at `CONFIG_HZ=250`), and the value read back is what
-/// is recorded. Any other failure (including `ENOPROTOOPT` on a kernel without the option, or any
-/// non-Linux platform) comes back in `error`, which the handshakers turn into a hard `config`
-/// failure (exit 2), exactly as for `rto_low`.
+/// There is no fallback value: a floor the kernel refuses (`EINVAL` below two jiffies or above
+/// `net.ipv4.tcp_rto_min_us`, `ENOPROTOOPT` on a kernel without the option, any non-Linux
+/// platform) comes back in `error`, which the handshakers turn into a hard `config` failure
+/// (exit 2), exactly as for `rto_low` -- a trial never runs with a floor other than the one asked
+/// for (modulo the kernel's jiffy rounding, which the read-back records).
 pub fn apply_late(fd: RawFd, arm: RecoveryArm, requested_us: u32) -> RecoveryInfo {
     let mut info = RecoveryInfo {
         arm,
@@ -557,12 +557,7 @@ pub fn apply_late(fd: RawFd, arm: RecoveryArm, requested_us: u32) -> RecoveryInf
         requested_us: Some(requested_us),
         ..RecoveryInfo::default()
     };
-    let mut result = set_rto_min_us(fd, requested_us);
-    let einval = matches!(&result, Err(e) if e.raw_os_error() == Some(libc::EINVAL));
-    if einval && requested_us < DEFAULT_RTO_MIN_US {
-        result = set_rto_min_us(fd, DEFAULT_RTO_MIN_US);
-    }
-    match result {
+    match set_rto_min_us(fd, requested_us) {
         Ok(()) => {
             info.applied_us = read_rto_min_us(fd);
             if info.applied_us.is_none() {

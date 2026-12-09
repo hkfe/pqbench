@@ -79,8 +79,9 @@ struct ServerArgs {
     recovery_arm: RecoveryArm,
     /// The TCP_RTO_MIN_US floor the `rto_low` / `tlp_floor_*` arms install, in microseconds
     /// (ignored by `base`).
-    /// The kernel rounds up to a whole jiffy and refuses anything below two of them (8 ms at
-    /// CONFIG_HZ=250) or above net.ipv4.tcp_rto_min_us.
+    /// The kernel rounds up to a whole jiffy and refuses anything below two of them (2 ms at
+    /// CONFIG_HZ=1000, the measurement VM; 8 ms at CONFIG_HZ=250) or above
+    /// net.ipv4.tcp_rto_min_us; a refused value fails the trial (exit 2), never falls back.
     #[arg(long, default_value_t = DEFAULT_RTO_MIN_US, value_parser = clap::value_parser!(u32).range(1..=200_000))]
     rto_min_us: u32,
 }
@@ -111,8 +112,9 @@ struct ClientArgs {
     recovery_arm: RecoveryArm,
     /// The TCP_RTO_MIN_US floor the `rto_low` / `tlp_floor_*` arms install, in microseconds
     /// (ignored by `base`).
-    /// The kernel rounds up to a whole jiffy and refuses anything below two of them (8 ms at
-    /// CONFIG_HZ=250) or above net.ipv4.tcp_rto_min_us.
+    /// The kernel rounds up to a whole jiffy and refuses anything below two of them (2 ms at
+    /// CONFIG_HZ=1000, the measurement VM; 8 ms at CONFIG_HZ=250) or above
+    /// net.ipv4.tcp_rto_min_us; a refused value fails the trial (exit 2), never falls back.
     #[arg(long, default_value_t = DEFAULT_RTO_MIN_US, value_parser = clap::value_parser!(u32).range(1..=200_000))]
     rto_min_us: u32,
     /// Bytes added to the ClientHello to reach browser size, carried as ignored ALPN filler
