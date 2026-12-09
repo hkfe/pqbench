@@ -2347,15 +2347,23 @@ depend on it, so I7 writes it from the storage contract).
       stimulus (by length only), and how the connection ended (open, FIN, RST). Every cell is
       compared with a control on the same (server, hello): `plain` for stimuli before the server's
       flight, `junk_after_flight` for the liveness probes. A cell is `same` only if every
-      repetition matched the control exactly. A cell whose control already failed is
-      `control-fails`, which is not a verdict.
-    * **End to end (`matrix.py e2e`).** A real pqbench-core client binary (any build, e.g. the
-      tail_guard branch) completes handshakes per arm against the same servers. Each success also
-      carries the *server's* own verdict (its JSON or log, or OpenSSL's post-Finished tickets),
-      because a TLS 1.3 client finishes before the server has checked its Finished.
+      repetition of both the case and its control produced one identical outcome string
+      (progress, plaintext alerts, record types/lengths after the mark, open/FIN/RST); timings and
+      the raw record list are kept per row but not compared. A probe whose later writes were never
+      sent (the server had already closed) is marked "cut short" and never matches. A cell whose
+      control already failed is `control-fails`, which is not a verdict.
+    * **End to end (`matrix.py e2e`).** A real pqbench-core client binary that knows every arm in
+      `E2E_ARMS` (today: the tail_guard branch; a new arm must be added there) completes
+      handshakes per arm against the same servers. A TLS 1.3 client finishes before the server has
+      checked its Finished, so each row also carries the server's side where one is observable:
+      rustls's JSON, Go's and GnuTLS's logs. OpenSSL and nginx log nothing on success; for them
+      the evidence is weaker and indirect -- the bytes read after the handshake, which an
+      experiment (`-num_tickets 0` vs 2) identified as OpenSSL's two NewSessionTickets (sent only
+      after it processed the client Finished) plus a close_notify.
     Precision rules:
-    * **Segmentation is enforced on the client and verified on the wire.** TCP_NODELAY + one
-      `send(MSG_EOR)` per planned write. `--pcap` matches every probe to its own connection (client
+    * **Segmentation is enforced on the client and verified on the wire.** TCP_NODELAY + exactly
+      one `send(MSG_EOR)` call per planned write (a short send is recorded as an error, never
+      completed by a second call). `--pcap` matches every probe to its own connection (client
       port, server port, SYN: ephemeral ports are reused within a run) and checks that each write
       left as exactly one segment. What the *server's* `read()` sees is timing. The cases that need
       a part to be read alone put a 100 ms gap before the next write, and the immediate cases are
@@ -2365,7 +2373,8 @@ depend on it, so I7 writes it from the storage contract).
       bug classes, not implementations. They answer a fake ServerHello. Their rows show which
       *bug class* an intervention would trip, not that any deployed server has the bug.
     * **The probe never completes a handshake** (it has no key-share secrets). The e2e run is the
-      completion evidence. Nothing after the client Finished is tested.
+      completion evidence. No application data is exchanged and nothing later than the server's
+      first post-handshake records (tickets, close_notify) is observed.
     * **Not a dataset.** Runs write to a work directory outside the repository and never touch a
       results database. A run that is cited as evidence is snapshotted (gzipped rows, rendered
       tables, exact versions) under `docs/interop/run-<date>/`, and `docs/INTEROP.md` records the

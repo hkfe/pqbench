@@ -331,16 +331,31 @@ def stop(s: Server) -> None:
             s.proc.kill()
 
 
+def start_rustls_server(cmd: list) -> subprocess.Popen:
+    """Start a one-shot pqbench-core server and wait for its READY line. A start that fails
+    (seen once: the process exited before printing anything) is retried twice, with the
+    server's own output in the error if it never comes up."""
+    last = ""
+    for attempt in range(3):
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+        line = proc.stderr.readline()
+        if line.startswith("READY"):
+            return proc
+        proc.kill()
+        out, err = proc.communicate()
+        last = f"rc={proc.returncode} stderr={(line + err).strip()[-300:]!r} " \
+               f"stdout={out.strip()[-300:]!r}"
+        print(f"rustls server start failed (attempt {attempt + 1}): {last}", file=sys.stderr)
+        time.sleep(0.5)
+    raise RuntimeError(f"rustls server did not start: {last}")
+
+
 def run_rustls(s: Server, work: Path, hello_name: str, hello: bytes, case) -> dict:
     kex = RUSTLS_KEX_FOR_HELLO[hello_name]
     cmd = [str(CORE), "server", "--bind", f"127.0.0.1:{s.port}", "--kex", kex, "--cert-dir",
            str(work / "certs/ecdsa_p256/depth1"), "--timeout-ms", "4000"]
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True)
-    line = proc.stderr.readline()
-    if not line.startswith("READY"):
-        proc.kill()
-        raise RuntimeError(f"rustls server: {line!r}")
+    proc = start_rustls_server(cmd)
     res = probe.run_case("127.0.0.1", s.port, hello, case)
     try:
         out, err = proc.communicate(timeout=8)
@@ -685,15 +700,10 @@ def run_e2e_one(s: Server, work: Path, client: Path, server_bin: Path, hello: st
            "--timeout-ms", str(timeout_ms), *E2E_HELLOS[hello], *E2E_ARMS[arm]]
     srv = None
     if s.per_connection:
-        srv = subprocess.Popen(
+        srv = start_rustls_server(
             [str(server_bin), "server", "--bind", f"127.0.0.1:{s.port}", "--kex",
              E2E_RUSTLS_KEX[hello], "--cert-dir", str(work / "certs/ecdsa_p256/depth1"),
-             "--timeout-ms", str(timeout_ms + 1000)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        line = srv.stderr.readline()
-        if not line.startswith("READY"):
-            srv.kill()
-            raise RuntimeError(f"rustls server: {line!r}")
+             "--timeout-ms", str(timeout_ms + 1000)])
     else:
         off = s.log.stat().st_size
     cp = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
