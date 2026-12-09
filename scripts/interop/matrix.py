@@ -649,6 +649,8 @@ def server_log_verdict(text: str) -> str:
         return "silent"
     if "handshake ok" in low:  # goserver
         return "ok"
+    if "- description: (tls" in low:  # gnutls-serv prints the session only after a handshake
+        return "ok"
     return "error" if any(m in low for m in SERVER_FAIL_MARKERS) else "no-error"
 
 
@@ -737,12 +739,16 @@ def render_e2e(rows: list[dict], servers: list[str]) -> str:
                     txt += " (" + ", ".join(f"{k}" for k in errs) + ")"
                 txt += " srv:" + ",".join(f"{k}" + (f"×{v}" if v != len(rs) else "")
                                           for k, v in sv.items())
+                ph = collections.Counter(r["post_handshake_bytes_read"] for r in rs)
+                txt += " ph:" + ",".join(str(k) for k in ph)
                 cells.append(txt)
             lines.append(f"| `{hello}` | `{arm}` | " + " | ".join(cells) + " |")
     lines.append("\nk/n = client handshakes that completed (the client received and verified the "
                  "server Finished and sent its own); srv: the server's own verdict (rustls: its "
-                 "JSON; go: its log; others: error markers in the log delta, `silent` = it logged "
-                 "nothing).")
+                 "JSON; go and gnutls: their log; others: error markers in the log delta, `silent` = "
+                 "it logged nothing); ph: bytes the client read after its handshake completed "
+                 "(158-207 B = the NewSessionTicket(s) an OpenSSL server sends only after it "
+                 "verified the client Finished; 24 B = a close_notify).")
     return "\n".join(lines) + "\n"
 
 

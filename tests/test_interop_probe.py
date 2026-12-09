@@ -346,11 +346,13 @@ def test_server_log_verdict():
     assert matrix.server_log_verdict("x: handshake error: tls: unexpected message") == "error"
     assert matrix.server_log_verdict("Error in handshake: ...") == "error"
     assert matrix.server_log_verdict("ACCEPT") == "no-error"
+    assert matrix.server_log_verdict(
+        "* Accepted connection\n- Description: (TLS1.3-X.509)-(ECDHE-X25519)") == "ok"
 
 
 def test_render_e2e_counts():
     def r(ok, verdict, err=None):
         return {"hello": "classical", "arm": "guard_ccs", "server": "go", "client_success": ok,
-                "client_error": err, "server_verdict": verdict}
+                "client_error": err, "server_verdict": verdict, "post_handshake_bytes_read": 24}
     md = matrix.render_e2e([r(True, "ok"), r(False, "error", "tls: alert")], ["go"])
-    assert "| `classical` | `guard_ccs` | 1/2 (tls) srv:ok×1,error×1 |" in md
+    assert "| `classical` | `guard_ccs` | 1/2 (tls) srv:ok×1,error×1 ph:24 |" in md
