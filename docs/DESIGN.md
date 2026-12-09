@@ -2146,12 +2146,34 @@ depend on it, so I7 writes it from the storage contract).
       to indices ≥ initcwnd) — or (c), for the first on-time candidate, it is later than the anchor
       (client: SYN-ACK + RTT/2 + 5 ms; server: ClientHello completion + RTT/2 + 25 ms for the key
       exchange and signature). Segment boundaries are the start sequence numbers seen on the wire.
+    * **A late head is a suspect, not a loss (rule (c) never cascades).** Compute time varies by kex,
+      certificate and chain, and the server is a fresh process per trial, so a flight that is late
+      against its anchor is far more often a *slow sender* than a lost-and-repaired one. The first
+      version flagged the late head and then compared every later segment (none had an on-time
+      predecessor) with the same anchor: at 0 ms RTT, 30 ms of server compute recorded the whole
+      flight as lost (`'[0,1,2,3,4]'`, mode `tlp`) — an arm-correlated bias. Now the flight is
+      attributed twice: by default the late head is a late *first send* and later segments are judged
+      against it (rules (a)/(b)); the alternative, "the head is a repair, and so is every in-order
+      segment after it" (an original sent on time would have overtaken a repaired head), is kept as
+      `FlightAttribution.head_repair` and used only on independent evidence: the sending socket's
+      `tcpi_total_retrans`, less the retransmissions it spent on the SYN exchange (visible SYN /
+      SYN-ACK repeats; a hidden client SYN drop counts once), must cover every hole of the
+      alternative. Without a counter (Darwin, missing tcp_info) only a timer-sized delay accepts it:
+      ≥ 0.75 × the sender's `tcpi_rto` (RTT + 200 ms when unknown). Independently, a sender whose
+      `tcpi_total_retrans` is 0 lost nothing, so all its holes are cleared (a netem-dropped original
+      can only reach the tap as a retransmission). Tested with a `server_compute_ms` /
+      `client_compute_ms` fixture knob at 0, 20 and 200 ms RTT, alone and with a real tail loss.
     * **Recovery mode** is the first repair's delay behind the time its original would have been seen
       (nearest on-time neighbour, else the anchor): `fast` ≤ 1.6·RTT + 2 ms; `rto` ≥ 0.75 × the
       *sending* socket's `tcpi_rto` (client for `ch_*`, server for `sf_*`; RTT + 200 ms when unknown);
       `tlp` in between (Linux's PTO is 2·SRTT + ≥ 2 jiffies). The RTT is the SYN RTT, 2 × (SYN-ACK −
       SYN) at the tap, when neither was repeated, else the configured RTT. The thresholds are a
-      classification, not a kernel readout: a TLP at a large RTT can approach 0.75·RTO.
+      classification, not a kernel readout: a TLP at a large RTT can approach 0.75·RTO. With a single
+      packet outstanding (`packets_out == 1`) Linux's PTO is 2·SRTT + rto_min, not 2·SRTT + 2 jiffies,
+      so in the main case — a 2-segment ClientHello whose tail is lost, the head already ACKed — the
+      PTO is never earlier than the RTO re-armed at the head's ACK and the repair is labelled `rto`
+      even if the kernel's probe sent it. The fixture's `tail_recovery="tlp"` models the multi-packet
+      PTO only; `tlp` therefore means "a probe with more than one packet outstanding".
     * **SYN phase.** A client SYN netem dropped is invisible at the tap (only its repair, 1 s later, is
       captured), so `syn_phase_loss` is 1 on any visible SYN/SYN-ACK repeat *or* when the client's
       `tcp_connect_ns` exceeds the RTT by more than half the 1 s SYN timer, 0 otherwise, NULL when
