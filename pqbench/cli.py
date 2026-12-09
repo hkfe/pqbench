@@ -2266,10 +2266,25 @@ def execute_sweep(inv: SweepInvocation, args: argparse.Namespace) -> tuple[int, 
     # refuses the start; the keeper decision is measured on an idle machine.
     clock_start = timing_mod.clock_snapshot(runner)
     clock_ok, clock_reason = timing_mod.clock_guard_verdict(clock_start, allow=inv.allow_clock_steps)
-    if not clock_ok:
-        raise CliError(f"refusing to start: {clock_reason}", EXIT_CONFIG)
-    overshoot = timing_mod.measure_timer_overshoot() if inv.timer_keeper == "auto" else None
+    overshoot = timing_mod.measure_timer_overshoot() if clock_ok and inv.timer_keeper == "auto" else None
     keeper_decision = timing_mod.decide_keeper(inv.timer_keeper, overshoot)
+    refusal: str | None = None if clock_ok else f"refusing to start: {clock_reason}"
+    if refusal is None and resume is not None and repository is not None:
+        # A resumed run keeps its keeper regime (DESIGN §13.39): mixing them under one run_id
+        # would pool the +5..7 ms offset with the corrected RTTs.
+        try:
+            keeper_decision = timing_mod.resume_keeper(
+                timing_mod.stored_keeper(repository.get_run(resume.run_id).notes),
+                keeper_decision,
+                allow_drift=inv.allow_env_drift,
+            )
+        except ValueError as exc:
+            refusal = f"refusing to resume: {exc}"
+    if refusal is not None:
+        if repository is not None:  # the resume pre-check's handle; nothing was written
+            repository.close()
+            ownership.adopt(inv.db)
+        raise CliError(refusal, EXIT_CONFIG)
     _out(keeper_decision.note())
 
     inv.db.parent.mkdir(parents=True, exist_ok=True)
@@ -2310,23 +2325,29 @@ def execute_sweep(inv: SweepInvocation, args: argparse.Namespace) -> tuple[int, 
         result: SweepResult | None
         keeper = timing_mod.TimerKeeper(runner, keeper_decision.enabled)
         try:
-            with keeper:
-                with_keeper = ""
-                if keeper_decision.enabled:
-                    residual = timing_mod.measure_timer_overshoot()
-                    with_keeper = f" idle_overshoot_with_keeper={residual:.3f}ms"
-                    if residual > timing_mod.KEEPER_RESIDUAL_WARN_MS:
-                        # Host-side starvation, not idle lateness: the keeper cannot fix it, and the
-                        # per-block RTT verification is what will stop the run (DESIGN §13.39).
-                        with_keeper += " WARNING host too busy: timers still late with the keeper running"
-                        _err(f"warning: timers still wake {residual:.3f} ms late with the timer keeper running; "
-                             "the host is busy (DESIGN §13.39) and block RTT verification may abort the run")
-                append_run_note(repository, run_id, keeper_decision.note(len(keeper.cpus)) + with_keeper)
-                result = executor.execute(planned.plan, run_id, resume=resume is not None)
+            keeper.__enter__()
+        except Exception as exc:  # noqa: BLE001 - the run row exists: close it, never leave it 'running'
+            reason = f"timer keeper failed to start: {type(exc).__name__}: {exc}"
+            repository.finish_run(run_id, status="aborted", notes_append=f"aborted: {reason}")
+            raise CliError(f"{reason} (pass --timer-keeper off to run without it; DESIGN §13.39)", EXIT_FAILURE) from exc
+        try:
+            with_keeper = ""
+            if keeper_decision.enabled:
+                residual = timing_mod.measure_timer_overshoot()
+                with_keeper = f" idle_overshoot_with_keeper={residual:.3f}ms"
+                if residual > timing_mod.KEEPER_RESIDUAL_WARN_MS:
+                    # Host-side starvation, not idle lateness: the keeper cannot fix it, and the
+                    # per-block RTT verification is what will stop the run (DESIGN §13.39).
+                    with_keeper += " WARNING host too busy: timers still late with the keeper running"
+                    _err(f"warning: timers still wake {residual:.3f} ms late with the timer keeper running; "
+                         "the host is busy (DESIGN §13.39) and block RTT verification may abort the run")
+            append_run_note(repository, run_id, keeper_decision.note(len(keeper.cpus)) + with_keeper)
+            result = executor.execute(planned.plan, run_id, resume=resume is not None)
         except sweep_mod.SweepAborted as exc:
             _err(f"sweep aborted: {exc}")
             result = None
         finally:
+            keeper.stop()
             _record_clock_end(timing_mod, repository, runner, run_id, clock_start)
         exit_code = report_sweep(repository, inv, run_id, result, time.monotonic() - started, config.profiles())
     finally:

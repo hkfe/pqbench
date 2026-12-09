@@ -1670,15 +1670,17 @@ def test_steps_during_the_run_leave_a_warning_in_the_notes(repo_root: Path, tmp_
     _fake_root(monkeypatch)
     core, cert_root = _fake_core_and_certs(tmp_path)
     timing = importlib.import_module("pqbench.timing")
-    snaps = iter([timing.ClockSnapshot(1.0e9, "active", True, 1, 1, ()), timing.ClockSnapshot(1.0e9 + 600, "active", True, 3, 3, ())])
+    during = tuple(timing.ClockStep(1.0e9 + t, "synctime", 300.0) for t in (70.0, 140.0))
+    snaps = iter([timing.ClockSnapshot(1.0e9, "active", True, 1, 0, ()),
+                  timing.ClockSnapshot(1.0e9 + 600, "active", True, 3, 0, (), steps=during)])
     monkeypatch.setattr(timing, "clock_snapshot", lambda *a, **k: next(snaps))
     rc = cli.main(_root_argv("sweep", repo_root, tmp_path, core, cert_root))
     captured = capsys.readouterr()
     assert rc == 0, captured.err
-    assert "clock_guard WARNING: 4 wall-clock step(s) during the run" in captured.err
+    assert "clock_guard WARNING: 2 wall-clock step(s) during the run" in captured.err
     storage = importlib.import_module("pqbench.storage.repository")
     with storage.ResultRepository(tmp_path / "out" / "r.db") as repo:
-        assert "clock_guard WARNING: 4 wall-clock step(s)" in repo.get_run(1).notes
+        assert "clock_guard WARNING: 2 wall-clock step(s)" in repo.get_run(1).notes
 
 
 def test_timer_keeper_runs_around_the_executor_when_auto_engages(repo_root: Path, tmp_path: Path,
@@ -1699,6 +1701,9 @@ def test_timer_keeper_runs_around_the_executor_when_auto_engages(repo_root: Path
             return self
 
         def __exit__(self, *exc: Any) -> None:
+            self.stop()
+
+        def stop(self) -> None:
             events.append("exit")
 
     monkeypatch.setattr(timing, "TimerKeeper", _Keeper)
@@ -1743,3 +1748,56 @@ def test_check_env_reports_timer_lateness_and_clock_steps_as_warnings(tmp_path: 
     assert "overshoots by 2.500 ms" in text and "--timer-keeper auto" in text
     assert "1 wall-clock step(s) in the last 300 s" in text
     assert not any(r.name in ("timer lateness", "clock steps") for r in report.failed)
+
+
+def test_a_keeper_that_fails_to_start_aborts_the_run_row(repo_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                         capsys: pytest.CaptureFixture[str]) -> None:
+    """The run row exists when the keeper starts: a failure must close it as 'aborted', not leave it 'running'."""
+    _fake_root(monkeypatch)
+    core, cert_root = _fake_core_and_certs(tmp_path)
+    timing = importlib.import_module("pqbench.timing")
+
+    class _Broken:
+        def __init__(self, runner: Any, enabled: bool) -> None:
+            self.cpus = [0]
+
+        def __enter__(self) -> Any:
+            raise RuntimeError("1 of 1 timer keeper process(es) exited at start")
+
+        def stop(self) -> None:  # pragma: no cover - never reached
+            raise AssertionError
+
+    monkeypatch.setattr(timing, "TimerKeeper", _Broken)
+    rc = cli.main(_root_argv("sweep", repo_root, tmp_path, core, cert_root, "--timer-keeper", "on"))
+    captured = capsys.readouterr()
+    assert rc == 1 and "timer keeper failed to start" in captured.err and "--timer-keeper off" in captured.err
+    storage = importlib.import_module("pqbench.storage.repository")
+    with storage.ResultRepository(tmp_path / "out" / "r.db") as repo:
+        run = repo.get_run(1)
+    assert run.status == "aborted" and "aborted: timer keeper failed to start" in run.notes
+    assert _StubExecutor.instances == [] or not getattr(_StubExecutor.instances[-1], "executed", False)
+
+
+def test_resume_keeps_the_runs_keeper_regime(repo_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                             capsys: pytest.CaptureFixture[str]) -> None:
+    """DESIGN §13.39: a run started without the keeper must not finish with it (or vice versa)."""
+    _fake_root(monkeypatch)
+    core, cert_root = _fake_core_and_certs(tmp_path)
+    storage = importlib.import_module("pqbench.storage.repository")
+    timing = importlib.import_module("pqbench.timing")
+    argv = _root_argv("sweep", repo_root, tmp_path, core, cert_root)
+    db = tmp_path / "out" / "r.db"
+    assert cli.main(argv) == 0  # quiet machine: keeper off
+
+    def abort_run() -> None:
+        with storage.ResultRepository(db) as repo:
+            repo.finish_run(1, status="aborted")
+
+    abort_run()
+    monkeypatch.setattr(timing, "measure_timer_overshoot", lambda *a, **k: 3.0)  # now auto would engage
+    capsys.readouterr()
+    assert cli.main(argv + ["--resume", "1"]) == 0
+    assert "timer_keeper=off mode=auto idle_overshoot_median=3.000ms (resume: kept the run's timer_keeper=off" in capsys.readouterr().out
+    abort_run()
+    assert cli.main(argv + ["--resume", "1", "--timer-keeper", "on"]) == 2
+    assert "refusing to resume: --timer-keeper on contradicts the resumed run" in capsys.readouterr().err

@@ -28,6 +28,7 @@ import ctypes
 import logging
 import os
 import re
+import signal
 import statistics
 import sys
 import time
@@ -53,7 +54,10 @@ __all__ = [
     "clock_steps_between",
     "decide_keeper",
     "measure_timer_overshoot",
+    "merge_witnesses",
     "parse_clock_steps",
+    "resume_keeper",
+    "stored_keeper",
 ]
 
 log = logging.getLogger("pqbench.timing")
@@ -177,6 +181,46 @@ def decide_keeper(mode: str, overshoot_ms: float | None, threshold_ms: float = K
     return KeeperDecision(False, mode, overshoot_ms, f"idle timer lateness {overshoot_ms:.3f} ms <= {threshold_ms:g} ms")
 
 
+_KEEPER_NOTE = re.compile(r"\btimer_keeper=(on|off)\b")
+
+
+def stored_keeper(notes: str | None) -> bool:
+    """Pure: was the keeper on in a run, from its ``runs.notes``?  The last record wins.
+
+    A run with no record predates the keeper (DESIGN §13.39) and so ran without one: False.
+    """
+    found = _KEEPER_NOTE.findall(notes or "")
+    return bool(found) and found[-1] == "on"
+
+
+def resume_keeper(stored_on: bool, wanted: KeeperDecision, *, allow_drift: bool = False) -> KeeperDecision:
+    """Pure: the keeper decision for a resumed run, which must not change regime part-way.
+
+    ``auto`` follows the stored run whatever it measures now.  An explicit ``on``/``off`` that
+    contradicts the stored run raises ``ValueError`` unless ``allow_drift`` (``--allow-env-drift``),
+    in which case the reason says so and goes into ``runs.notes``.
+    """
+    if wanted.enabled == stored_on:
+        return wanted
+    stored_txt = "on" if stored_on else "off"
+    if wanted.mode == "auto":
+        return KeeperDecision(
+            stored_on, wanted.mode, wanted.overshoot_ms,
+            f"resume: kept the run's timer_keeper={stored_txt} (auto alone would have chosen "
+            f"{'on' if wanted.enabled else 'off'}: {wanted.reason})",
+        )
+    if not allow_drift:
+        raise ValueError(
+            f"--timer-keeper {wanted.mode} contradicts the resumed run (timer_keeper={stored_txt}); mixing "
+            "keeper regimes in one run confounds its RTTs (DESIGN §13.39). Use --timer-keeper auto, or "
+            "--allow-env-drift to record the change"
+        )
+    return KeeperDecision(
+        wanted.enabled, wanted.mode, wanted.overshoot_ms,
+        f"ENV DRIFT on resume: timer_keeper {stored_txt} -> {'on' if wanted.enabled else 'off'} (--allow-env-drift)",
+    )
+
+
 def keeper_argv(cpu: int, period_us: int = KEEPER_PERIOD_US, python: str = sys.executable) -> list[str]:
     """argv of one keeper child (``python -m pqbench.timing keep``)."""
     return [python, "-m", "pqbench.timing", "keep", "--cpu", str(cpu), "--period-us", str(period_us)]
@@ -195,7 +239,8 @@ class TimerKeeper:
     """Context manager: one keeper child per CPU while active (no-op when ``enabled`` is False).
 
     The children are started through the runner (``start_new_session``) and are terminated, then
-    killed, on exit -- including on an exception -- so nothing outlives the sweep.
+    killed, on exit -- including on an exception.  If the sweep dies without exiting the context
+    (SIGKILL), each child gets SIGTERM from ``PR_SET_PDEATHSIG`` and also exits once re-parented.
     """
 
     runner: CommandRunner
@@ -255,10 +300,18 @@ def _keep(cpu: int, period_us: int) -> int:  # pragma: no cover - exercised in t
     if setaff is not None:
         setaff(0, {cpu})
     _set_timer_slack_ns(1)
+    parent = os.getppid()
+    if sys.platform.startswith("linux"):
+        # PR_SET_PDEATHSIG: SIGTERM when the sweep dies, even by SIGKILL (the child has its own session).
+        ctypes.CDLL(None, use_errno=True).prctl(1, int(signal.SIGTERM), 0, 0, 0)
     period = period_us / 1e6
     try:
+        n = 0
         while True:
             time.sleep(period)
+            n += 1
+            if n % 1000 == 0 and os.getppid() != parent:  # belt and braces: re-parented = orphaned
+                return 0
     except KeyboardInterrupt:
         return 0
 
@@ -315,17 +368,41 @@ def parse_clock_steps(lines: Iterable[str]) -> list[ClockStep]:
     return steps
 
 
+#: A ``Clock change detected`` this close to a SyncTime is the same step seen by a second witness.
+WITNESS_MERGE_S = 2.0
+
+
+def merge_witnesses(steps: Sequence[ClockStep], within_s: float = WITNESS_MERGE_S) -> list[ClockStep]:
+    """Pure: one step per ``settimeofday``.
+
+    A Lima SyncTime also makes systemd-resolved log ``Clock change detected``; counting both would
+    double every number in ``runs.notes``.  A ``clock_change`` within ``within_s`` of a ``synctime``
+    is dropped; one with no SyncTime nearby is a step by someone else and is kept.
+    """
+    sync_ts = [s.ts for s in steps if s.kind == "synctime"]
+    kept = [
+        s for s in steps
+        if s.kind == "synctime" or not any(abs(s.ts - t) <= within_s for t in sync_ts)
+    ]
+    return sorted(kept, key=lambda s: s.ts)
+
+
 @dataclass(frozen=True, slots=True)
 class ClockSnapshot:
-    """The guard's evidence at one instant.  ``None`` fields mean 'could not be read'."""
+    """The guard's evidence at one instant.  ``None`` fields mean 'could not be read'.
+
+    ``steps`` are this boot's steps after :func:`merge_witnesses`; ``synctime_total`` counts the
+    Lima ones and ``clock_change_total`` the others (a ``Clock change detected`` with no SyncTime).
+    """
 
     taken_at: float
     guest_agent: str | None  # systemctl is-active output ("active", "inactive", ...) or None
     journal_readable: bool
-    synctime_total: int | None  # SyncTime lines this boot
-    clock_change_total: int | None  # "Clock change detected" lines this boot
+    synctime_total: int | None
+    clock_change_total: int | None
     recent: tuple[ClockStep, ...] = ()  # steps within the window before taken_at
     window_s: float = CLOCK_GUARD_WINDOW_S
+    steps: tuple[ClockStep, ...] = ()
 
     @property
     def total(self) -> int | None:
@@ -335,18 +412,20 @@ class ClockSnapshot:
 
 
 def summarise_steps(steps: Sequence[ClockStep], now: float, window_s: float = CLOCK_GUARD_WINDOW_S) -> tuple[int, int, tuple[ClockStep, ...]]:
-    """Pure: (synctime_total, clock_change_total, steps in ``(now - window_s, now]``)."""
-    sync = sum(1 for s in steps if s.kind == "synctime")
-    change = sum(1 for s in steps if s.kind == "clock_change")
-    recent = tuple(s for s in steps if now - window_s < s.ts <= now + 1.0)
+    """Pure: (synctime_total, clock_change_total, steps in ``(now - window_s, now]``), after merging."""
+    merged = merge_witnesses(steps)
+    sync = sum(1 for s in merged if s.kind == "synctime")
+    change = sum(1 for s in merged if s.kind == "clock_change")
+    recent = tuple(s for s in merged if now - window_s < s.ts <= now + 1.0)
     return sync, change, recent
 
 
 def clock_guard_verdict(snap: ClockSnapshot, *, allow: bool = False) -> tuple[bool, str]:
     """Pure: may a sweep start?  Refused iff a step happened within the window and not ``allow``.
 
-    Unreadable evidence (no journal, no systemd: WSL2, a container) does not refuse -- the guard
-    can only act on what it can see, and says so in the reason that goes into ``runs.notes``.
+    Unreadable evidence (no journal, no systemd: WSL2, a container; a journal this user may not
+    read) does not refuse -- the guard can only act on what it can see, and says so in the reason
+    that goes into ``runs.notes``.
     """
     if not snap.journal_readable:
         return True, "clock guard: journal not readable, steps unknown"
@@ -384,33 +463,52 @@ def clock_note(phase: str, snap: ClockSnapshot) -> str:
 
 
 def clock_steps_between(start: ClockSnapshot, end: ClockSnapshot) -> int | None:
-    """Pure: steps that happened between two snapshots (None when either total is unknown)."""
-    if start.total is None or end.total is None:
+    """Pure: steps the end snapshot saw between the two instants (None if either was unreadable).
+
+    Counted by timestamp, not as a difference of totals, so journal rotation during a long sweep
+    (which lowers the totals) cannot hide a step.
+    """
+    if not (start.journal_readable and end.journal_readable):
         return None
-    return max(0, end.total - start.total)
+    return sum(1 for s in end.steps if start.taken_at < s.ts <= end.taken_at + 1.0)
+
+
+#: journalctl stderr hints that it ran but could not see the system journal (an unprivileged user).
+_JOURNAL_BLIND_HINTS = ("No journal files", "insufficient permissions", "not seeing messages", "Permission denied")
 
 
 def clock_snapshot(
     runner: CommandRunner, *, window_s: float = CLOCK_GUARD_WINDOW_S, now: Callable[[], float] = time.time
 ) -> ClockSnapshot:
-    """Read the guard's evidence (read-only: ``systemctl is-active`` and ``journalctl``)."""
+    """Read the guard's evidence (read-only: ``systemctl is-active`` and ``journalctl``).
+
+    Never raises: a command that times out or cannot start makes the evidence unreadable.
+    """
     taken = now()
     agent: str | None = None
-    res = runner.run(["systemctl", "is-active", GUEST_AGENT_UNIT], timeout=10)
-    out = res.stdout.strip()
-    if out and res.returncode in (0, 3, 4):  # 3 = inactive, 4 = no such unit
-        agent = "not-installed" if res.returncode == 4 or "could not be found" in res.stderr else out
-    journal = runner.run(
-        ["journalctl", "-b", "-o", "short-unix", "--no-pager", "-q",
-         "--grep", "SyncTime: system time synchronized|Clock change detected"],
-        timeout=30,
-    )
+    try:
+        res = runner.run(["systemctl", "is-active", GUEST_AGENT_UNIT], timeout=10)
+        out = res.stdout.strip()
+        if out and res.returncode in (0, 3, 4):  # 3 = inactive, 4 = no such unit
+            agent = "not-installed" if res.returncode == 4 or "could not be found" in res.stderr else out
+    except Exception as exc:  # noqa: BLE001 - the guard records 'unknown' rather than crash a preflight
+        log.warning("systemctl is-active %s failed: %s", GUEST_AGENT_UNIT, exc)
+    try:
+        journal = runner.run(
+            ["journalctl", "-b", "-o", "short-unix", "--no-pager", "-q",
+             "--grep", "SyncTime: system time synchronized|Clock change detected"],
+            timeout=30,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("journalctl failed: %s", exc)
+        return ClockSnapshot(taken, agent, False, None, None, (), window_s)
     # journalctl exits 1 when --grep matches nothing; anything else non-zero (or not found) = unreadable
-    readable = journal.returncode in (0, 1) and "No journal files" not in journal.stderr
+    readable = journal.returncode in (0, 1) and not any(h in journal.stderr for h in _JOURNAL_BLIND_HINTS)
     if not readable:
         return ClockSnapshot(taken, agent, False, None, None, (), window_s)
-    sync, change, recent = summarise_steps(parse_clock_steps(journal.stdout.splitlines()), taken, window_s)
-    return ClockSnapshot(taken, agent, True, sync, change, recent, window_s)
+    steps = merge_witnesses(parse_clock_steps(journal.stdout.splitlines()))
+    sync, change, recent = summarise_steps(steps, taken, window_s)
+    return ClockSnapshot(taken, agent, True, sync, change, recent, window_s, tuple(steps))
 
 
 # --------------------------------------------------------------------------------------------

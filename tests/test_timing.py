@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import pytest
 
+from pqbench import commands as timing_commands
 from pqbench import timing
 from pqbench.commands import FakeResponse, FakeRunner
 from pqbench.timing import clock_snapshot as real_clock_snapshot
@@ -104,7 +105,7 @@ def test_parse_clock_steps_reads_synctime_with_drift_and_clock_change() -> None:
 def test_summarise_counts_totals_and_the_window() -> None:
     steps = timing.parse_clock_steps(JOURNAL.splitlines())
     sync, change, recent = timing.summarise_steps(steps, now=1765311700.0, window_s=100.0)
-    assert (sync, change) == (2, 1)
+    assert (sync, change) == (2, 0)  # the Clock change 0.08 s after the first SyncTime is the same step
     assert [s.ts for s in recent] == [pytest.approx(1765311670.5)]
 
 
@@ -138,11 +139,13 @@ def test_guard_cannot_refuse_on_evidence_it_cannot_read() -> None:
 def test_clock_note_and_steps_between() -> None:
     start = timing.ClockSnapshot(0.0, "active", True, 1, 1, ())
     end = _snap([30.0])
+    end = timing.ClockSnapshot(end.taken_at, end.guest_agent, True, 5, 1, end.recent, steps=(
+        timing.ClockStep(-5.0, "synctime"), *end.recent, timing.ClockStep(500.0, "clock_change")))
     assert timing.clock_note("start", start) == (
         "clock_guard start: guest_agent=active journal=yes synctime_total=1 clock_change_total=1 steps_last_300s=0"
     )
     assert timing.clock_note("end", end).endswith("steps_last_300s=1 max_drift_ms=50.0")
-    assert timing.clock_steps_between(start, end) == 4
+    assert timing.clock_steps_between(start, end) == 2  # by timestamp: the step before `start` is not counted
     unreadable = _snap([], readable=False)
     assert timing.clock_steps_between(start, unreadable) is None
     assert "synctime_total=? clock_change_total=? steps_last_300s=?" in timing.clock_note("end", unreadable)
@@ -154,7 +157,8 @@ def test_clock_snapshot_reads_systemctl_and_journal() -> None:
     runner.expect(["journalctl"], FakeResponse(stdout=JOURNAL))
     snap = real_clock_snapshot(runner, window_s=100.0, now=lambda: 1765311700.0)
     assert snap.guest_agent == "active" and snap.journal_readable
-    assert (snap.synctime_total, snap.clock_change_total, len(snap.recent)) == (2, 1, 1)
+    assert (snap.synctime_total, snap.clock_change_total, len(snap.recent)) == (2, 0, 1)
+    assert len(snap.steps) == 2
 
 
 def test_clock_snapshot_without_systemd_is_unreadable_not_an_error() -> None:
@@ -171,3 +175,55 @@ def test_clock_snapshot_no_match_is_a_quiet_readable_journal() -> None:
     runner.expect(["journalctl"], FakeResponse(returncode=1, stdout=""))
     snap = real_clock_snapshot(runner, now=lambda: 5.0)
     assert snap.guest_agent == "not-installed" and snap.journal_readable and snap.total == 0
+
+
+def test_merge_keeps_a_clock_change_that_no_synctime_explains() -> None:
+    steps = [timing.ClockStep(100.0, "synctime", 5.0), timing.ClockStep(101.5, "clock_change"),
+             timing.ClockStep(400.0, "clock_change")]
+    assert [(s.ts, s.kind) for s in timing.merge_witnesses(steps)] == [(100.0, "synctime"), (400.0, "clock_change")]
+
+
+def test_steps_between_survives_journal_rotation() -> None:
+    """Totals can drop when journald vacuums; counting by timestamp still sees the new steps."""
+    start = timing.ClockSnapshot(1000.0, "active", True, 10, 0, ())
+    new = tuple(timing.ClockStep(1000.0 + 70 * k, "synctime") for k in (1, 2, 3))
+    end = timing.ClockSnapshot(2000.0, "active", True, 8, 0, (), steps=new)
+    assert timing.clock_steps_between(start, end) == 3
+
+
+def test_clock_snapshot_never_raises() -> None:
+    class _Hung:
+        def run(self, argv: object, **_k: object) -> object:
+            raise timing_commands.CommandTimeout(list(argv), 30.0, "", "")  # type: ignore[arg-type]
+
+    snap = real_clock_snapshot(_Hung(), now=lambda: 1.0)  # type: ignore[arg-type]
+    assert not snap.journal_readable and snap.guest_agent is None
+    assert timing.clock_guard_verdict(snap)[0]
+
+
+def test_an_unprivileged_journal_is_unreadable_not_quiet() -> None:
+    runner = FakeRunner()
+    runner.expect(["systemctl"], FakeResponse(stdout="active\n"))
+    runner.expect(["journalctl"], FakeResponse(returncode=1, stderr=(
+        "Hint: You are currently not seeing messages from other users and the system.\n")))
+    snap = real_clock_snapshot(runner, now=lambda: 5.0)
+    assert not snap.journal_readable
+    assert timing.clock_guard_verdict(snap)[1] == "clock guard: journal not readable, steps unknown"
+
+
+def test_stored_keeper_reads_the_last_record_and_defaults_off() -> None:
+    assert timing.stored_keeper("x\ntimer_keeper=on mode=auto idle_overshoot_median=2.5ms")
+    assert not timing.stored_keeper("timer_keeper=on mode=on\ntimer_keeper=off mode=off")
+    assert not timing.stored_keeper("smoke; tcp_metrics_policy=flush_per_trial")  # predates the keeper
+    assert not timing.stored_keeper(None)
+
+
+def test_a_resumed_run_keeps_its_keeper_regime() -> None:
+    auto_on = timing.decide_keeper("auto", 2.6)
+    kept = timing.resume_keeper(False, auto_on)
+    assert not kept.enabled and "kept the run's timer_keeper=off" in kept.reason
+    assert timing.resume_keeper(True, auto_on) is auto_on
+    with pytest.raises(ValueError, match="contradicts the resumed run"):
+        timing.resume_keeper(False, timing.decide_keeper("on", None))
+    drift = timing.resume_keeper(False, timing.decide_keeper("on", None), allow_drift=True)
+    assert drift.enabled and "ENV DRIFT on resume: timer_keeper off -> on" in drift.reason

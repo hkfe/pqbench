@@ -2244,7 +2244,11 @@ depend on it, so I7 writes it from the storage contract).
       overshoot of 20 idle 25 ms sleeps before the run and engages the keeper iff it exceeds 0.5 ms
       (bare metal and WSL2 overshoot by tens of µs, so their behaviour is unchanged); `on`/`off`
       force it. The keeper surrounds the whole executor (every block's RTT verification included)
-      and is reaped on exit. `runs.notes` records `timer_keeper=on|off mode=… idle_overshoot_median=…`
+      and is reaped on exit (children also get `PR_SET_PDEATHSIG`, so a SIGKILLed sweep leaves no
+      sleepers behind). A keeper that fails to start closes the new run as `aborted`. A **resumed run
+      keeps its regime**: `auto` follows the stored `timer_keeper=` note (a run with none predates the
+      keeper and is resumed without it), and an explicit contradicting mode is refused unless
+      `--allow-env-drift`, which records the change. `runs.notes` records `timer_keeper=on|off mode=… idle_overshoot_median=…`
       plus, when on, `period_us`, `cpus` and the overshoot re-measured with the keeper running.
       `check-env` prints a `timer lateness` WARN when auto would engage, and its netns self-test runs
       the 50 ms step under the same decision. The recovery arms are unaffected: the keeper is part of
@@ -2268,6 +2272,9 @@ depend on it, so I7 writes it from the storage contract).
       `--allow-clock-steps` is given. An unreadable journal (no systemd, WSL2) cannot refuse and says
       so. `runs.notes` gets a `clock_guard start:` and a `clock_guard end:` line (guest-agent state,
       totals, steps in the window, max drift), and a `clock_guard WARNING: N wall-clock step(s) during
-      the run` line when the totals differ. Nothing stops or reconfigures the guest agent; on
+      the run` line when steps are timestamped between the two snapshots (by timestamp, so journal
+      rotation cannot hide one). A `Clock change detected` within 2 s of a SyncTime is the same step
+      and is counted once. A journal the user may not read (journalctl's "not seeing messages" hint),
+      a timeout or a missing binary all count as unreadable. Nothing stops or reconfigures the guest agent; on
       2026-12-09 this boot had a single SyncTime, at boot. The decision logic is pure and unit-tested
       (`tests/test_timing.py`).
