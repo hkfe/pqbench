@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * pqtc.bpf.c -- the tc (clsact) programs of the ack_hold arm and the forced-drop cells
- * (docs/swarm/WAVE1-IDEATION.md Spec 1; DESIGN.md §13.39).
+ * (docs/swarm/WAVE1-IDEATION.md Spec 1; DESIGN.md §13.40).
  *
  * Three programs, one object, maps shared (loaded once with `bpftool prog loadall ... pinmaps`):
  *
  *   c_egress  -- veth-c clsact EGRESS (client -> server, in ns_client). Forced drops of a chosen
- *                ClientHello segment: ch_seg1 (the first client data segment) or ch_seg2 (the first
- *                segment that starts strictly inside the ClientHello record after seg1).
+ *                ClientHello segment: ch_seg1 (the first client data segment, at ISN+1) or ch_seg2
+ *                (the ClientHello TAIL: the segment that completes the record, when it is not also
+ *                the first one; a one-segment ClientHello has no tail and nothing is dropped).
  *   s_ingress -- veth-s clsact INGRESS (client -> server, in ns_server). Learns, per flow, the
  *                client ISN from the SYN and the ClientHello record end from the 5-byte TLS record
  *                header of the data segment at ISN+1.
@@ -276,8 +277,9 @@ int c_egress(struct __sk_buff *skb)
 	int drop = 0;
 	if (cfg->drop_target == DT_CH_SEG1 && rel == 0)
 		drop = 1;
-	else if (cfg->drop_target == DT_CH_SEG2 && f->ch_end && rel > 0 && (__s32)(p.seq - f->ch_end) < 0)
-		drop = 1;
+	else if (cfg->drop_target == DT_CH_SEG2 && f->ch_end && rel > 0 && (__s32)(p.seq - f->ch_end) < 0 &&
+		 (__s32)(p.seq + p.payload_len - f->ch_end) >= 0)
+		drop = 1; /* starts inside the record, after its head, and reaches its end: the tail */
 	if (!drop)
 		return TC_ACT_OK;
 	f->flags |= 2;
