@@ -6,10 +6,12 @@
 # WHAT IT TESTS: delay jitter at 0 % loss. netem 20 ms RTT with jitter_ms 20, i.e. +-10 ms uniform on
 # EACH direction (pqbench's jitter_ms is RTT-level; per direction = jitter_ms / 2), with the 1 gbit
 # reorder guard so jitter never reorders. With no loss, every retransmission is spurious.
-# PREDICTION: rto_low shows spurious retransmissions / D-SACKs (its RTO is ~RTT + 8 ms, inside the
-#   jitter range); tlp_floor_c shows none (its RTO is the base RTO, and the low floor only covers the
-#   ClientHello window, where a spurious probe needs a > 2*SRTT + 8 ms delay of the single hello
-#   segment's ACK). This is the safety advantage the existing grid cannot reveal.
+# PREDICTION: spurious retransmissions / D-SACKs, if any, rank rto_low >= tlp_floor_c >= base.
+#   rto_low carries the low floor for the whole handshake: its RTO is ~m + max(2m, 8 ms) (~60 ms at
+#   20 ms, RESULTS-ARMS §1.4) and every single-packet probe is armed at 2*SRTT + 8 ms. tlp_floor_c
+#   has the base RTO throughout and the 2*SRTT + 8 ms probe only while the ClientHello is in flight,
+#   so a spurious event needs the hello's ACK delayed past ~2*SRTT + 8 ms in that one window. This is
+#   the safety contrast the existing grid cannot reveal.
 # FAILURE: tlp_floor_c spurious retransmissions (client_tcpi_total_retrans > 0) or D-SACKs above base
 #   (one-sided exact test). Reported for every arm.
 # SIZE: 1 profile x 1 kex x 4 arms x 110 repetitions (10 warm-up) = 440 trials, 400 measured.
