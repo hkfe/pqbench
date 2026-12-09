@@ -88,6 +88,32 @@ class RecoveryArm(enum.StrEnum):
 
     BASE = "base"
     RTO_LOW = "rto_low"
+    #: the CLIENT lowers TCP_RTO_MIN_US after connect() (the RTO estimator already latched the
+    #: default from the SYN sample) and restores it on the first server bytes, so only the tail loss
+    #: probe sees the low floor (DESIGN.md §13.39)
+    TLP_FLOOR_C = "tlp_floor_c"
+    #: ``TLP_FLOOR_C`` plus the same late floor on the server until the client's Finished is read
+    TLP_FLOOR_CS = "tlp_floor_cs"
+
+    @property
+    def lowers_rto_floor(self) -> bool:
+        """Whether this arm lowers ``TCP_RTO_MIN_US`` before the SYN (mirrors ``RecoveryArm::lowers_rto_floor``)."""
+        return self is RecoveryArm.RTO_LOW
+
+    @property
+    def late_floor_client(self) -> bool:
+        """Whether the client installs the late, flight-scoped floor (mirrors ``RecoveryArm::late_floor_client``)."""
+        return self in (RecoveryArm.TLP_FLOOR_C, RecoveryArm.TLP_FLOOR_CS)
+
+    @property
+    def late_floor_server(self) -> bool:
+        """Whether the server installs the late floor too (mirrors ``RecoveryArm::late_floor_server``)."""
+        return self is RecoveryArm.TLP_FLOOR_CS
+
+    @property
+    def needs_rto_min_us(self) -> bool:
+        """Whether the arm needs the kernel's ``TCP_RTO_MIN_US`` socket option (Linux >= 6.15)."""
+        return self.lowers_rto_floor or self.late_floor_client
 
 
 #: What each arm does, for ``pqbench sweep`` output and the analysis legends.
@@ -95,6 +121,8 @@ RECOVERY_ARM_DESCRIPTIONS: Final[Mapping[RecoveryArm, str]] = MappingProxyType(
     {
         RecoveryArm.BASE: "control: the kernel's TCP_RTO_MIN (200 ms) is left in place",
         RecoveryArm.RTO_LOW: "TCP_RTO_MIN_US lowered on both sockets for the handshake only",
+        RecoveryArm.TLP_FLOOR_C: "client TCP_RTO_MIN_US lowered after connect(), restored on the first server bytes",
+        RecoveryArm.TLP_FLOOR_CS: "tlp_floor_c + server TCP_RTO_MIN_US lowered until the client's Finished",
     }
 )
 

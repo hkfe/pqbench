@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS trials (
   kex_group TEXT NOT NULL,                    -- CONFIG name: classical|hybrid|pq_only (spec column; see decisions)
   kex_group_name TEXT, kex_codepoint INTEGER, -- + negotiated IANA name / codepoint
   cert_profile TEXT NOT NULL, chain_depth INTEGER NOT NULL,
-  recovery_arm TEXT NOT NULL DEFAULT 'base' CHECK (recovery_arm IN ('base','rto_low')),  -- + schema v3: comparative recovery arm
+  recovery_arm TEXT NOT NULL DEFAULT 'base' CHECK (recovery_arm IN ('base','rto_low','tlp_floor_c','tlp_floor_cs')),  -- + schema v3: comparative recovery arm; v5: the tlp_floor arms
   repetition_index INTEGER NOT NULL, is_warmup INTEGER NOT NULL CHECK (is_warmup IN (0,1)),
   tcp_connect_ns INTEGER, handshake_ns INTEGER, total_ns INTEGER,          -- client-side
   server_handshake_ns INTEGER, server_total_ns INTEGER,                     -- +
@@ -93,6 +93,24 @@ CREATE TABLE IF NOT EXISTS trials (
   sf_segments INTEGER, sf_lost_segments TEXT, sf_lost_count INTEGER, sf_head_lost INTEGER, sf_tail_lost INTEGER,
   sf_recovery_mode TEXT CHECK (sf_recovery_mode IN ('fast','tlp','rto','unknown')), sf_recovery_delay_us INTEGER,
   syn_retransmits INTEGER, synack_retransmits INTEGER, syn_phase_loss INTEGER, syn_rtt_us INTEGER,
+  -- + schema v5: the TLP-only floor's audit trail (DESIGN.md §13.39), NULL on every process that
+  -- installed no late floor (both peers off the tlp_floor arms; the server on tlp_floor_c).
+  -- *_rto_min_restored_us: TCP_RTO_MIN_US read back AFTER the restore (= the kernel default when it
+  -- worked; also filled on rto_low, whose restore is at handshake end).  *_floor_restore_trigger:
+  -- first_server_bytes (client) | client_flight (server) | handshake_end (fallback).
+  -- client_floor_window_ns: restore time minus the client's first write, i.e. how long the low
+  -- floor covered the ClientHello flight.  client_tcpi_rto_at_set_us / _at_restore_us /
+  -- client_tcpi_rttvar_at_restore_us: tcpi_rto/tcpi_rttvar right after the floor was installed and
+  -- right before it was restored -- the decoupling signature (near base on tlp_floor_c, RTT + ~8 ms
+  -- on rto_low).  server_tcpi_unacked_at_restore must be 0 (server flight fully ACKed).
+  -- client_sysctls / server_sysctls: the per-namespace sysctl OVERRIDES the sweep applied for the
+  -- block (e.g. the early_retrans=0 ablation), as the JSON object READ BACK from the namespace;
+  -- NULL when the sweep set none.  APPENDED after the v4 columns, like them.
+  client_rto_min_restored_us INTEGER, server_rto_min_restored_us INTEGER,
+  client_floor_restore_trigger TEXT, server_floor_restore_trigger TEXT, client_floor_window_ns INTEGER,
+  client_tcpi_rto_at_set_us INTEGER, client_tcpi_rto_at_restore_us INTEGER, client_tcpi_rttvar_at_restore_us INTEGER,
+  server_tcpi_rto_at_restore_us INTEGER, server_tcpi_unacked_at_restore INTEGER,
+  client_sysctls TEXT, server_sysctls TEXT,
   UNIQUE (run_id, profile_id, kex_group, cert_profile, chain_depth, recovery_arm, repetition_index)  -- recovery_arm since schema v3
 );
 CREATE INDEX IF NOT EXISTS idx_trials_condition ON trials (run_id, profile_id, kex_group, cert_profile, recovery_arm);

@@ -1906,6 +1906,17 @@ def print_plan_summary(inv: SweepInvocation, config: SweepConfig, availability: 
     )
     _out(f"kex: {', '.join(availability.kex)}; certs: {', '.join(availability.certs)}; config {inv.config_path}")
     _out(f"recovery arms: {', '.join(arms)} (rto_low floor: --rto-min-us {config.rto_min_us})")
+    if any(a.late_floor_client for a in config.recovery_arms):
+        _out(
+            f"tlp floor: --rto-min-us {config.rto_min_us} installed after connect() and restored on the first "
+            f"server bytes on the tlp_floor arms (DESIGN §13.39)"
+        )
+    for side, overrides in (("client", config.client_sysctls), ("server", config.server_sysctls)):
+        if overrides:
+            _out(
+                f"{side} namespace sysctl overrides (every block, read back, stored per trial): "
+                + ", ".join(f"{k}={v}" for k, v in overrides)
+            )
     if config.client_hello_extra_bytes:
         _out(f"client hello: browser-size, +{config.client_hello_extra_bytes} B ALPN filler on every kex (DESIGN §13.33)")
     if config.client_fallback_x25519:

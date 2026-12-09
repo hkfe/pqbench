@@ -735,6 +735,21 @@ class FakeNamespaces:
         assert self.active, "flush outside the namespace context"
         self.flush_calls += 1
 
+    #: every sysctl override the executor applied: (namespace, settings)
+    sysctl_calls: list[tuple[str, tuple[tuple[str, str], ...]]] = dataclasses.field(default_factory=list)
+    #: when set, what the namespace READS BACK instead of the written value (a sysctl that did not take)
+    sysctl_readback: dict[str, str] | None = None
+
+    def apply_sysctl_overrides(self, ns: str, settings: Sequence[tuple[str, str]]) -> dict[str, str]:
+        assert self.active, "sysctl override outside the namespace context"
+        self.sysctl_calls.append((ns, tuple(settings)))
+        values = dict(settings) if self.sysctl_readback is None else dict(self.sysctl_readback)
+        if values != dict(settings):
+            from pqbench.netns import NetnsError
+
+            raise NetnsError(f"sysctl override did not take: {values}")
+        return values
+
 
 @dataclass
 class FakeNetem:

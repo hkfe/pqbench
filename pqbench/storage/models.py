@@ -224,7 +224,8 @@ class Trial:
     )
     _JSON_FIELDS: ClassVar[frozenset[str]] = frozenset({"capture_issues", "offered_groups"})
     _STR_FIELDS: ClassVar[frozenset[str]] = frozenset(
-        {"profile_id", "kex_group", "cert_profile", "recovery_arm", "pcap_path"}
+        {"profile_id", "kex_group", "cert_profile", "recovery_arm", "pcap_path",
+         "client_floor_restore_trigger", "server_floor_restore_trigger", "client_sysctls", "server_sysctls"}
     )
 
     trial_id: int | None = None
@@ -349,6 +350,20 @@ class Trial:
     synack_retransmits: int | None = None
     syn_phase_loss: bool | None = None
     syn_rtt_us: int | None = None
+    # schema v5: the TLP-only floor (DESIGN.md §13.39); NULL where no late floor was installed
+    client_rto_min_restored_us: int | None = None
+    server_rto_min_restored_us: int | None = None
+    client_floor_restore_trigger: str | None = None
+    server_floor_restore_trigger: str | None = None
+    client_floor_window_ns: int | None = None
+    client_tcpi_rto_at_set_us: int | None = None
+    client_tcpi_rto_at_restore_us: int | None = None
+    client_tcpi_rttvar_at_restore_us: int | None = None
+    server_tcpi_rto_at_restore_us: int | None = None
+    server_tcpi_unacked_at_restore: int | None = None
+    #: per-namespace sysctl overrides read back for the block (JSON object text); NULL = none set
+    client_sysctls: str | None = None
+    server_sysctls: str | None = None
 
     def __post_init__(self) -> None:
         _coerce_fields(self, bool_fields=self._BOOL_FIELDS, json_fields=self._JSON_FIELDS,
