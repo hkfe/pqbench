@@ -1390,7 +1390,7 @@ def build_trial(
 
 
 def _ack_hold_columns(config: TrialConfig, server: Any, tc: TcTrialStats | None) -> dict[str, Any]:
-    """The schema-v5 ack_hold / forced-drop columns (DESIGN.md §13.40)."""
+    """The schema-v6 ack_hold / forced-drop columns (DESIGN.md §13.40)."""
     delack = (server.recovery.get("delack") if server is not None else None) or None
     return {
         "drop_target": config.profile.drop_target.value,

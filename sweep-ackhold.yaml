@@ -88,7 +88,7 @@
 # still > 0.95 per RTT, but H2 (5.5 % -> 3.5 %) drops to ~0.6 at this n and is reported as
 # exploratory.
 #
-# A NEW DATABASE IS REQUIRED (schema v5).  Use e.g. --db results-ackhold.db.  `make bpf` first.
+# A NEW DATABASE IS REQUIRED (schema v6).  Use e.g. --db results-ackhold.db.  `make bpf` first.
 
 recovery_arms: [base, ack_hold, delack_srv, rto_low]
 rto_min_us: 8000

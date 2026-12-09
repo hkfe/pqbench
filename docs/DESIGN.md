@@ -2387,10 +2387,11 @@ depend on it, so I7 writes it from the storage contract).
       arrives before the delayed-ACK timer, so `delack_srv` and `ack_hold` differ only when the tail
       is lost. pqbench-core treats `ack_hold` as a tag (both peers take the control's socket path)
       and `delack_srv` as a server-only socket option.
-    * **Schema v5** widens the `recovery_arm` CHECK and appends the columns above. SQLite cannot alter
-      a CHECK, so `MIGRATIONS[4]` rebuilds `trials` from its live definition (rows copied with their
+    * **Schema v6** widens the `recovery_arm` CHECK (old text: v5's, with the `tlp_floor_*` arms;
+      new text: all six arms) and appends the columns above after the v5 ones. SQLite cannot alter
+      a CHECK, so `MIGRATIONS[5]` rebuilds `trials` from its live definition (rows copied with their
       ids, indexes recreated, `foreign_key_check` before the stamp), in the same transaction as the
-      `ALTER TABLE`s. The mechanism mirrors PR #3's so the merge is mechanical.
+      `ALTER TABLE`s; a v4 file runs both rebuilds in one `migrate()` (tested).
     * **Not done:** the client-mirror program (Spec 1's 2x2 cell) and the safety cells that need
       features this branch does not add (per-direction rate, double loss). Per-namespace sysctls now
       exist on main (§13.39) and can be combined with these arms in a later config.
