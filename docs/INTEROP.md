@@ -1,7 +1,7 @@
 # Interop and safety matrix for client- and server-side interventions
 
 **Status:** evidence snapshot of 2026-12-09 (one run, Lima VM, loopback). It is **not a dataset**:
-nothing here enters a results database. Tooling: `scripts/interop/`; decision: DESIGN.md §13.40;
+nothing here enters a results database. Tooling: `scripts/interop/`; decision: DESIGN.md §13.43;
 raw rows: `docs/interop/run-2026-12-09/`.
 
 The sweeps only ever pair pqbench-core with itself, so they cannot say whether an intervention
@@ -21,17 +21,27 @@ each its own TCP segment; PR #3) and, as far as TLS can see it, the `ack_hold` s
    the control. A junk record afterwards drew the same
    19-byte encrypted alert as the control, so the record layer was still alive and waiting for
    the client Finished.
-2. **Complete handshakes with the actual `tail_guard` client agree** (`e2e`, PR #3 build at
-   24402c2): `base`, `guard_ccs` and `guard_ccs_x2` finished 10/10 against every TLS 1.3 server.
+2. **Complete 1-RTT handshakes with the actual `tail_guard` client agree** (`e2e`, PR #3 build
+   at 24402c2): `guard_ccs` and `guard_ccs_x2` completed wherever `base` completed (10/10 each),
+   and failed the same way wherever `base` failed. `base` itself did not complete everywhere:
+   `openssl-x25519` and `gnutls` gave 0/10 on both hybrid hellos (`kex_mismatch`: they picked
+   X25519, which pqbench-core refuses to measure), nginx http gave 0/10 on the filler hello (its
+   ALPN check), and the TLS 1.2-only servers refused every TLS 1.3-only hello.
    The server's own verdict agrees where it is observable: Go and GnuTLS logged success and
    rustls reported success. OpenSSL and nginx log nothing on success, so their evidence is
    weaker. After the handshake they sent the same bytes on every arm. For `openssl s_server` those
    bytes are 182 B = two NewSessionTickets (158 B) plus a close_notify (24 B): with
    `-num_tickets 0` the count drops to 24 B on both `base` and `tail_guard`. OpenSSL sends
-   tickets only after it has processed the client Finished. nginx's 158/207 B are consistent
-   with the same tickets, but this was not checked separately.
-   Every failure cell (TLS 1.2-only servers, GnuTLS's missing ML-KEM, nginx http's ALPN check)
-   failed the same way on all three arms.
+   tickets only after it has processed the client Finished. For nginx, a separate check with
+   `openssl s_client -msg` against the same two configurations (`ssl_session_tickets off`, and
+   also with `ssl_session_cache off`) counted **two NewSessionTicket messages** on every
+   connection, for both groups: OpenSSL still issues TLS 1.3 tickets when nginx turns stateless
+   tickets off. To `s_client` each ticket was a 57-byte message (an 83 B record); `s_server`'s
+   two tickets to pqbench-core took 158 B (79 B records), and nginx sent pqbench-core the same
+   158 B (http) and 158 + 25 + 24 = 207 B (stream: the tickets, the `ok\n` response record and a
+   close_notify). That arithmetic fits two tickets from the same OpenSSL library, but the bytes
+   nginx sent pqbench-core were not decoded, so it is strong but still indirect evidence.
+   **No e2e handshake went through a HelloRetryRequest** (see "What the e2e run does not cover").
 3. **rustls aborts the handshake on a third CCS** (`IllegalMiddleboxChangeCipherSpec`: rustls
    0.23.45 allows `allowed_middlebox_ccs = 2` per handshake, `common_state.rs`). So
    `guard_ccs_x2` is safe against rustls **only because** PR #3 suppresses rustls's own
@@ -143,8 +153,15 @@ the probe watches for 1 s. Custom plans run with `probe.py run --plan 'H[0:1448]
   counts as equal to the control. Without this rule, an early CCS that kills a TLS 1.2 handshake
   would match the junk control, which dies with the same alert for a different reason.
 * **The probe never completes a handshake.** It holds no key-share secrets, so "progressed" means
-  "sent a ServerHello/HRR and then behaved like the control". The `e2e` table closes that gap with
-  real completed handshakes. No application data is exchanged in either.
+  "sent a ServerHello/HRR and then behaved like the control". The `e2e` table closes that gap
+  **for 1-RTT handshakes only** (next section). No application data is exchanged in either.
+* **Every server record is counted in the compared outcome.** The outcome string ends in
+  `recs hs:N ccs:N alert:N enc:N`, the count of every record the server sent, by content type.
+  Without it, a pre-flight case (which has no mark) could hide a server that answered the
+  stimulus with an extra encrypted record (an encrypted alert) and kept the socket open past the
+  1 s window. Lengths are not compared (encrypted lengths wobble with the ECDSA signature).
+  The snapshot rows predate the field; `report` derives it from their stored records, and
+  re-rendering the snapshot with it changed no cell's verdict.
 * **Encrypted alerts are reported by length only.** `enc[19]` is the size of a TLS 1.3 alert
   record; its contents cannot be read without the keys.
 * **What the matrix does not cover:** middleboxes, other kernels/OSes, BoringSSL/Chrome, NSS,
@@ -291,7 +308,7 @@ TLS 1.2 `ccs_*_junk` cells showed as `=`. (3) A first attempt at the final run s
 one-shot rustls server failed to start once with no output. The rustls server is now restarted
 up to twice, with its output logged, and the rerun below needed no restart.
 
-## Results 2: complete handshakes with the tail_guard client (`matrix.py e2e --reps 10`)
+## Results 2: complete 1-RTT handshakes with the tail_guard client (`matrix.py e2e --reps 10`)
 
 Client: pqbench-core built from PR #3 (`engine/tail-guard-arm` at 24402c2; the PR tip 1124281
 changes only comments in `pqbench-core/src`), `--recovery-arm base|tail_guard
@@ -321,7 +338,8 @@ Cell = client handshakes completed / attempts.
   `kex_mismatch` rows). The OpenSSL servers and nginx log nothing on success. Their evidence is
   the post-handshake bytes (`ph` in `e2e.md`), identical on every arm: 182 B from `s_server`,
   which the `-num_tickets 0` control identifies as two NewSessionTickets plus a close_notify, and
-  158 B (http) / 207 B (stream) from nginx, consistent with tickets but not separately verified.
+  158 B (http) / 207 B (stream) from nginx, which an `s_client -msg` check shows sending two
+  NewSessionTickets despite `ssl_session_tickets off` (bottom line 2).
 * **Every failure is arm-independent.** `kex_mismatch` = the server picked X25519 from the
   fallback key share (GnuTLS has no ML-KEM; `openssl-x25519` by design), and pqbench-core rejects a
   group it was not asked to measure. The TLS handshake itself completed: GnuTLS logged success and
@@ -331,12 +349,30 @@ Cell = client handshakes completed / attempts.
   EPIPE because the server had already sent its alert and closed. It is the same refusal, seen one
   syscall earlier.
 
+### What the e2e run does not cover: HelloRetryRequest
+
+pqbench-core aborts the handshake on a HelloRetryRequest by design (the sweeps measure one group
+per trial), and every e2e hello carries an x25519 key share, so `openssl-x25519` picked X25519
+directly. **No complete handshake through an HRR was run with the guard.** The probe covers the
+HRR path only up to the HRR: with the `openssl_hrr` hello, one or two CCS before the HRR gave the
+control's reaction on every TLS 1.3 server, but the probe never sends a second ClientHello.
+Beyond the HRR the evidence is only the servers' CCS limits:
+
+* rustls allows **two CCS per handshake in total**, and the HRR does not reset the count. With
+  `guard_ccs_x2`, the two guard records use up the limit before the HRR, so **any** CCS after the
+  second ClientHello (re-sending the guard, or a compatibility CCS) is the fatal third one. The
+  probe's `ccs_x2_and_after_flight` row on the HRR hello (two CCS, then one after the HRR) shows
+  rustls aborting on exactly that, 5/5. `guard_ccs` (one before the HRR) leaves room for one more.
+* So `guard_ccs_x2` is safe through an HRR only if the client sends **no** CCS after the second
+  ClientHello. PR #3's client never reaches that point (it aborts on the HRR); a deployable client
+  must be built and tested for it.
+
 ## What this means for each intervention
 
 | intervention | verdict from this matrix |
 |---|---|
-| `tail_guard` / `guard_ccs` (TLS 1.3-only client, compat CCS suppressed) | **No interop failure found** against OpenSSL 3.5.5, nginx 1.28.3, Go 1.26.8, GnuTLS 3.8.12 or rustls 0.23.45, in the probe or in complete handshakes. Deployability restriction: **do not send it from a client that offers TLS 1.2** (finding 4). |
-| `tail_guard` / `guard_ccs_x2` | Same as above, **provided the client's own compatibility CCS stays suppressed**. Otherwise a rustls server sees 3 CCS and aborts (finding 3). |
+| `tail_guard` / `guard_ccs` (TLS 1.3-only client, compat CCS suppressed) | **No interop failure found** against OpenSSL 3.5.5, nginx 1.28.3, Go 1.26.8, GnuTLS 3.8.12 or rustls 0.23.45, in the probe or in complete **1-RTT** handshakes. No complete handshake through an HRR was run (one CCS before the HRR leaves rustls room for one more). Deployability restriction: **do not send it from a client that offers TLS 1.2** (finding 4). |
+| `tail_guard` / `guard_ccs_x2` | Same as above, **provided the client's own compatibility CCS stays suppressed**. Otherwise a rustls server sees 3 CCS and aborts (finding 3). **Through an HRR, safe against rustls only if the client sends no CCS at all after the second ClientHello** (untested end to end; see the HRR section). |
 | a guard that keeps the compat CCS (`ccs_early_and_after_flight`) | 2 CCS per handshake: accepted by every TLS 1.3 stack tested. TLS 1.2 restriction as above. |
 | `ack_hold` (server) | Changes no TLS bytes, so no TLS-level interop risk; **this matrix gives no evidence about its real risk** (client TCP stacks, middleboxes). |
 | buggy servers of the `onerecord` class | An early CCS breaks them. No tested real stack behaves like this. A deployment would need field data (e.g. a canary) to bound how common such servers are. |
@@ -368,11 +404,15 @@ python3 scripts/interop/probe.py run --port 44303 --hello ~/interop-work/hellos/
         --plan 'H[0:1448],sleep:0.1,H[1448:]+CCS,flight,mark,CCS'
 ```
 
-The snapshot in `docs/interop/run-2026-12-09/`: `matrix.md` (full outcome strings per cell),
+The snapshot in `docs/interop/run-2026-12-09/`: `matrix.md` (full outcome strings per cell,
+re-rendered with the record counts; the verdicts are unchanged),
 `results.jsonl.gz` (every probe: records with timestamps, alerts, writes, wire segments, server
 log excerpt), `e2e.md` / `e2e.jsonl.gz`, `hellos.json`, `versions.txt`. The probe run used
 branch commit 65be20f and the e2e run 6079702 (they differ only in the rustls-server restart).
-`versions.txt` was written earlier, at 53d94e9, by `SKIP_APT=1 setup.sh`. Nothing was installed
-or upgraded in between.
+`versions.txt` was written earlier, at 53d94e9, by `SKIP_APT=1 setup.sh`, so its `repo:` line is
+**not** the commit of either run. Nothing was installed or upgraded in between. These e2e rows
+predate per-row provenance: from this PR on, every e2e row carries the client binary (path,
+sha256, version, git commit of its repository), the harness commit and each server's binary and
+version, and each run writes `provenance.json`.
 To re-derive the tables: `gunzip -k results.jsonl.gz && python3 scripts/interop/matrix.py report
 --out docs/interop/run-2026-12-09`.

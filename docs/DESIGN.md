@@ -2335,9 +2335,11 @@ depend on it, so I7 writes it from the storage contract).
       `TCPLossProbes` and `tcpi_snd_ssthresh` are not recorded (`tcpi_total_retrans` includes TLP
       retransmissions, so a spurious probe still shows).
 
-40. **Deployability of a client- or server-side intervention is judged by an out-of-band interop
-    matrix, not by the sweep (`scripts/interop/`, `docs/INTEROP.md`).** (Numbered 40 because the
-    tail_guard PR takes 39; renumber whichever lands second.) The sweep only ever pairs
+43. **Deployability of a client- or server-side intervention is judged by an out-of-band interop
+    matrix, not by the sweep (`scripts/interop/`, `docs/INTEROP.md`).** (Numbered 43: §13.39 is
+    the merged TLP-only floor, which leaves 40 and 41 to the tail_guard (#3) and timing-fidelity
+    (#5) PRs, and 42 to the ack_hold PR (#7), which also claimed 40. 40-42 may stay empty if those
+    PRs settle on other numbers.) The sweep only ever pairs
     pqbench-core with itself, so it cannot say whether an extra record (tail_guard's early CCS) or
     a changed segmentation breaks *other* TLS stacks. Two instruments:
     * **Probe (`probe.py`, `matrix.py run`).** Replays a ClientHello **captured from the real
@@ -2348,7 +2350,9 @@ depend on it, so I7 writes it from the storage contract).
       compared with a control on the same (server, hello): `plain` for stimuli before the server's
       flight, `junk_after_flight` for the liveness probes. A cell is `same` only if every
       repetition of both the case and its control produced one identical outcome string
-      (progress, plaintext alerts, record types/lengths after the mark, open/FIN/RST); timings and
+      (progress, plaintext alerts, record types/lengths after the mark, open/FIN/RST, and the
+      count of every server record by content type, so that a pre-flight case, which has no
+      mark, cannot hide an extra encrypted record from a server that kept the socket open); timings and
       the raw record list are kept per row but not compared. A probe whose later writes were never
       sent (the server had already closed) is marked "cut short" and never matches. A cell whose
       control already failed is `control-fails`, which is not a verdict.
@@ -2359,7 +2363,10 @@ depend on it, so I7 writes it from the storage contract).
       rustls's JSON, Go's and GnuTLS's logs. OpenSSL and nginx log nothing on success; for them
       the evidence is weaker and indirect -- the bytes read after the handshake, which an
       experiment (`-num_tickets 0` vs 2) identified as OpenSSL's two NewSessionTickets (sent only
-      after it processed the client Finished) plus a close_notify.
+      after it processed the client Finished) plus a close_notify. Each e2e row records the
+      client binary (path, sha256, version, the git commit of its repository), the harness commit
+      and each server's binary and version, because `versions.txt` from `setup.sh` may predate
+      the run.
     Precision rules:
     * **Segmentation is enforced on the client and verified on the wire.** TCP_NODELAY + exactly
       one `send(MSG_EOR)` call per planned write (a short send is recorded as an error, never
@@ -2373,8 +2380,16 @@ depend on it, so I7 writes it from the storage contract).
       bug classes, not implementations. They answer a fake ServerHello. Their rows show which
       *bug class* an intervention would trip, not that any deployed server has the bug.
     * **The probe never completes a handshake** (it has no key-share secrets). The e2e run is the
-      completion evidence. No application data is exchanged and nothing later than the server's
-      first post-handshake records (tickets, close_notify) is observed.
+      completion evidence, **for 1-RTT handshakes only**. pqbench-core aborts on a
+      HelloRetryRequest by design, and every e2e hello carries an x25519 key share, so no e2e
+      handshake went through an HRR. Through an HRR the probe shows only the server's reaction up
+      to the HRR (it never sends a second ClientHello). A guard is therefore cleared through an HRR
+      only by counting: rustls allows two CCS per handshake in total, so `guard_ccs_x2` (two before
+      the HRR) is safe there only if the client sends **no** CCS after the second ClientHello
+      (re-sending the guard, or a compatibility CCS before the second hello, makes three, and the
+      probe's `ccs_x2_and_after_flight` row on the HRR hello shows rustls aborting on exactly
+      that). No application data is exchanged and nothing later than the server's first
+      post-handshake records (tickets, close_notify) is observed.
     * **Not a dataset.** Runs write to a work directory outside the repository and never touch a
       results database. A run that is cited as evidence is snapshotted (gzipped rows, rendered
       tables, exact versions) under `docs/interop/run-<date>/`, and `docs/INTEROP.md` records the
