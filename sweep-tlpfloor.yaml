@@ -1,0 +1,133 @@
+# sweep-tlpfloor.yaml — PRE-REGISTERED: the TLP-ONLY FLOOR arms (DESIGN §13.39; Spec 2 of
+# docs/swarm/WAVE1-IDEATION.md). Main grid. Companion files (same design, separate runs, separate DBs):
+#   sweep-tlpfloor-ablation.yaml        TLP disabled in the client netns (tcp_early_retrans=0)
+#   sweep-tlpfloor-safety-jitter.yaml   20 ms +- 10 ms per direction, 0 % loss
+#   sweep-tlpfloor-safety-nodsack.yaml  server tcp_dsack=0, 2 % GE loss
+#
+# DO NOT RUN THIS BY HAND. The orchestrator schedules sweeps; this file only fixes the design, the
+# hypotheses and the failure criteria BEFORE any trial of it exists.
+#
+# THE CLAIM UNDER TEST: Linux reads the per-socket floor TCP_RTO_MIN_US in two places at two moments.
+#   RTO  net/ipv4/tcp_input.c:tcp_rtt_estimator seeds rttvar = max(mdev, rto_min) on the FIRST RTT
+#        sample (the SYN exchange) and afterwards only decays it 1/4 per RTT window; tcp_set_rto /
+#        __tcp_set_rto give RTO = srtt/8 + rttvar. A floor lowered AFTER connect() leaves tcpi_rto at
+#        its base value for the ClientHello round trip.
+#   TLP  net/ipv4/tcp_output.c:tcp_schedule_loss_probe recomputes, every time it arms the probe,
+#        2*SRTT + tcp_rto_min_us(sk) when packets_out == 1 (2*SRTT + 2 ms otherwise), min'd with the RTO.
+#        It reads the floor LIVE (upstream 1c2709cfff1d, v6.7; verified at tag v7.0, the VM runs
+#        7.0.0-38-generic).
+# So tlp_floor_c (client floor 8 ms set after connect(), restored on the first server bytes) should
+# move ONLY the probe: when a partial ACK leaves one ClientHello segment outstanding (hybrid tail
+# loss), or when the single classical hello segment is lost, the probe fires at ~2*SRTT + 8 ms instead
+# of min(2*SRTT + 200 ms, RTO), while tcpi_rto stays at base. rto_low (pre-SYN floor, both sockets)
+# moves both. The pair decomposes rto_low's gain into its PTO and its RTO channel.
+#
+# ARMS, interleaved inside every netem block (base MUST come first; it is the unchanged code path):
+#   base          control: no setsockopt (one read-only getsockopt), kernel floor 200 ms
+#   rto_low       the worked example: 8 ms floor on both sockets BEFORE the SYN exchange
+#   tlp_floor_c   client 8 ms floor after connect(), restored on the first read of server bytes
+#   tlp_floor_cs  tlp_floor_c + server 8 ms floor on the accepted socket, restored when the client's
+#                 Finished is read (server_tcpi_unacked_at_restore records that the flight was ACKed)
+#
+# HYPOTHESES (pre-registered; "excess" = handshake_ns minus the cell's 0 %-loss median, same kex+RTT+arm;
+# "timer band" = 2*RTT + 150 ms < excess < 900 ms; "lossy" = 2 % and 5 % cells; hybrid = Osprey):
+#   H1 PRIMARY. Pooled lossy hybrid: P(timer band) is LOWER under tlp_floor_c than base. One-sided
+#      bootstrap (10k resamples) on the difference in proportions, alpha 0.05. Predicted ~5.2-5.5 %
+#      (base, real.db) -> ~1.5-2 %.
+#   H2 CO-PRIMARY (the decoupling signature, the novelty claim). client_tcpi_rto_at_restore_us under
+#      tlp_floor_c is within +-15 % of base's tcpi_rto at the same point (base has no restore, so the
+#      comparator is base's client_tcpi_rto_us at handshake end; no new client RTT sample arrives
+#      between the first server bytes and handshake end, so the two points carry the same RTO);
+#      pre-registered values ~204-225 / ~252 / ~304-331 / ~604 ms at
+#      20 / 50 / 100 / 200 ms (HZ=250 quantised). TOST, +-15 %. And rto_low's client_tcpi_rto_us is
+#      ~RTT + 8-12 ms, one-sided test rto_low < tlp_floor_c.
+#   H3 SHAPE (corrected): the drop in conditional ClientHello-tail_only excess (base minus tlp_floor_c)
+#      is ~172 / ~142 / ~92 / ~192 ms at 20 / 50 / 100 / 200 ms -- U-shaped with its minimum at
+#      100 ms, because base's re-armed timer is min(2*SRTT + 200 ms, RTT + max(2*RTT, 200 ms)).
+#      Underpowered per RTT (~6 tail_only events per arm per RTT): tested as a pooled regression of the
+#      drop on RTT category. Uses the first-flight attribution (schema v4, merged in PR #2):
+#      "tail_only" = ch_tail_lost = 1 AND ch_head_lost = 0 on the client's first flight.
+#   H4 At 200 ms the tlp_floor_c excess is equivalent to rto_low's (TOST +-15 ms; at 200 ms base's
+#      re-armed TLP already wins over the RTO, so the RTO channel adds nothing there). At 20 ms
+#      tlp_floor_c keeps >= 50 % of rto_low's excess reduction.
+#   Secondary (descriptive): tlp_floor_cs minus tlp_floor_c (the server-flight share of the effect).
+#
+# FAILURE CRITERIA (pre-registered; these matter more than H1-H4):
+#   (a) DECOUPLING REFUTED: median client_tcpi_rto_at_restore_us under tlp_floor_c below 60 % of the
+#       base value at any RTT -> it is just a late rto_low, the claimed asymmetry does not exist.
+#   (b) the conditional tail_only ClientHello excess at 20 ms falls by less than 80 ms vs base.
+#   (c) ABLATION (sweep-tlpfloor-ablation.yaml): with TLP disabled in the client namespace,
+#       tlp_floor_c keeps > 50 % of its main-file gain at the same cell (hybrid, 20 ms, 5 % GE) ->
+#       the gain is RTO decay, not TLP (and RTO decay is taken ground).
+#   (d) the H3 shape is inverted (the 100 ms saving is the largest of the four).
+#   SAFETY refuted if the 0 %-loss cells show, on tlp_floor_c or tlp_floor_cs: any retransmission
+#       (client_/server_tcpi_total_retrans > 0) or D-SACK (tcpi_dsack_dups > 0) above base (one-sided
+#       exact test), or a median handshake_ns shift > 1 ms vs base.
+#
+# KILL SWITCH (read FIRST, before any outcome): on every tlp_floor_* row client_rto_min_us = 8000,
+#   client_rto_min_restored_us = 200000, client_floor_restore_trigger = 'first_server_bytes' on
+#   successful trials, client_floor_window_ns > 0, recovery_error NULL; on tlp_floor_cs also
+#   server_rto_min_us = 8000, server_rto_min_restored_us = 200000, server_floor_restore_trigger =
+#   'client_flight' and server_tcpi_unacked_at_restore = 0; on tlp_floor_c the server's
+#   server_rto_min_us = 200000 and every server_* floor column NULL; on base every floor column NULL;
+#   on rto_low recovery_late_set = 0. client_hello_bytes and bytes_c2s identical across arms per kex
+#   at 0 % loss (the arms change no TLS byte). Any violation: the run is not what it claims; discard.
+#
+# SAFETY CELLS:
+#   (1) the 0 %-loss rung of THIS file at every RTT (1/3 of the grid): zero retransmits, zero D-SACKs,
+#       median within 1 ms of base. (tcpi_snd_ssthresh and nstat TCPLossProbes, named in the spec, are
+#       NOT recorded by this harness; tcpi_total_retrans includes TLP retransmissions, so a spurious
+#       probe at 0 % loss shows there.)
+#   (2) jitter, (3) no-DSACK peer: the companion files above.
+#   (4) the spec's "server pingpong" cell (RTT 2 ms, 60 ms artificial server think time) and the
+#       deterministic seg2-drop mechanism cell need harness features that do not exist yet (a server
+#       think-time knob; spec 1's nft drop rule). NOT pre-registered here; listed as gaps.
+#   (5) the floor read back on every trial (the kill switch).
+#
+# GRID: mtu 1500; RTT 20/50/100/200; loss 0/2/5 % per direction, Gilbert-Elliott bursts of mean 2;
+#   classical + hybrid (pq_only's 2-segment behaviour is hybrid's; spec 3 covers it); RSA-2048 depth 2;
+#   Chrome key-share layout + 307 B padding (hello: classical 527 B / 1 segment, hybrid 1,749 B /
+#   2 segments, tail 301 B). Jitter 0 (jitter inflates rttvar, the term rto_low clamps).
+#   12 profiles x 2 kex x 4 arms = 96 cells x 160 repetitions (10 warm-up) = 15,360 trials,
+#   14,400 measured. (The spec's "150 reps (+10 warmup) = 14,400" counted 150 per cell in total; this
+#   file keeps 150 MEASURED per cell so the power arithmetic below holds.)
+#
+# POWER (from the spec): lossy hybrid per arm = 4 RTT x 2 loss x 150 = 1,200; base ~5.3 % vs ~1.75 %
+#   timer band gives SE ~0.0072, z ~4.8. H2 is a deterministic kernel variable (SD a few ms).
+#   H3 is underpowered per RTT (see above). Per-cell unconditional medians are descriptive only.
+#
+# DURATION: `pqbench sweep --config sweep-tlpfloor.yaml --dry-run` on the Mac (default, uncalibrated,
+#   arm-agnostic model) when this file was written: 15,360 trials, ~3.2 h (range 2.7-4.8 h: fixed
+#   1.71 h, network 1.00 h, loss 0.46 h, setup 0.04 h). With the three companion files (~13 min) the
+#   whole Spec 2 programme is ~16,660 trials, ~3.4 h.
+#   The spec's own figure is ~2.8 h at the rto_low run's ~1.6 trials/s. Re-run the dry-run on the
+#   measurement host (calibrated) before scheduling. If the slot is short cut repetitions, never the
+#   0 % rung or an arm.
+#
+# A NEW DATABASE IS REQUIRED: schema v5 (the tlp_floor columns; older files must be migrated, on a
+# COPY, with `pqbench migrate-db`). Use e.g. --db tlpfloor.db.
+#
+# Host caveats (as sweep-real.yaml): Lima VM on Apple M4; lima-guestagent stopped (it steps the wall
+# clock and corrupts ping/pcap timestamps); netem RTT runs several ms high (hence the 15 ms tolerance).
+# NOT comparable with data/*.db.
+recovery_arms: [base, rto_low, tlp_floor_c, tlp_floor_cs]
+rto_min_us: 8000
+mtu: 1500
+latencies_ms: [20, 50, 100, 200]
+jitter_ms: [0]
+losses_pct: [0, 2, 5]
+loss_burst_packets: 2
+bandwidth_mbit: null
+kex_configs: [classical, hybrid]
+cert_profiles: [rsa2048]
+chain_depths: [2]
+client_hello_extra_bytes: 307
+client_fallback_x25519: true
+repetitions: 160
+warmup: 10
+pcap: true
+capture_packets: false
+rtt_tolerance: {abs_ms: 15.0, rel: 0.10}
+trial_timeout_s: 20
+loss_probe: true
+notes: "tlpfloor main: base vs rto_low vs tlp_floor_c vs tlp_floor_cs (8 ms); classical/hybrid, Chrome key-share layout, +307 B padding, RSA-2048 depth 2, GE bursts of 2, MTU 1500; Lima/vz VM on Apple M4, guest agent stopped; not comparable with data/*.db"

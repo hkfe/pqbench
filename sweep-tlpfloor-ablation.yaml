@@ -1,0 +1,42 @@
+# sweep-tlpfloor-ablation.yaml — PRE-REGISTERED: the TLP-OFF ABLATION of the tlp_floor arm
+# (DESIGN §13.39; Spec 2 of docs/swarm/WAVE1-IDEATION.md, failure criterion (c) of sweep-tlpfloor.yaml).
+#
+# DO NOT RUN THIS BY HAND. The orchestrator schedules sweeps.
+#
+# WHAT IT TESTS: net.ipv4.tcp_early_retrans=0 in the CLIENT namespace disables the tail loss probe
+# (tcp_schedule_loss_probe returns false unless early_retrans is 3 or 4). With TLP off, tlp_floor_c can
+# only act through the RTO -- and the RTO was seeded at the SYN under the default floor, decaying only
+# 1/4 per RTT window. The override is applied and READ BACK at the start of every profile block and
+# stored on every trial (trials.client_sysctls), so each row proves it ran with TLP off.
+# PREDICTION: tlp_floor_c ~ base here (the residual is RTO decay, which is taken ground).
+# FAILURE (criterion (c)): tlp_floor_c keeps > 50 % of its sweep-tlpfloor.yaml gain at the same cell
+#   (hybrid, 20 ms, 5 % GE; metric: P(timer band), and median conditional tail_only excess) -> the main
+#   result is not a TLP effect.
+# KILL SWITCH: every row client_sysctls = {"net.ipv4.tcp_early_retrans":"0"}; tlp_floor_c rows as in
+#   sweep-tlpfloor.yaml.
+# SIZE: 1 profile x 1 kex x 2 arms x 210 repetitions (10 warm-up) = 420 trials, 400 measured.
+# DURATION: dry-run (Mac, uncalibrated): 420 trials, ~4.9 min (4.2-7.3 min).
+# A NEW DATABASE IS REQUIRED (schema v5). Not comparable with data/*.db.
+recovery_arms: [base, tlp_floor_c]
+rto_min_us: 8000
+client_sysctls:
+  net.ipv4.tcp_early_retrans: 0
+mtu: 1500
+latencies_ms: [20]
+jitter_ms: [0]
+losses_pct: [5]
+loss_burst_packets: 2
+bandwidth_mbit: null
+kex_configs: [hybrid]
+cert_profiles: [rsa2048]
+chain_depths: [2]
+client_hello_extra_bytes: 307
+client_fallback_x25519: true
+repetitions: 210
+warmup: 10
+pcap: true
+capture_packets: false
+rtt_tolerance: {abs_ms: 15.0, rel: 0.10}
+trial_timeout_s: 20
+loss_probe: true
+notes: "tlpfloor ablation: client tcp_early_retrans=0 (TLP off), base vs tlp_floor_c; hybrid, 20 ms, 5 % GE bursts of 2; not comparable with data/*.db"
