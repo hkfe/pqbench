@@ -13,6 +13,7 @@ use super::{
 };
 use crate::config::{HandshakeConfig, build_server_config};
 use crate::counting::CountingStream;
+use crate::delack;
 use crate::error::PqbenchError;
 use crate::result::{Role, TrialResult, ns, unix_now_ns};
 use crate::rto;
@@ -43,8 +44,10 @@ impl ServerHandshaker {
         }
         let message = result
             .recovery
-            .error
-            .clone()
+            .delack
+            .as_ref()
+            .and_then(|d| d.error.clone())
+            .or_else(|| result.recovery.error.clone())
             .unwrap_or_else(|| "TCP_RTO_MIN_US is not readable".to_string());
         Some(PqbenchError::Config(format!(
             "recovery arm {}: {message}",
@@ -92,6 +95,21 @@ impl Handshaker for ServerHandshaker {
             if let Some(e) = self.arm_failure(&result) {
                 return Err(e);
             }
+        }
+        // `delack_srv` puts the LISTENER in delayed-ACK mode before accept, for the same reason:
+        // the first ClientHello segment is usually processed before accept() returns (see
+        // `crate::delack`). Every other arm touches nothing here.
+        let mut delack = self
+            .config
+            .recovery_arm
+            .delays_server_acks()
+            .then(|| delack::apply_listener(listener.as_raw_fd()));
+        if let Some(d) = delack.as_ref().filter(|d| d.error.is_some()) {
+            return Err(PqbenchError::Config(format!(
+                "recovery arm {}: {}",
+                self.config.recovery_arm.as_str(),
+                d.error.clone().unwrap_or_default()
+            )));
         }
         (self.ready_sink)(local);
         result.timestamps.ready_ns = Some(ns(t0.elapsed()));
@@ -149,6 +167,10 @@ impl Handshaker for ServerHandshaker {
             }
             None
         };
+        if let Some(mut d) = delack.take() {
+            delack::confirm_accepted(fd, &mut d);
+            result.recovery.delack = Some(d);
+        }
         if let Some(e) = self.arm_failure(&result) {
             if let Some(st) = &floor_state
                 && let Ok(mut st) = st.lock()

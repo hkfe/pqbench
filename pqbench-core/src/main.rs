@@ -6,6 +6,7 @@
 mod certs;
 mod config;
 mod counting;
+mod delack;
 mod error;
 mod handshake;
 mod mlkem512;
@@ -73,8 +74,10 @@ struct ServerArgs {
     /// Comparative recovery arm: `base` (control, the socket is left alone), `rto_low`
     /// (lower TCP_RTO_MIN_US for the handshake only, then restore the default), `tlp_floor_c`
     /// (the client lowers TCP_RTO_MIN_US after connect() and restores it on the first server
-    /// bytes: a TLP-only floor) or `tlp_floor_cs` (that, plus the server's floor until the
-    /// client's Finished is read; DESIGN.md §13.39).
+    /// bytes: a TLP-only floor), `tlp_floor_cs` (that, plus the server's floor until the
+    /// client's Finished is read; DESIGN.md §13.39), `ack_hold` (a tag: the intervention is a tc
+    /// program the orchestrator installs; sockets untouched) or `delack_srv` (the server sets
+    /// TCP_QUICKACK=0; the client is untouched; DESIGN.md §13.40).
     #[arg(long, value_enum, default_value_t = RecoveryArm::Base)]
     recovery_arm: RecoveryArm,
     /// The TCP_RTO_MIN_US floor the `rto_low` / `tlp_floor_*` arms install, in microseconds
@@ -106,8 +109,10 @@ struct ClientArgs {
     /// Comparative recovery arm: `base` (control, the socket is left alone), `rto_low`
     /// (lower TCP_RTO_MIN_US for the handshake only, then restore the default), `tlp_floor_c`
     /// (the client lowers TCP_RTO_MIN_US after connect() and restores it on the first server
-    /// bytes: a TLP-only floor) or `tlp_floor_cs` (that, plus the server's floor until the
-    /// client's Finished is read; DESIGN.md §13.39).
+    /// bytes: a TLP-only floor), `tlp_floor_cs` (that, plus the server's floor until the
+    /// client's Finished is read; DESIGN.md §13.39), `ack_hold` (a tag: the intervention is a tc
+    /// program the orchestrator installs; sockets untouched) or `delack_srv` (the server sets
+    /// TCP_QUICKACK=0; the client is untouched; DESIGN.md §13.40).
     #[arg(long, value_enum, default_value_t = RecoveryArm::Base)]
     recovery_arm: RecoveryArm,
     /// The TCP_RTO_MIN_US floor the `rto_low` / `tlp_floor_*` arms install, in microseconds
@@ -528,6 +533,29 @@ mod tests {
                 assert_eq!(a.rto_min_us, 8_000);
             }
             _ => panic!(),
+        }
+
+        for (name, arm) in [
+            ("ack_hold", RecoveryArm::AckHold),
+            ("delack_srv", RecoveryArm::DelackSrv),
+        ] {
+            let cli = Cli::try_parse_from([
+                "pqbench-core",
+                "server",
+                "--bind",
+                "10.0.0.2:0",
+                "--kex",
+                "hybrid",
+                "--cert-dir",
+                "/certs",
+                "--recovery-arm",
+                name,
+            ])
+            .unwrap();
+            match cli.cmd {
+                Cmd::Server(a) => assert_eq!(a.recovery_arm, arm),
+                _ => panic!(),
+            }
         }
 
         // clap's kebab default must NOT be accepted (the DB and JSON spell it with an underscore)

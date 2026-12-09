@@ -128,24 +128,39 @@ pub enum RecoveryArm {
     #[value(name = "tlp_floor_cs")]
     #[serde(rename = "tlp_floor_cs")]
     TlpFloorCS,
+    /// Server-side record-aware ACK withholding (DESIGN.md §13.40). The intervention is a tc/BPF
+    /// program on the server's veth, installed and switched by the Python orchestrator; neither
+    /// `pqbench-core` process touches a socket, so on this side the arm is a TAG only and both
+    /// peers run exactly the `base` code path.
+    #[value(name = "ack_hold")]
+    AckHold,
+    /// Stock delayed-ACK baseline for `ack_hold` (DESIGN.md §13.40): the SERVER puts its socket in
+    /// delayed-ACK (pingpong) mode with `TCP_QUICKACK = 0` -- on the listener before `accept` and
+    /// again on the accepted socket -- so it does not quick-ACK the first ClientHello segment.
+    /// See [`crate::delack`]. The client runs the `base` code path.
+    #[value(name = "delack_srv")]
+    DelackSrv,
 }
 
 impl RecoveryArm {
     /// The arm name as it appears in JSON, the CLI and the database:
-    /// `base` | `rto_low` | `tlp_floor_c` | `tlp_floor_cs`.
+    /// `base` | `rto_low` | `tlp_floor_c` | `tlp_floor_cs` | `ack_hold` | `delack_srv`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Base => "base",
             Self::RtoLow => "rto_low",
             Self::TlpFloorC => "tlp_floor_c",
             Self::TlpFloorCS => "tlp_floor_cs",
+            Self::AckHold => "ack_hold",
+            Self::DelackSrv => "delack_srv",
         }
     }
 
     /// Whether this arm installs the lowered `TCP_RTO_MIN_US` floor BEFORE the SYN (`rto_low`).
     /// Every pre-SYN RTO code path in this module and in the handshakers branches on THIS, so an
-    /// arm that does not (`base`, and the late-floor `tlp_floor_*` arms) connects with the
-    /// control's socket code byte for byte.
+    /// arm that does not (`base`, the late-floor `tlp_floor_*` arms, and the arms whose
+    /// intervention lives elsewhere: `ack_hold` in tc, `delack_srv` in `TCP_QUICKACK`) connects
+    /// with the control's socket code byte for byte.
     pub fn lowers_rto_floor(self) -> bool {
         matches!(self, Self::RtoLow)
     }
@@ -161,6 +176,11 @@ impl RecoveryArm {
     /// restored when the client's next flight is read.
     pub fn late_floor_server(self) -> bool {
         matches!(self, Self::TlpFloorCS)
+    }
+
+    /// True for the arm whose server puts its socket in delayed-ACK mode (`TCP_QUICKACK = 0`).
+    pub fn delays_server_acks(self) -> bool {
+        matches!(self, Self::DelackSrv)
     }
 }
 
@@ -189,6 +209,9 @@ pub struct RecoveryInfo {
     pub late_set: bool,
     /// The first `setsockopt` / `getsockopt` failure, if any.
     pub error: Option<String>,
+    /// `delack_srv` only (server side; `None` everywhere else): the delayed-ACK audit trail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delack: Option<crate::delack::DelackInfo>,
 }
 
 impl RecoveryInfo {
@@ -203,6 +226,9 @@ impl RecoveryInfo {
     /// floor of the `tlp_floor_*` arms ([`apply_late`]) is installed by one peer only on
     /// `tlp_floor_c`, so the arm alone does not say whether THIS process asked for anything.
     pub fn failed(&self) -> bool {
+        if self.delack.as_ref().is_some_and(|d| d.error.is_some()) {
+            return true;
+        }
         (self.arm.lowers_rto_floor() || self.requested_us.is_some())
             && (self.error.is_some() || self.applied_us.is_none())
     }
@@ -886,16 +912,30 @@ mod tests {
         assert_eq!(RecoveryArm::RtoLow.as_str(), "rto_low");
         assert_eq!(RecoveryArm::TlpFloorC.as_str(), "tlp_floor_c");
         assert_eq!(RecoveryArm::TlpFloorCS.as_str(), "tlp_floor_cs");
-        // only `rto_low` lowers the floor before the SYN; the late arms connect like the control
-        assert!(!RecoveryArm::Base.lowers_rto_floor());
+        assert_eq!(RecoveryArm::AckHold.as_str(), "ack_hold");
+        assert_eq!(RecoveryArm::DelackSrv.as_str(), "delack_srv");
+        // only `rto_low` lowers the floor before the SYN; every other arm connects like the control
         assert!(RecoveryArm::RtoLow.lowers_rto_floor());
-        assert!(!RecoveryArm::TlpFloorC.lowers_rto_floor());
-        assert!(!RecoveryArm::TlpFloorCS.lowers_rto_floor());
+        for arm in [
+            RecoveryArm::Base,
+            RecoveryArm::TlpFloorC,
+            RecoveryArm::TlpFloorCS,
+            RecoveryArm::AckHold,
+            RecoveryArm::DelackSrv,
+        ] {
+            assert!(
+                !arm.lowers_rto_floor(),
+                "{arm:?} must take the control's socket path"
+            );
+        }
+        assert!(RecoveryArm::DelackSrv.delays_server_acks());
         for arm in [
             RecoveryArm::Base,
             RecoveryArm::RtoLow,
             RecoveryArm::TlpFloorC,
             RecoveryArm::TlpFloorCS,
+            RecoveryArm::AckHold,
+            RecoveryArm::DelackSrv,
         ] {
             let json = serde_json::to_string(&arm).unwrap();
             assert_eq!(json, format!("\"{}\"", arm.as_str()));

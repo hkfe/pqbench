@@ -16,7 +16,7 @@ use crate::config::{HandshakeConfig, build_client_config};
 use crate::counting::CountingStream;
 use crate::error::PqbenchError;
 use crate::result::{Role, TrialResult, ns, unix_now_ns};
-use crate::rto::{self, RecoveryArm};
+use crate::rto;
 use crate::tcpinfo::read_tcp_info;
 use crate::tlp_floor::{FloorRole, FloorState, FloorStream};
 use crate::transport::Transport;
@@ -161,10 +161,13 @@ impl Handshaker for ClientHandshaker {
             result.recovery = st.recovery.clone();
             Some(Arc::new(Mutex::new(st)))
         } else {
-            if self.config.recovery_arm == RecoveryArm::Base {
-                result.recovery = rto::apply(fd, RecoveryArm::Base, self.config.rto_min_us);
-            } else {
+            if self.config.recovery_arm.lowers_rto_floor() {
                 rto::confirm(fd, &mut result.recovery);
+            } else {
+                // base, and the arms whose intervention is not on the client's socket (`ack_hold`:
+                // tc on the server veth; `delack_srv`: the server's socket): the control's
+                // read-only path, with the arm's name recorded.
+                result.recovery = rto::apply(fd, self.config.recovery_arm, self.config.rto_min_us);
             }
             None
         };
