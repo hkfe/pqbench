@@ -29,6 +29,8 @@ __all__ = [
     "segments_for",
     "DEFAULT_RTO_MIN_US",
     "DELAY_MODEL",
+    "DROP_TARGET_DESCRIPTIONS",
+    "DropTarget",
     "JITTER_MODEL",
     "KEX_CODEPOINTS",
     "KEX_GROUP_NAMES",
@@ -43,7 +45,11 @@ __all__ = [
     "RECOVERY_ARM_DESCRIPTIONS",
     "RTO_MIN_US_RANGE",
     "RecoveryArm",
+    "TAIL_GUARD_CCS_RECORD_BYTES",
+    "TAIL_GUARD_VARIANT_DESCRIPTIONS",
+    "TailGuardVariant",
     "SUPPORTED_MTU",
+    "TC_RECOVERY_ARMS",
     "TrialConfig",
     "VALID_CHAIN_DEPTHS",
 ]
@@ -88,6 +94,105 @@ class RecoveryArm(enum.StrEnum):
 
     BASE = "base"
     RTO_LOW = "rto_low"
+    #: the CLIENT lowers TCP_RTO_MIN_US after connect() (the RTO estimator already latched the
+    #: default from the SYN sample) and restores it on the first server bytes, so only the tail loss
+    #: probe sees the low floor (DESIGN.md §13.39)
+    TLP_FLOOR_C = "tlp_floor_c"
+    #: ``TLP_FLOOR_C`` plus the same late floor on the server until the client's Finished is read
+    TLP_FLOOR_CS = "tlp_floor_cs"
+    #: server-side record-aware ACK withholding: a tc/BPF program on veth-s drops the server's
+    #: pure, SACK-free ACK that falls strictly inside the ClientHello record (DESIGN.md §13.40).
+    #: Both ``pqbench-core`` processes run the control's socket path; the orchestrator switches
+    #: the program on per trial.
+    ACK_HOLD = "ack_hold"
+    #: the stock delayed-ACK baseline ``ack_hold`` must beat: the server socket in delayed-ACK
+    #: mode (``TCP_QUICKACK = 0``, set on the listener before accept; DESIGN.md §13.40)
+    DELACK_SRV = "delack_srv"
+    #: the client follows its ClientHello with a dummy TLS 1.3 change_cipher_spec record in its
+    #: OWN TCP segment (DESIGN.md §13.42); every socket option is left as on ``BASE``
+    TAIL_GUARD = "tail_guard"
+    #: Combined arms (DESIGN.md §13.42): ``tail_guard_<X>`` is arm ``X`` plus the tail guard, one
+    #: enum value (and one ``trials.recovery_arm`` string) each; the properties below decompose it.
+    TAIL_GUARD_RTO_LOW = "tail_guard_rto_low"
+    TAIL_GUARD_TLP_FLOOR_C = "tail_guard_tlp_floor_c"
+    TAIL_GUARD_TLP_FLOOR_CS = "tail_guard_tlp_floor_cs"
+    TAIL_GUARD_ACK_HOLD = "tail_guard_ack_hold"
+    TAIL_GUARD_DELACK_SRV = "tail_guard_delack_srv"
+
+    @property
+    def sends_tail_guard(self) -> bool:
+        """Whether the client sends the tail guard (mirrors ``RecoveryArm::sends_tail_guard``)."""
+        return self.value.startswith("tail_guard")
+
+    @property
+    def without_tail_guard(self) -> RecoveryArm:
+        """The arm minus its guard: ``tail_guard_X`` -> ``X``, ``tail_guard`` -> ``base``, else itself.
+
+        Mirrors ``RecoveryArm::without_tail_guard``.  Every other property is a property of this
+        inner arm, so a combined arm runs exactly its component's code plus the client's guard.
+        """
+        if self is RecoveryArm.TAIL_GUARD:
+            return RecoveryArm.BASE
+        if self.sends_tail_guard:
+            return RecoveryArm(self.value.removeprefix("tail_guard_"))
+        return self
+
+    @classmethod
+    def combine(cls, inner: RecoveryArm | str, *, tail_guard: bool) -> RecoveryArm:
+        """``inner`` with (or without) the tail guard: the inverse of :attr:`without_tail_guard`."""
+        arm = cls(inner).without_tail_guard
+        if not tail_guard:
+            return arm
+        return cls.TAIL_GUARD if arm is cls.BASE else cls(f"tail_guard_{arm.value}")
+
+    @property
+    def lowers_rto_floor(self) -> bool:
+        """Whether this arm lowers ``TCP_RTO_MIN_US`` before the SYN (mirrors ``RecoveryArm::lowers_rto_floor``)."""
+        return self.without_tail_guard is RecoveryArm.RTO_LOW
+
+    @property
+    def late_floor_client(self) -> bool:
+        """Whether the client installs the late, flight-scoped floor (mirrors ``RecoveryArm::late_floor_client``)."""
+        return self.without_tail_guard in (RecoveryArm.TLP_FLOOR_C, RecoveryArm.TLP_FLOOR_CS)
+
+    @property
+    def late_floor_server(self) -> bool:
+        """Whether the server installs the late floor too (mirrors ``RecoveryArm::late_floor_server``)."""
+        return self.without_tail_guard is RecoveryArm.TLP_FLOOR_CS
+
+    @property
+    def holds_server_acks(self) -> bool:
+        """Whether the orchestrator switches the tc ACK-withholding program on (``ack_hold`` arms)."""
+        return self.without_tail_guard is RecoveryArm.ACK_HOLD
+
+    @property
+    def delays_server_acks(self) -> bool:
+        """Whether the server runs in delayed-ACK mode (mirrors ``RecoveryArm::delays_server_acks``)."""
+        return self.without_tail_guard is RecoveryArm.DELACK_SRV
+
+    @property
+    def needs_rto_min_us(self) -> bool:
+        """Whether the arm needs the kernel's ``TCP_RTO_MIN_US`` socket option (Linux >= 6.15)."""
+        return self.lowers_rto_floor or self.late_floor_client
+
+
+#: The first upstream kernel with the ``TCP_RTO_MIN_US`` socket option (upstream f38805c5d26f, v6.15).
+RTO_MIN_US_MIN_KERNEL: Final[tuple[int, int]] = (6, 15)
+
+
+def kernel_supports_rto_min_us(release: str) -> bool | None:
+    """Whether a kernel ``release`` string (``platform.release()``) is >= v6.15.
+
+    ``None`` when the release cannot be parsed (the per-trial read-back still fails such a run loudly).
+    Distribution backports are not detected; a backported kernel below 6.15 is refused here.
+    """
+    parts = release.split(".", 2)
+    try:
+        major = int(parts[0])
+        minor = int("".join(ch for ch in parts[1].split("-", 1)[0] if ch.isdigit()) or "x")
+    except (IndexError, ValueError):
+        return None
+    return (major, minor) >= RTO_MIN_US_MIN_KERNEL
 
 
 #: What each arm does, for ``pqbench sweep`` output and the analysis legends.
@@ -95,6 +200,81 @@ RECOVERY_ARM_DESCRIPTIONS: Final[Mapping[RecoveryArm, str]] = MappingProxyType(
     {
         RecoveryArm.BASE: "control: the kernel's TCP_RTO_MIN (200 ms) is left in place",
         RecoveryArm.RTO_LOW: "TCP_RTO_MIN_US lowered on both sockets for the handshake only",
+        RecoveryArm.TLP_FLOOR_C: "client TCP_RTO_MIN_US lowered after connect(), restored on the first server bytes",
+        RecoveryArm.TLP_FLOOR_CS: "tlp_floor_c + server TCP_RTO_MIN_US lowered until the client's Finished",
+        RecoveryArm.ACK_HOLD: "server withholds its partial ACK of the ClientHello (tc/BPF on veth-s)",
+        RecoveryArm.DELACK_SRV: "server socket in delayed-ACK mode (TCP_QUICKACK=0 on the listener)",
+        RecoveryArm.TAIL_GUARD: "dummy TLS 1.3 CCS sent as its own segment right after the ClientHello",
+        RecoveryArm.TAIL_GUARD_RTO_LOW: "tail guard + rto_low",
+        RecoveryArm.TAIL_GUARD_TLP_FLOOR_C: "tail guard + tlp_floor_c",
+        RecoveryArm.TAIL_GUARD_TLP_FLOOR_CS: "tail guard + tlp_floor_cs",
+        RecoveryArm.TAIL_GUARD_ACK_HOLD: "tail guard + ack_hold",
+        RecoveryArm.TAIL_GUARD_DELACK_SRV: "tail guard + delack_srv",
+    }
+)
+
+#: Arms whose intervention includes a tc program the orchestrator installs (not a socket option).
+TC_RECOVERY_ARMS: Final[frozenset[RecoveryArm]] = frozenset(a for a in RecoveryArm if a.holds_server_acks)
+
+
+class TailGuardVariant(enum.StrEnum):
+    """Which guard the ``tail_guard*`` arms send (``pqbench-core client --tail-guard-variant``).
+
+    Mirrors ``tail_guard.rs::GuardVariant``.  Every variant SUPPRESSES rustls's own compatibility
+    CCS (a rustls server accepts at most two CCS records per handshake), so ``GUARD_CCS`` puts the
+    same bytes on the wire as ``base`` -- the one CCS only moves -- and ``GUARD_CCS_X2`` adds 6.
+    """
+
+    GUARD_CCS = "guard_ccs"
+    GUARD_CCS_X2 = "guard_ccs_x2"
+
+    @property
+    def records(self) -> int:
+        """Guard records (= intended separate TCP segments) the variant sends."""
+        return 2 if self is TailGuardVariant.GUARD_CCS_X2 else 1
+
+
+#: Size of one guard record on the wire: ``14 03 03 00 01 01`` (mirrors ``tail_guard.rs::CCS_RECORD``).
+TAIL_GUARD_CCS_RECORD_BYTES: Final[int] = 6
+
+TAIL_GUARD_VARIANT_DESCRIPTIONS: Final[Mapping[TailGuardVariant, str]] = MappingProxyType(
+    {
+        TailGuardVariant.GUARD_CCS: "one 6-byte CCS segment after the ClientHello (net +0 B: rustls's CCS is dropped)",
+        TailGuardVariant.GUARD_CCS_X2: "two separate 6-byte CCS segments after the ClientHello (net +6 B)",
+    }
+)
+
+
+class DropTarget(enum.StrEnum):
+    """Deterministic FORCED-DROP cells (DESIGN.md §13.40): exactly one chosen packet of the
+    handshake is dropped, once, by a tc/BPF program, in place of random loss.
+
+    The drop is a property of the emulated PATH, so it lives on :class:`NetworkProfile` (and in
+    its ``profile_id``), never on the arm: a forced-drop cell is its own profile block, and every
+    arm of the sweep runs inside it.  Client-to-server drops happen on veth-c's clsact egress and
+    server-to-client drops on veth-s's, i.e. before netem and before the capture tap, with
+    ``TC_ACT_STOLEN`` so the sender's stack believes the segment left -- path loss, exactly as a
+    netem drop looks to TCP and to the pcap.
+    """
+
+    NONE = "none"
+    #: the first ClientHello data segment (the one at the client's ISN + 1)
+    CH_SEG1 = "ch_seg1"
+    #: the ClientHello TAIL: the segment that completes the ClientHello record (from its 5-byte
+    #: header), when that is not also the first segment.  A one-segment ClientHello has no tail
+    #: and nothing is dropped (``drop_done = 0``: the classical safety cell).
+    CH_SEG2 = "ch_seg2"
+    #: the last data segment of the server's first flight (its first PSH data segment: the end of
+    #: the flight's single write)
+    SRV_TAIL = "srv_tail"
+
+
+DROP_TARGET_DESCRIPTIONS: Final[Mapping[DropTarget, str]] = MappingProxyType(
+    {
+        DropTarget.NONE: "no forced drop",
+        DropTarget.CH_SEG1: "drop the first ClientHello segment once (c2s)",
+        DropTarget.CH_SEG2: "drop the ClientHello tail segment once (c2s)",
+        DropTarget.SRV_TAIL: "drop the last segment of the server's first flight once (s2c)",
     }
 )
 
@@ -244,8 +424,17 @@ class NetworkProfile:
     loss_pct: float = 0.0
     mtu: int = SUPPORTED_MTU
     bandwidth_mbit: float | None = None
+    #: a deterministic forced drop (DESIGN.md §13.40); ``none`` keeps the profile -- and its
+    #: ``profile_id`` -- exactly what it was before forced drops existed
+    drop_target: DropTarget = DropTarget.NONE
 
     def __post_init__(self) -> None:
+        try:
+            object.__setattr__(self, "drop_target", DropTarget(self.drop_target))
+        except ValueError as exc:
+            raise ValueError(
+                f"drop_target must be one of {[d.value for d in DropTarget]} (got {self.drop_target!r})"
+            ) from exc
         latency = _finite_float("latency_ms", self.latency_ms)
         jitter = _finite_float("jitter_ms", self.jitter_ms)
         loss = _finite_float("loss_pct", self.loss_pct)
@@ -285,15 +474,22 @@ class NetworkProfile:
 
     @property
     def profile_id(self) -> str:
-        """Stable 12-hex-digit key derived from the canonical field values (the DB key)."""
+        """Stable 12-hex-digit key derived from the canonical field values (the DB key).
+
+        ``drop_target`` joins the canonical form only when it is not ``none``, so every profile
+        that existed before forced drops keeps its exact ``profile_id``.
+        """
+        fields: dict[str, Any] = {
+            "bandwidth_mbit": self.bandwidth_mbit,
+            "jitter_ms": self.jitter_ms,
+            "latency_ms": self.latency_ms,
+            "loss_pct": self.loss_pct,
+            "mtu": self.mtu,
+        }
+        if self.drop_target is not DropTarget.NONE:
+            fields["drop_target"] = self.drop_target.value
         canonical = json.dumps(
-            {
-                "bandwidth_mbit": self.bandwidth_mbit,
-                "jitter_ms": self.jitter_ms,
-                "latency_ms": self.latency_ms,
-                "loss_pct": self.loss_pct,
-                "mtu": self.mtu,
-            },
+            fields,
             sort_keys=True,
             separators=(",", ":"),
         )
@@ -332,22 +528,27 @@ class NetworkProfile:
             text += f"/j{self.jitter_ms:g}"
         if self.bandwidth_mbit is not None:
             text += f"/{self.bandwidth_mbit:g}mbit"
+        if self.drop_target is not DropTarget.NONE:
+            text += f"/drop:{self.drop_target.value}"
         return text
 
-    def to_dict(self) -> dict[str, float | int | None]:
-        """Plain-JSON representation (inverse of :meth:`from_dict`)."""
-        return {
+    def to_dict(self) -> dict[str, float | int | str | None]:
+        """Plain-JSON representation (inverse of :meth:`from_dict`); ``drop_target`` only when set."""
+        out: dict[str, float | int | str | None] = {
             "latency_ms": self.latency_ms,
             "jitter_ms": self.jitter_ms,
             "loss_pct": self.loss_pct,
             "mtu": self.mtu,
             "bandwidth_mbit": self.bandwidth_mbit,
         }
+        if self.drop_target is not DropTarget.NONE:
+            out["drop_target"] = self.drop_target.value
+        return out
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> NetworkProfile:
         """Build a profile from a mapping produced by :meth:`to_dict` (unknown keys are an error)."""
-        allowed = {"latency_ms", "jitter_ms", "loss_pct", "mtu", "bandwidth_mbit"}
+        allowed = {"latency_ms", "jitter_ms", "loss_pct", "mtu", "bandwidth_mbit", "drop_target"}
         unknown = set(d) - allowed
         if unknown:
             raise ValueError(f"unknown NetworkProfile keys: {sorted(unknown)}")
@@ -359,6 +560,7 @@ class NetworkProfile:
             loss_pct=d.get("loss_pct", 0.0),
             mtu=d.get("mtu", SUPPORTED_MTU),
             bandwidth_mbit=d.get("bandwidth_mbit"),
+            drop_target=d.get("drop_target", DropTarget.NONE),
         )
 
 

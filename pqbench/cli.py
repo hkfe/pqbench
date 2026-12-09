@@ -251,6 +251,11 @@ class RepoPaths:
         return self.repo_root / "pqbench-core" / "target" / "release" / "pqbench-core"
 
     @property
+    def bpf_object(self) -> Path:
+        """``bpf/build/pqtc.bpf.o`` — the tc programs of the ack_hold arm and forced drops (``make bpf``)."""
+        return self.repo_root / "bpf" / "build" / "pqtc.bpf.o"
+
+    @property
     def core_manifest(self) -> Path:
         return self.repo_root / "pqbench-core" / "Cargo.toml"
 
@@ -1957,6 +1962,26 @@ def plan_sweep(
     return PlannedSweep(planner, plan, seed_used, calib_path, estimate)
 
 
+def check_rto_min_us_kernel(config: SweepConfig, kernel_release: str) -> None:
+    """Refuse, before any namespace or trial, a grid whose arms need ``TCP_RTO_MIN_US`` on an older kernel.
+
+    Without this the first ``rto_low`` / ``tlp_floor_*`` trial fails as ``config`` (``ENOPROTOOPT``)
+    and the sweep aborts after three -- correct, but only after the run row and the first blocks exist.
+    An unparseable release is let through: the per-trial read-back still fails such a run loudly.
+    """
+    needing = [a.value for a in config.recovery_arms if a.needs_rto_min_us]
+    if not needing:
+        return
+    profiles_mod = _import("pqbench.profiles")
+    if profiles_mod.kernel_supports_rto_min_us(kernel_release) is False:
+        need = ".".join(map(str, profiles_mod.RTO_MIN_US_MIN_KERNEL))
+        raise CliError(
+            f"recovery arm(s) {', '.join(needing)} need the TCP_RTO_MIN_US socket option (Linux >= {need}); "
+            f"this kernel is {kernel_release}",
+            EXIT_CONFIG,
+        )
+
+
 def print_plan_summary(inv: SweepInvocation, config: SweepConfig, availability: Availability, planned: PlannedSweep) -> None:
     profiles = config.profiles()
     arms = [a.value for a in config.recovery_arms]
@@ -1969,12 +1994,32 @@ def print_plan_summary(inv: SweepInvocation, config: SweepConfig, availability: 
     )
     _out(f"kex: {', '.join(availability.kex)}; certs: {', '.join(availability.certs)}; config {inv.config_path}")
     _out(f"recovery arms: {', '.join(arms)} (rto_low floor: --rto-min-us {config.rto_min_us})")
+    if any(a.late_floor_client for a in config.recovery_arms):
+        _out(
+            f"tlp floor: --rto-min-us {config.rto_min_us} installed after connect() and restored on the first "
+            f"server bytes on the tlp_floor arms (DESIGN §13.39)"
+        )
+    for side, overrides in (("client", config.client_sysctls), ("server", config.server_sysctls)):
+        if overrides:
+            _out(
+                f"{side} namespace sysctl overrides (every block, read back, stored per trial): "
+                + ", ".join(f"{k}={v}" for k, v in overrides)
+            )
+    if any(a.sends_tail_guard for a in config.recovery_arms):
+        _out(
+            f"tail guard: --tail-guard-variant {config.tail_guard_variant.value} on the tail_guard* arms "
+            f"(DESIGN §13.42; the duration estimate assumes control-arm timings)"
+        )
     if config.client_hello_extra_bytes:
         _out(f"client hello: browser-size, +{config.client_hello_extra_bytes} B ALPN filler on every kex (DESIGN §13.33)")
     if config.client_fallback_x25519:
         _out("client key shares: Chrome layout, X25519 offered after the config's group (DESIGN §13.37)")
     if config.loss_burst_packets:
         _out(f"loss model: Gilbert-Elliott bursts, mean {config.loss_burst_packets:g} packets (DESIGN §13.37)")
+    if config.needs_tc_programs:
+        drops = [d.value for d in config.drop_targets]
+        _out(f"tc programs: attached ({RepoPaths(inv.repo_root).bpf_object}); forced drops {', '.join(drops)} "
+             "(non-none at 0 % loss only; DESIGN §13.40)")
     _out(f"estimated duration: {planned.estimate.format()}")
     _out(f"calibration: {planned.calibration_path if planned.calibration_path else 'defaults (uncalibrated)'}")
 
@@ -2093,9 +2138,15 @@ def build_executor(
             rto_min_us=int(config.rto_min_us),
             client_hello_extra=int(config.client_hello_extra_bytes),
             client_fallback_x25519=bool(config.client_fallback_x25519),
+            tail_guard_variant=config.tail_guard_variant,
             # the block's CURRENT MTU (set_mtu ran before this factory): the pcap guards need it
             mtu=int(getattr(ns, "mtu", config.mtu)),
         )
+
+    def tc_factory(ns: NamespaceManager) -> Any:
+        # attached only when the config needs it (SweepExecutor decides; DESIGN §13.40)
+        tcbpf_mod = _import("pqbench.tcbpf")
+        return tcbpf_mod.TcPrograms(runner, ns, RepoPaths(inv.repo_root).bpf_object)
 
     return sweep_mod.SweepExecutor(
         repository,
@@ -2108,6 +2159,7 @@ def build_executor(
         pcap_dir=pcap_dir,
         progress=_out,
         on_trial_stored=ownership.adopt,
+        tc_factory=tc_factory,
     )
 
 
@@ -2232,6 +2284,8 @@ def execute_sweep(inv: SweepInvocation, args: argparse.Namespace) -> tuple[int, 
         _err("note: " + note)
     if not availability.kex or not availability.certs:
         raise CliError("nothing to run: no available kex config or cert profile in the grid", EXIT_CONFIG)
+    if not inv.dry_run:
+        check_rto_min_us_kernel(config, env.kernel_version)
 
     is_root = os.geteuid() == 0
     seed = inv.seed

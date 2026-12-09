@@ -1,0 +1,74 @@
+{
+  "rustls_hybrid_chrome": {
+    "description": "pqbench-core client, hybrid + Chrome layout (fallback X25519) + 307 B filler: the 1,749 B hello of sweep-attribution-smoke.yaml / the tail_guard smoke",
+    "bytes": 1749,
+    "session_id_len": 32,
+    "cipher_suites": 1,
+    "versions": [
+      "1.3"
+    ],
+    "groups": [
+      "X25519MLKEM768",
+      "x25519"
+    ],
+    "key_shares": [
+      "X25519MLKEM768",
+      "x25519"
+    ]
+  },
+  "rustls_classical": {
+    "description": "pqbench-core client, classical (X25519 only), minimal hello: one segment",
+    "bytes": 220,
+    "session_id_len": 32,
+    "cipher_suites": 1,
+    "versions": [
+      "1.3"
+    ],
+    "groups": [
+      "x25519"
+    ],
+    "key_shares": [
+      "x25519"
+    ]
+  },
+  "openssl_default": {
+    "description": "openssl s_client defaults: offers TLS 1.2 and 1.3 (needed to reach a TLS 1.2-only server's handshake at all)",
+    "bytes": 1555,
+    "session_id_len": 32,
+    "cipher_suites": 30,
+    "versions": [
+      "1.3",
+      "1.2"
+    ],
+    "groups": [
+      "X25519MLKEM768",
+      "x25519",
+      "secp256r1",
+      "x448",
+      "secp384r1",
+      "secp521r1",
+      "0x0100",
+      "0x0101"
+    ],
+    "key_shares": [
+      "X25519MLKEM768",
+      "x25519"
+    ]
+  },
+  "openssl_hrr": {
+    "description": "openssl s_client -tls1_3 -groups P-256:X25519: key share for P-256 only, so a server without P-256 (openssl-x25519) must answer with a HelloRetryRequest",
+    "bytes": 283,
+    "session_id_len": 32,
+    "cipher_suites": 3,
+    "versions": [
+      "1.3"
+    ],
+    "groups": [
+      "secp256r1",
+      "x25519"
+    ],
+    "key_shares": [
+      "secp256r1"
+    ]
+  }
+}

@@ -2192,10 +2192,228 @@ depend on it, so I7 writes it from the storage contract).
       available) upgrades it in one transaction. A migrated file is column-for-column identical to a
       fresh v4 schema (tested). Migrated rows read NULL: their pcaps cannot be re-analysed safely
       (HANDOFF §8, `pcap_path` lies across databases).
+39. **The TLP-only floor: two more recovery arms, `tlp_floor_c` and `tlp_floor_cs`** (Spec 2 of
+    `docs/swarm/WAVE1-IDEATION.md`; built and smoke-tested, no sweep has run it). `base` and `rto_low`
+    are unchanged: their argv, socket syscalls and byte streams are what they were. `RecoveryArm::
+    lowers_rto_floor()` (true for `rto_low` only) now gates every pre-SYN path, so the new arms connect
+    with the control's `TcpStream::connect_timeout` and touch no listening socket.
+    * **The kernel claim, checked against the source at upstream tag `v7.0`** (the VM runs
+      `7.0.0-38-generic`). One per-socket value, `icsk_rto_min` (`TCP_RTO_MIN_US`), is read by two
+      timers at different moments:
+      - **RTO.** `net/ipv4/tcp_input.c:tcp_rtt_estimator` (called from `tcp_ack_update_rtt`, then
+        `tcp_set_rto`) on the FIRST RTT sample sets `mdev_us = 2m` and `rttvar_us = max(mdev_us,
+        tcp_rto_min_us(sk))`, and `include/net/tcp.h:__tcp_set_rto` gives `RTO = srtt/8 + rttvar_us`.
+        For the client that sample is the SYN/SYN-ACK, taken before `connect()` returns; for the
+        server, the handshake's final ACK, before `accept()` returns. Afterwards `rttvar_us` only moves
+        a quarter of the way toward `mdev_max_us` once per RTT window, and `mdev_max_us` is reset to
+        the LIVE `tcp_rto_min_us(sk)` at each window rollover. So the floor is "latched" at the SYN
+        sample in the sense that matters for one round trip: a floor lowered after `connect()` leaves
+        `tcpi_rto` at its base value for the ClientHello flight. It is NOT latched forever: a window
+        rollover that happens while the floor is low lets the NEXT rollover take one quarter-step
+        toward it (below).
+      - **TLP.** `net/ipv4/tcp_output.c:tcp_schedule_loss_probe` recomputes the probe timeout every
+        time it arms it: `srtt_us >> 2` (= 2·SRTT) plus `tcp_rto_min_us(sk)` when `packets_out == 1`,
+        plus `TCP_TIMEOUT_MIN_US` (2 ms) otherwise, then `min(that, time to the RTO)`. The floor is
+        read LIVE. This is upstream `1c2709cfff1d` ("tcp: fix excessive TLP and RACK timeouts from HZ
+        rounding", Oct 2023), first in v6.6; v6.5 added the constant `TCP_RTO_MIN` (checked in both
+        tags). The spec's "6.7" is off by one.
+      - **TCP_RTO_MIN_US** itself is upstream `f38805c5d26f` ("tcp: support TCP_RTO_MIN_US for
+        set/getsockopt use", Mar 2025): absent from the v6.14 uapi `linux/tcp.h`, present in v6.15's.
+        The repo said 6.11 (`rto.rs`), which was wrong; corrected. `net/ipv4/tcp.c:do_tcp_setsockopt`
+        refuses a value outside `[TCP_TIMEOUT_MIN, TCP_RTO_MIN]` jiffies with `EINVAL`.
+      - Consequence: only the single-packet probe moves. A hybrid hello is 2 segments; with both
+        outstanding the PTO is 2·SRTT + 2 ms whatever the floor. The floor binds when exactly one
+        hello segment is outstanding: the classical 1-segment hello, or a hybrid hello whose head was
+        ACKed and whose tail was lost (the tail-loss case §13.38 classifies as `rto` on `base`, where
+        2·SRTT + 200 ms is never earlier than the re-armed RTO). There the probe moves to ~2·SRTT +
+        8 ms and should be classified `tlp` by `ch_recovery_mode`.
+    * **Scope of the floor.** Client (`tlp_floor_c`, `tlp_floor_cs`): `rto::apply_late` after
+      `connect()` returns and before the first TLS byte (it reuses `set_rto_min_us` /
+      `read_rto_min_us`; any refusal, `EINVAL` or `ENOPROTOOPT`, fails the trial as `config`, exit 2,
+      exactly like `rto_low`; there is no fallback value). A sweep whose grid contains an arm that
+      needs the option is refused before the run row exists on a kernel below v6.15
+      (`cli.check_rto_min_us_kernel`). `tlp_floor.rs::
+      FloorStream`, a pass-through layer between rustls and the transport (installed on these arms
+      only), restores the default on the first `read()` that returns server bytes. Server
+      (`tlp_floor_cs` only): set on the accepted socket, restored on the first read after the server
+      wrote its flight that finds `tcpi_unacked == 0`. The extra condition matters: rustls's client
+      sends its compatibility CCS on the ServerHello, before the certificate has arrived, so "first
+      client bytes after the flight" can arrive with the flight half-unacknowledged; the client's
+      Finished cannot. A floor still installed at handshake end (failure) is restored there
+      (`restore_trigger = handshake_end`). `rto::restore` is idempotent, so the existing
+      handshake-end restore is a no-op on these arms. A HelloRetryRequest would be the server's
+      first write and CH2 the restoring read, before the real flight; pqbench never sends HRR,
+      `handshake::validate` fails such a handshake and the pcap `HRR` guard flags it.
+    * **Evidence per trial (core JSON v3, `tlp_floor` block; database schema v5).** At set and at
+      restore: `tcpi_rto`, `tcpi_rttvar`, `tcpi_rtt`, `tcpi_backoff`, `tcpi_unacked`; the floor read back
+      at set (`client_/server_rto_min_us`), just before the restore and after it
+      (`*_rto_min_restored_us`); restore time and trigger. Stored: `client_tcpi_rto_at_set_us`,
+      `client_tcpi_rto_at_restore_us` (the H2 decoupling signature), `client_tcpi_rttvar_at_restore_us`,
+      `client_floor_window_ns` (restore minus first write), `server_tcpi_rto_at_set_us`,
+      `server_tcpi_rto_at_restore_us`, `server_tcpi_unacked_at_restore`, `*_floor_restore_trigger`,
+      `*_floor_before_restore_us` (the floor read back just before the restore) and
+      `*_tcpi_backoff_at_restore` (non-zero = an RTO fired and doubled the timer; such trials are
+      excluded from H2). Caveat: `tcpi_rttvar` is
+      `mdev_us >> 2` (`net/ipv4/tcp.c:tcp_get_info`), not the floored `rttvar_us`, so it does not show
+      the floor; `tcpi_rto` does.
+    * **Ablation and safety knobs: per-namespace sysctl overrides.** `client_sysctls` /
+      `server_sysctls` in the sweep YAML (closed allowlist `netns.SYSCTL_OVERRIDE_KEYS`:
+      `net.ipv4.tcp_early_retrans`, `tcp_dsack`, `tcp_sack`, `tcp_recovery`) are written into the
+      namespace at the start of EVERY profile block and read back; a mismatch aborts the sweep, and the
+      read-back is stored on every trial of the block as JSON (`trials.client_sysctls` /
+      `server_sysctls`, NULL when none was set). In the canonical config JSON only when set, so every
+      older config hashes byte-identically. `tcp_early_retrans=0` disables TLP:
+      `tcp_schedule_loss_probe` returns false unless it is 3 or 4 (default 3,
+      `Documentation/networking/ip-sysctl.rst`).
+    * **Schema v5 and its migration.** The `recovery_arm` CHECK admits the two arms and 17 nullable
+      columns are appended after the v4 ones. SQLite cannot alter a CHECK, so `MIGRATIONS[4]` adds the
+      columns and then rebuilds `trials` from its LIVE definition with the CHECK text substituted
+      (`Migration.check_rewrite`): rows copied with their `trial_id`, indexes recreated from their
+      stored SQL, foreign keys off around the transaction and `PRAGMA foreign_key_check` before the
+      stamp, all in one transaction. A v3 file migrates through both steps at once. Explicit only
+      (`pqbench migrate-db`), as for v4; a v4 file opens read-only (its first-flight rows are still
+      served). `check_schema` now infers the from-version of a never-stamped file from exactly which
+      columns it lacks. The tail-guard PR (#3) needs the same kind of step; whichever merges second
+      renumbers (v6, §13.40) and rewrites the CHECK from the first one's text. Merge order agreed in
+      review: this PR merges first and keeps v5 / §13.39; #3 and #5 (which also claimed §13.39)
+      take the next numbers when they rebase.
+    * **Smoke test (Lima VM, not data).** Throwaway DBs in `/tmp`, hybrid, RSA-2048 depth 2, +307 B,
+      4 arms × 10 measured, 0 % loss. At **0 ms RTT** (no netem delay): client `tcpi_rto` at handshake
+      end `base` 201 ms, `rto_low` 9 ms (= RTT + 8 ms + 1 jiffy), and `tlp_floor_c`'s `tcpi_rto` at
+      restore 201 ms on all 10 trials (at set 200-201 ms): the decoupling the spec claims, directly.
+      Floors read back 8,000 → 200,000 µs on every late-floor trial, triggers `first_server_bytes` /
+      `client_flight`, `server_tcpi_unacked_at_restore = 0` on all `tlp_floor_cs` trials, 0
+      retransmits, 0 D-SACKs, identical `client_hello_bytes` (1,749) and `bytes_c2s` (1,813) in all
+      four arms. One `tlp_floor_cs` trial ended with client RTO 153 ms (restore 201 ms): the
+      quarter-step below, (201 − 8)/4 ≈ 48 ms. At 20 and 100 ms the smoke RTTs were far off
+      (`ping` across a bare veth pair with 10 ms netem each way: 37–219 ms, reproduced with raw
+      `ip`/`tc`, so not this branch). The cause is NOT established: the original "VM netem broken"
+      reading is withdrawn, because PR #5 measures only +5..7 ms of idle-vCPU timer lateness, and
+      CPU contention from other agents' work on the shared VM is the likelier explanation. Under that
+      noise `rto_low`'s RTO was dominated by `mdev`, and the smoke only shows `tlp_floor_c` at restore
+      ≈ at set (302/302 ms at 20 ms, 486/504 at 100 ms). Those cells must be re-smoked on an idle VM
+      (with #5's timer keeper once merged) before the main grid is scheduled.
+    * **What the smoke does and does not show.** It shows the RTO half only: the late floor did NOT
+      lower `tcpi_rto` during the ClientHello window. It does NOT show the TLP half: at 0 % loss no
+      probe ever fires, so nothing here shows the probe moving to ~2·SRTT + 8 ms. The mechanism is
+      therefore "kernel-source argument + RTO half observed", not confirmed. Required before the
+      main grid: a dropped-tail mechanism trial with a pcap (hybrid hello, tail segment dropped,
+      expect the tail retransmitted ~2·SRTT + 8 ms after it was sent on `tlp_floor_c` vs ~RTO on
+      `base`); the deterministic seg2-drop cell is the natural vehicle once spec 1's drop rule exists,
+      otherwise the 5 % rung's `ch_recovery_delay_us` on `tail_only` trials gives it statistically.
+    * **The quarter-step happens on EVERY late-floor trial (review correction).** The client's first
+      RTT-window rollover is the ACK of the ClientHello, processed while the floor is still 8 ms (the
+      restore waits for userspace to read the server flight), so `tcp_rtt_estimator` sets
+      `mdev_max_us = 8 ms`; the next rollover (the ACK of the CCS/Finished) then always takes
+      `rttvar −= (rttvar − 8 ms)/4`: 200 → 152 ms, RTO 153 ms at 0 ms RTT, exactly the smoke value.
+      So `tlp_floor_c` = TLP floor on the ClientHello flight + a deterministic one-quarter RTO step on
+      the client's later flights (the Finished; outside client `handshake_ns`, which ends when the
+      Finished is written). Whether the end-of-handshake `client_tcpi_rto_us` shows the step depends
+      only on whether that ACK raced ahead of the final `tcp_info` read, so "end RTO < RTO at
+      restore" measures a race, not a leak rate; it is not used as a metric. H2 is stated on
+      `client_tcpi_rto_at_restore_us`, which precedes that ACK. The server on `tlp_floor_cs` can take
+      the same step BEFORE its restore (its flight-completing ACK is processed while the floor is
+      low); `server_tcpi_rto_at_set_us` vs `_at_restore_us` shows it per trial.
+    * **Two corrections to the spec, carried into `sweep-tlpfloor.yaml`.** (1) `rto_low`'s RTO is
+      `m + max(2m, 8 ms)`, measured 64 / 152 / 304 / 604 ms at 20 / 50 / 100 / 200 ms
+      (`docs/RESULTS-ARMS.md` §1.4), not "RTT + 8-12 ms" (true at 0 ms only). At ≥ 100 ms it equals
+      `base`, so H2's contrast with `rto_low` is informative at 20 and 50 ms only. (2) The VM kernel is
+      `CONFIG_HZ=1000` (`/boot/config-7.0.0-38-generic`), not 250: the quantisation the data/ values
+      carry (4 ms) is 1 ms here, 8 ms is 8 jiffies, and the kernel's lowest floor is 2 ms. Main's
+      `rto::tests::rto_min_us_round_trips_on_a_connected_socket` asserts HZ=250 ("one jiffy is EINVAL"
+      at 4 ms) and fails on this VM; it is unchanged here (pre-existing, not this arm's).
+    * **Side effect, disclosed.** `net/ipv4/tcp_output.c:tcp_delack_max` is `min(icsk_delack_max,
+      rto_min − 1 jiffy)` (upstream `bbf80d713fe7`), so while the floor is low the socket's own
+      delayed-ACK ceiling drops too (7 ms at HZ=1000, 4 ms at HZ=250). The client's window is not
+      data-free: the server flight arrives and is ACKed by the kernel before the restoring `read()`,
+      so those ACKs fall under the cap (normally immediate anyway: quick-ACK at connection start).
+      Cross-peer, undisclosed before review: on `tlp_floor_cs` the SERVER's lower cap applies to its
+      ACKs of the client's flights, which can shorten what the client's timers wait for; that is part
+      of `tlp_floor_cs − tlp_floor_c`, not only the server's own probe.
+    * **Not built (gaps named in `sweep-tlpfloor.yaml`).** The spec's server-pingpong cell (60 ms server
+      think time) and the deterministic seg2-drop cell need harness features that do not exist; nstat
+      `TCPLossProbes` and `tcpi_snd_ssthresh` are not recorded (`tcpi_total_retrans` includes TLP
+      retransmissions, so a spurious probe still shows).
+
+40. **The `ack_hold` arm, the `delack_srv` baseline and deterministic forced-drop cells are tc/BPF
+    and socket-option interventions, switched per trial inside one netem block (schema v6).**
+    Spec 1 of `docs/swarm/WAVE1-IDEATION.md`. PR #6 (§13.39, the TLP-only floor) merged first with
+    schema v5, so this is v6; an arm PR merging after this one takes v7 with `check_rewrite` old text
+    equal to `_RECOVERY_ARM_CHECK_V6` (the tail guard did, §13.42).
+    * **Oracle first, result kept.** `scripts/ackhold_oracle.sh` (own namespaces `ah_c`/`ah_s`) forces
+      a ClientHello-tail drop and drops the server's partial ACK. Tail repair after the ClientHello
+      head, p50: RTT 20 ms 248 → 54 ms, RTT 100 ms 436 → 224 ms (nft, 30 trials/mode); 254 → 50 ms
+      and 405 → 223 ms with the production BPF programs (`IMPL=bpf`, 8 trials/mode). In base the
+      repair is the client's TLP with `packets_out == 1` (2·SRTT + `rto_min`), `tcpi_total_rto == 0`
+      in every trial, not an RTO. Evidence: `docs/swarm/ackhold-oracle/`.
+    * **A forced drop must sit after the sender's stack.** An nft drop in the client's OUTPUT hook
+      returns -EPERM to `ip_local_out`, TCP never marks the segment sent and re-sends it on the next
+      ACK: local back-pressure, not loss. `TC_ACT_SHOT` on clsact egress is the same (NET_XMIT_DROP →
+      CWR, segment not counted as sent). Every drop in `bpf/pqtc.bpf.c` therefore returns
+      `TC_ACT_STOLEN` (NET_XMIT_SUCCESS: the stack believes it left). clsact egress runs before the
+      root netem qdisc and before the capture tap, so a stolen packet is neither netem loss nor in the
+      pcap — exactly the visibility of a netem drop.
+    * **Forced drops are a property of the path**, so `NetworkProfile.drop_target`
+      (`none|ch_seg1|ch_seg2|srv_tail`) joins `profile_id` only when not `none` (every existing id is
+      unchanged), each target is its own profile block, and the arms interleave inside it. Non-`none`
+      targets combine with 0 % loss only (`SweepConfig.profiles`). `ch_seg2` is the ClientHello
+      TAIL (the segment completing the record), so a one-segment classical hello has none and
+      records `drop_done = 0`. `srv_tail` is the server's first PSH data segment (the end of its
+      flight's single write; verified on a pcap: the 3rd of 3 segments). Forced-drop trials are
+      excluded from every condition-keyed reader (`fetch_metric_rows`, `fetch_arm_rows`,
+      `fetch_boundary_rows`), because their condition key equals the clean 0 % cell's.
+    * **One object, attached once.** `pqbench/tcbpf.py` loads the object with `bpftool prog loadall
+      … pinmaps` (maps shared by the three programs), attaches `c_egress` (veth-c egress), `s_ingress`
+      and `s_egress` (veth-s) via `nsenter --net` (`ip netns exec` remounts /sys and hides bpffs), and
+      between trials only rewrites the one-entry config map and zeroes the counters. The programs are
+      attached only when the sweep has an `ack_hold` arm or a forced-drop target; otherwise the qdisc
+      path is exactly as before. With the config all-zero (the `base` arm of such a sweep) every
+      program parses and returns `TC_ACT_OK`. A failure to arm or read the programs aborts the sweep:
+      a trial whose drop silently did not happen must never be stored as if it had.
+    * **The withholding rule** (`s_egress`): drop a segment only if it is a pure ACK (no payload,
+      flags == ACK exactly), its options are NOP/EOL/timestamps only (no SACK, MPTCP, MD5, AO), its
+      flow's record head was parsed at ISN+1 (`s_ingress`: first byte 0x16, end = ISN+1+5+len),
+      ISN+1 < ack < record end, fewer than `hold_max = 1` ACKs were already withheld, and less than
+      200 ms have passed since the head arrived. The flow is finished once an ACK covers the record.
+      A lost head means the tail arrives first and is never parsed as a record, so nothing is held
+      (H4's ch_seg1 cell). Counters per trial: `server_acks_withheld`, `server_partial_acks_passed`,
+      `ack_hold_expired`, `tc_ch_record_len`, `drop_done`. Python mirror for the tests:
+      `tcbpf.AckHoldModel` (constants and struct layouts cross-checked against the C source).
+    * **`delack_srv`** sets `TCP_QUICKACK = 0` on the LISTENER before `accept` and again on the accepted
+      socket. The first ClientHello segment usually arrives with the handshake-completing ACK and is
+      processed before `accept` returns, so setting it only after accept is too late; on this kernel
+      the listener's pingpong state is inherited (`server_delack_inherited = 1` in every smoke trial).
+      On the wire (smoke pcaps): with no loss the server sends no partial ACK at all, because the tail
+      arrives before the delayed-ACK timer, so `delack_srv` and `ack_hold` differ only when the tail
+      is lost. pqbench-core treats `ack_hold` as a tag (both peers take the control's socket path)
+      and `delack_srv` as a server-only socket option.
+    * **Schema v6** widens the `recovery_arm` CHECK (old text: v5's, with the `tlp_floor_*` arms;
+      new text: all six arms) and appends the columns above after the v5 ones. SQLite cannot alter
+      a CHECK, so `MIGRATIONS[5]` rebuilds `trials` from its live definition (rows copied with their
+      ids, indexes recreated, `foreign_key_check` before the stamp), in the same transaction as the
+      `ALTER TABLE`s; a v4 file runs both rebuilds in one `migrate()` (tested).
+    * **After review (before any sweep).** (i) An observe-only mode (`cfg.observe`, set on EVERY arm
+      by `TcConfig.for_trial`) counts each pure partial ACK of the ClientHello and times the first
+      one from the head's arrival (`server_partial_acks_seen`, `server_first_partial_ack_us`), so
+      base, delack_srv and ack_hold are compared on the same read-back; it changes no packet. (ii)
+      The programs assume one skb is one segment (offloads off); an skb with `gso_segs > 1` is passed
+      untouched and counted (`tc_gso_skipped`, must be 0). (iii) Record-end validity is a flag bit,
+      not a 0 sentinel: 0 is a legal sequence number. (iv) `srv_tail` records `drop_seq_rel` from the
+      server ISN (learned off the SYN-ACK). (v) `scripts/ackhold_prog_test.py` runs the built object
+      under `BPF_PROG_TEST_RUN` on the model's own scenarios and compares every verdict and counter;
+      on kernel 7.0 it caught a remaining 0-sentinel in `record_end` (fixed), and all 11 scenarios
+      now match. (vi) H3 was re-predicted: at RTT 20 the delayed ACK (~RTT/2 + 40 ms) races the
+      ~42 ms PTO, so delack_srv should be bimodal; at RTT 100 it should equal base. H3 uses
+      client-side metrics only (pingpong mode persists after the handshake). (vii) A double-loss
+      failure criterion covers the GE cells: with the partial ACK withheld, a lost tail plus a lost
+      probe makes the RTO resend the head from `snd_una` (spurious retransmission, DSACK, extra RTT).
+    * **Not done:** the client-mirror program (Spec 1's 2x2 cell) and the safety cells that need
+      features this branch does not add (per-direction rate, double loss). Per-namespace sysctls now
+      exist on main (§13.39) and can be combined with these arms in a later config.
+
 41. **Timing fidelity in a VM: a 1 ms timer keeper against idle-vCPU timer lateness, and a guard
-    against wall-clock steps.** (Numbered 41 because open branches already use 39 -- `tail_guard`,
-    `tlp_floor` -- and 40 -- `ack_hold`, the interop matrix; renumber on merge if another 41 lands
-    first.)
+    against wall-clock steps.** (PR #5; no schema change: the keeper regime and the clock-guard
+    readings live in `runs.notes`, so schema stays at v7.)
     * **The defect.** In the Lima VM (Apple Virtualization.framework, aarch64, 8 vCPUs, kernel
       7.0.0-38, `CONFIG_HZ=1000`, no cpuidle driver: idle is WFI) a 50 ms netem RTT measured a median
       of +5..7 ms high with a p90 near +10 ms, so `check-env`'s ±5 ms self-test failed and every
@@ -2223,8 +2441,10 @@ depend on it, so I7 writes it from the storage contract).
       | idle, six repeats 10 s apart | +4.65 .. +6.8, p90 +8.2 .. +10.3 |
 
       So the offset depends on the delay (proportional, then capped), on the number of late timers
-      in the path, and only on whether the CPU holding the netem timer is idle -- not on placement,
-      netem options, PM QoS or the vCPU count. The proportional-with-cap shape is that of host timer
+      in the path, and on whether the CPU holding the netem timer is idle -- not on placement,
+      netem options or PM QoS. The vCPU count is not ruled out: one vCPU measured +3.0 ms against
+      +4.65 .. +6.8 with eight, but with one vCPU the netem timer's CPU is also busier, so the two
+      effects are not separated. The proportional-with-cap shape is that of host timer
       coalescing applied to the VMM's wait for the guest's timer; that host-side mechanism is an
       inference (`taskinfo` on the VMM needs root on the Mac and was not run).
     * **Why fix it instead of tolerating a stable offset.** The offset is not stable enough to
@@ -2297,3 +2517,218 @@ depend on it, so I7 writes it from the storage contract).
       a timeout or a missing binary all count as unreadable. Nothing stops or reconfigures the guest agent; on
       2026-12-09 this boot had a single SyncTime, at boot. The decision logic is pure and unit-tested
       (`tests/test_timing.py`).
+
+42. **The tail guard: the recovery arm `tail_guard` and its combinations `tail_guard_<arm>` with every
+    other arm (schema v7)** (speculative; built so it is ready if chosen; no sweep has run it). The
+    control and every earlier arm are unchanged: their argv, socket syscalls and byte streams are what
+    they were. Drafted on PR #3 as §13.38 / schema v4, then §13.39 / v5; renumbered to §13.42 / v7 at
+    integration because #2 (§13.38, v4), #6 (§13.39, v5) and #7 (§13.40, v6) merged first and §13.41
+    is held by PR #5 (timing fidelity).
+    * **Mechanism.** Immediately after the client's ClientHello, `pqbench-core` writes a 6-byte TLS 1.3
+      dummy `change_cipher_spec` record (`14 03 03 00 01 01`) as its OWN TCP segment, so that when the
+      hello's last segment is lost a later segment still reaches the server, gets SACKed, and RACK
+      recovers it in ~1 RTT instead of a full RTO. RFC 8446 §5 obliges the server to drop the record
+      unprocessed; Appendix D.4 names "immediately after the first ClientHello" as the dummy CCS's
+      position when early data is offered.
+    * **Arms are a value of `recovery_arm`, not a new axis; combinations are combined arms (integration
+      decision).** `RecoveryArm` gains `tail_guard` and one combined arm per other non-control arm:
+      `tail_guard_rto_low`, `tail_guard_tlp_floor_c`, `tail_guard_tlp_floor_cs`, `tail_guard_ack_hold`
+      and `tail_guard_delack_srv` (underscore, not `+`, following `rto_low` / `pq_only`; the name is
+      always `tail_guard_` + the component's name). Twelve arms in all. The alternative, orthogonal
+      flags (a second `tail_guard` boolean column), was rejected: #6 and #7 both added their
+      interventions as values of the one arm enum with per-component predicates
+      (`lowers_rto_floor`, `late_floor_client`, `late_floor_server`, `delays_server_acks`, the tc
+      `TC_RECOVERY_ARMS` set), and the arm string is in the UNIQUE key, `idx_trials_condition`, the
+      planner's interleaving, every reader's `recovery_arm` filter and the figures' legend. Combined
+      arms keep every one of those working unchanged, so a factorial {guard} x {X} is simply
+      `recovery_arms: [base, tail_guard, X, tail_guard_X]` in the sweep YAML, interleaved inside every
+      netem block like any arm list. The guard is orthogonal by construction:
+      `RecoveryArm::without_tail_guard()` maps `tail_guard_X` -> `X` (`tail_guard` -> `base`), every
+      other predicate is true of a combined arm exactly when it is true of its component (tested on
+      both sides for all twelve arms), and `sends_tail_guard()` is true only on the six guard arms.
+      Python mirrors this (`RecoveryArm.without_tail_guard`, `RecoveryArm.combine(inner,
+      tail_guard=)`, `holds_server_acks`), and `TC_RECOVERY_ARMS` is derived, so the tc program
+      withholds on `ack_hold` and `tail_guard_ack_hold` and nothing else. Every RTO code path still
+      branches on `lowers_rto_floor()`, so `tail_guard`'s socket code IS the control's.
+    * **How the components compose.** The guard lives on the client's write path only
+      (`GuardStream`, outermost layer); the late floor's `FloorStream` restore hook sits under it and
+      sees the same reads, so on `tail_guard_tlp_floor_c` the client floor is still restored on the first
+      server bytes. The server never runs guard code: on `tail_guard_X` it runs `X`'s code
+      (`tlp_floor_cs`'s server restore waits for `tcpi_unacked == 0`, which an early CCS cannot
+      satisfy; `delack_srv` sets `TCP_QUICKACK = 0` as usual). `ack_hold` is a tc program on veth-s that
+      withholds the server's pure partial ACK strictly INSIDE the ClientHello record; the guard is a
+      separate record after it, so the program's record parse, its `ch_seg2` forced drop (the segment
+      completing the ClientHello record) and its counters are unchanged, and a lost hello tail now
+      gets the guard's SACK alongside the withheld ACK. A guard arm in a forced-drop cell is a valid
+      cell: the drop targets name ClientHello / server-flight segments, never the guard. The variant (`guard_ccs`: one record; `guard_ccs_x2`: two separate records)
+      is a run-level parameter like `rto_min_us` (`tail_guard_variant`, `--tail-guard-variant`, client
+      only, passed only on the guard arms), recorded per trial in `trials.tail_guard_variant` as the
+      client REPORTED it.
+    * **rustls's own compatibility CCS is suppressed.** rustls 0.23.45 always emits one dummy CCS when
+      it processes the ServerHello (no option turns it off), and a rustls server accepts at most TWO CCS
+      records per handshake (`TemperCounters::allowed_middlebox_ccs = 2`); a third is fatal
+      (`IllegalMiddleboxChangeCipherSpec`, pinned by `a_third_ccs_is_fatal_to_a_rustls_server`). The
+      guard layer (`tail_guard.rs::GuardStream`, between rustls and the transport) therefore drops the
+      first CCS record rustls writes after the guard. Consequence, verified on the wire: `guard_ccs`
+      sends exactly the same bytes as `base` (the CCS only moves; the Finished flight shrinks from 64 to
+      58 B), `guard_ccs_x2` sends 6 more, and the server never sees more than two CCS records.
+    * **Own segment via `MSG_EOR`, verified on the wire.** `TCP_NODELAY` alone does not stop Linux from
+      appending the guard to the hello's partially filled tail skb if it is still unsent (autocork).
+      The hello (held back until its record is complete, so it is ONE write) and every guard record are
+      sent with `MSG_EOR`; `tcp_sendmsg_locked` marks the skb end-of-record and
+      `tcp_skb_can_collapse_to()` refuses to append to it (also exempting it from autocorking and from
+      retransmission collapsing). `CountingStream` applies the flag on request
+      (`ByteCounters::set_eor`, `ArmTimeout::send_eor`, Linux only) and counts requests vs acceptances;
+      `GuardInfo.eor` is true iff every one was accepted, and on Linux a guard without it FAILS the
+      trial (`config`, exit 2), as does a wrong record count or a write error — a treatment row that ran
+      as the control would poison the comparison. Off Linux the guard is written without the mark,
+      `eor: false`, and not failed (a Mac row is never a dataset row, §13.32).
+    * **Proof per trial (schema v7).** From the client: `guard_records_sent`, `guard_bytes_sent`,
+      `guard_eor_writes`, `guard_compat_ccs_suppressed`, `guard_error` (always NULL in a clean run).
+      From the capture (`capture.pre_reply_ccs`): `pre_reply_ccs_records` = client CCS records that left
+      before the server's first data frame, `pre_reply_ccs_frames` = those alone in a frame. 0/0 on
+      `base` by construction; equal to the guard count when every guard was its own segment. The tap is
+      post-qdisc (§13.4), so under loss they are lower bounds; at 0 % loss they are exact, which is why
+      a guard sweep must keep zero-loss cells.
+    * **Tail loss is classified by TIMING, the same way on every arm (`hello_head_ns`,
+      `hello_tail_ns`).** The tap is post-qdisc on the client (§13.4) and c2s loss happens at that
+      egress, so a dropped hello frame never reaches the capture and its resend is not flagged
+      `is_retransmit` (on `tail_guard` it is out-of-order, on `base` merely a late in-order frame); and
+      `client_tcpi_total_retrans > 0` is neither tail-specific nor arm-neutral (a lost guard counts, and
+      only guard arms have one). `capture.hello_timing` therefore records, per trial, the ns from the
+      first SYN-ACK to the first c2s frame covering the hello's first and last byte. A lost frame shows
+      only as lateness against the zero-loss baseline of its cell (≥ ~1 RTT; a clean hello leaves
+      within ~1 ms of it), and a lost guard -- which lies after the hello's last byte -- moves neither
+      number. `sweep-guard.yaml` defines its tail-loss subset this way (late = baseline + 0.5 RTT,
+      baseline pooled over all arms) and excludes guard-only loss explicitly.
+    * **The guard's cost is server-side.** When only the guard is lost the client still completes on
+      writing its Finished, but the server's TCP holds that Finished (and in real use the first
+      request) behind the 6-byte hole for ~1 RTT or more. Client `handshake_ns` cannot see this, so the
+      pre-registration adds harm criteria on `server_handshake_ns` (pooled over lossy cells, and on the
+      hello-on-time subset where the guard can only cost); a client-side population gain does not count
+      if the server side shows harm.
+    * **Packet-boundary analysis reads the control arm only.** A guard arm adds one c2s data frame per
+      trial; `fetch_boundary_rows` filters `recovery_arm = 'base'` by default so `data_packet_count_c2s`
+      is never pooled across arms.
+    * **`client_hello_bytes`.** The client's value is corrected by the guard bytes (they are written
+      before the first read), so it still means the hello in every arm. The SERVER's
+      `server_client_hello_bytes` is "bytes read before the first write" and may include the guard
+      (observed: 1,755 / 1,761 B for a 1,749 B hello); do not use it as the hello size on guard arms.
+    * **Schema v7 and its migration (`MIGRATIONS[6]`).** v7 appends the ten guard columns after the v6
+      ack_hold / forced-drop columns and widens the `recovery_arm` CHECK from `_RECOVERY_ARM_CHECK_V6`
+      to `_RECOVERY_ARM_CHECK_V7` (the twelve arms, in `RecoveryArm` order; a test pins the two
+      equal). The migration chain is linear: 3 -> 4 (first-flight attribution), 4 -> 5 (TLP-only
+      floor), 5 -> 6 (ack_hold), 6 -> 7 (this). SQLite cannot alter a CHECK, so the step adds the
+      columns with `ALTER TABLE … ADD COLUMN` and
+      then (`Migration.check_rewrite`) rebuilds `trials` from its LIVE definition in `sqlite_master`
+      with only the CHECK text substituted: rows copied with their `trial_id` (so `packets` still
+      points at them), indexes recreated from their stored SQL, `PRAGMA foreign_keys` off for the
+      rebuild and a clean `foreign_key_check` required before the stamp — all in the same single
+      transaction as every other step, so a failure leaves the file as it was (tested). Working from
+      the live definition rather than `schema.sql` keeps the step valid when a later version appends
+      columns of its own. A v3 file migrates through all four steps at once; a v3..v6 file (or a
+      never-stamped one laid out like one) opens for reading with the absent columns as NULL and
+      refuses writes until `pqbench migrate-db --db COPY`. A migrated file matches a fresh v7 schema
+      column for column (tested).
+    * **Interaction with the first-flight attribution (§13.38), and a fix to §13.38 on every arm.**
+      The client's CCS records directly after the ClientHello belong to neither first flight: the
+      guard on the guard arms, rustls's compatibility CCS on every other arm. `PcapAnalyzer` reads
+      that run off the client's byte stream (`ccs_run_after_hello`, any timing) and the runner also
+      passes the guard size the client REPORTED (`tail_guard.bytes_sent`, `None` off the guard arms);
+      `attribute_first_flights(..., guard_bytes=, ccs_bytes=)` then (a) keeps the guard out of the
+      `ch_*` segments, including the fallback without a parsed hello length, where the pre-reply c2s
+      high-water mark is trimmed by a reported guard that rode its own frame(s) (a frame ends exactly
+      where it starts and none straddles that point); and (b) starts the second flight at the first c2s
+      data beyond the hello AND the CCS run that arrives after the first server data, in practice the
+      Finished, which cannot leave before the whole server flight has arrived. PR #2 already ignored c2s
+      data seen before the reply, so a guard that left on time was handled. Two cases were not, and
+      both cut `sf_*` short without any signal (`sf_segments` = the segments seen before the CCS, and a
+      lost server tail read as no loss): (1) a guard netem dropped is the client's tail (the server's
+      ACKs show no hole), so the client's TLP/RTO timer repairs it, independently of the server's data,
+      and the repair can land between server segments; (2) **on `base`**, rustls writes its compat CCS
+      as soon as it processes the ServerHello, i.e. after the server's FIRST segment. When the server's
+      tail is lost (or cwnd-limited), that 6-byte frame reaches the tap mid server flight. Case (2) was
+      found in the VM smoke of this change (20 ms, 5 % loss, 58 base trials: 4 had `sf_segments` = 1 and
+      `sf_lost_segments` = `[]` next to a visible ~400 ms RTO repair of the server tail). No shipped
+      database carries v4 attribution (migrated rows read NULL), so no published number moves. Without
+      a parsed hello length no CCS run can be read off the stream, so on a guard-less arm the fallback
+      skips a lone 6-byte c2s frame that starts exactly at the hello's end and arrives after the first
+      server data (no encrypted record is that short, and a CCS coalesced with the Finished rides a
+      longer frame). **Caveat for the coordinator:** a v4 database written from `main` between #2 and
+      this change carries the pre-fix `sf_*` on late-server-tail trials and migrates to v7 unchanged and
+      unmarked. None is in `data/`; any such sweep must not be cited for `sf_*` unless its pcaps are
+      re-analysed (there is no re-analysis command yet). Tested on synthetic captures
+      (`tests/test_first_flight.py`: `HandshakeFixture(guard_repair_after_s2c=k)`,
+      `HandshakeFixture(compat_ccs_early=True, server_drop=(4,))`, hand-built fallback captures).
+    * **Measured so far (not data).** Loopback: every guard arm (alone and combined; the
+      socket-option combinations on Linux only) × both variants handshake; wire check in
+      throwaway namespaces in the Lima VM (20 ms target RTT, hybrid browser hello): first flight
+      `1448 | 301 | 6` (`guard_ccs`) and `1448 | 301 | 6 | 6` (`guard_ccs_x2`), Finished flight 58 B.
+      A deterministic single-frame drop at the server's ingress (n = 3 per row): tail lost 274–285 ms on
+      `base`, 56–62 ms on `tail_guard`, first segment lost 55–59 ms on `base`. Pre-registered grid:
+      `sweep-guard.yaml` (not run).
+    * **Deployability caveat.** Every TLS 1.3 server must drop the CCS (RFC 8446 §5); rustls accepts at
+      most two per handshake, BoringSSL 32. Other stacks and middleboxes were not tested; `guard_ccs`
+      (one record, the same count as a normal compatibility-mode handshake) is the conservative variant.
+      The out-of-band interop matrix (§13.43, `docs/INTEROP.md`) has since run both variants against
+      OpenSSL, nginx, Go, GnuTLS and rustls servers.
+
+43. **Deployability of a client- or server-side intervention is judged by an out-of-band interop
+    matrix, not by the sweep (`scripts/interop/`, `docs/INTEROP.md`).** (Numbered 43:
+    §13.39 is the TLP-only floor (#6), §13.40 the ack_hold arm (#7), §13.41 is timing
+    fidelity (#5) and §13.42 is the tail guard (#3, integrated as #11).) The sweep only ever pairs
+    pqbench-core with itself, so it cannot say whether an extra record (tail_guard's early CCS) or
+    a changed segmentation breaks *other* TLS stacks. Two instruments:
+    * **Probe (`probe.py`, `matrix.py run`).** Replays a ClientHello **captured from the real
+      client** (pqbench-core, openssl s_client) byte for byte, then writes chosen extra records with
+      a chosen segmentation, against real servers on loopback, and records the server's reaction:
+      ServerHello / HelloRetryRequest, plaintext alert (decoded), encrypted records after the
+      stimulus (by length only), and how the connection ended (open, FIN, RST). Every cell is
+      compared with a control on the same (server, hello): `plain` for stimuli before the server's
+      flight, `junk_after_flight` for the liveness probes. A cell is `same` only if every
+      repetition of both the case and its control produced one identical outcome string
+      (progress, plaintext alerts, record types/lengths after the mark, open/FIN/RST, and the
+      count of every server record by content type, so that a pre-flight case, which has no
+      mark, cannot hide an extra encrypted record from a server that kept the socket open); timings and
+      the raw record list are kept per row but not compared. A probe whose later writes were never
+      sent (the server had already closed) is marked "cut short" and never matches. A cell whose
+      control already failed is `control-fails`, which is not a verdict.
+    * **End to end (`matrix.py e2e`).** A real pqbench-core client binary that knows every arm in
+      `E2E_ARMS` (today: main's build, which has the tail_guard arms, DESIGN §13.42; a new arm must be
+      added there) completes
+      handshakes per arm against the same servers. A TLS 1.3 client finishes before the server has
+      checked its Finished, so each row also carries the server's side where one is observable:
+      rustls's JSON, Go's and GnuTLS's logs. OpenSSL and nginx log nothing on success; for them
+      the evidence is weaker and indirect -- the bytes read after the handshake, which an
+      experiment (`-num_tickets 0` vs 2) identified as OpenSSL's two NewSessionTickets (sent only
+      after it processed the client Finished) plus a close_notify. Each e2e row records the
+      client binary (path, sha256, version, the git commit of its repository), the harness commit
+      and each server's binary and version, because `versions.txt` from `setup.sh` may predate
+      the run.
+    Precision rules:
+    * **Segmentation is enforced on the client and verified on the wire.** TCP_NODELAY + exactly
+      one `send(MSG_EOR)` call per planned write (a short send is recorded as an error, never
+      completed by a second call). `--pcap` matches every probe to its own connection (client
+      port, server port, SYN: ephemeral ports are reused within a run) and checks that each write
+      left as exactly one segment. What the *server's* `read()` sees is timing. The cases that need
+      a part to be read alone put a 100 ms gap before the next write, and the immediate cases are
+      reported as measured over repetitions, never as deterministic.
+    * **Broken servers are labelled models.** `oneread` (the hello must arrive in one read) and
+      `onerecord` (the first read must be exactly one record) are ~50-line Python models of known
+      bug classes, not implementations. They answer a fake ServerHello. Their rows show which
+      *bug class* an intervention would trip, not that any deployed server has the bug.
+    * **The probe never completes a handshake** (it has no key-share secrets). The e2e run is the
+      completion evidence, **for 1-RTT handshakes only**. pqbench-core aborts on a
+      HelloRetryRequest by design, and every e2e hello carries an x25519 key share, so no e2e
+      handshake went through an HRR. Through an HRR the probe shows only the server's reaction up
+      to the HRR (it never sends a second ClientHello). A guard is therefore cleared through an HRR
+      only by counting: rustls allows two CCS per handshake in total, so `guard_ccs_x2` (two before
+      the HRR) is safe there only if the client sends **no** CCS after the second ClientHello
+      (re-sending the guard, or a compatibility CCS before the second hello, makes three, and the
+      probe's `ccs_x2_and_after_flight` row on the HRR hello shows rustls aborting on exactly
+      that). No application data is exchanged and nothing later than the server's first
+      post-handshake records (tickets, close_notify) is observed.
+    * **Not a dataset.** Runs write to a work directory outside the repository and never touch a
+      results database. A run that is cited as evidence is snapshotted (gzipped rows, rendered
+      tables, exact versions) under `docs/interop/run-<date>/`, and `docs/INTEROP.md` records the
+      commands.

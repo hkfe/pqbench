@@ -3,6 +3,7 @@
 use std::net::{SocketAddr, TcpListener};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use super::{
@@ -12,10 +13,12 @@ use super::{
 };
 use crate::config::{HandshakeConfig, build_server_config};
 use crate::counting::CountingStream;
+use crate::delack;
 use crate::error::PqbenchError;
 use crate::result::{Role, TrialResult, ns, unix_now_ns};
-use crate::rto::{self, RecoveryArm};
+use crate::rto;
 use crate::tcpinfo::{read_tcp_info, wait_readable};
+use crate::tlp_floor::{FloorRole, FloorState, FloorStream};
 use crate::transport::Transport;
 
 /// Binds, announces readiness, serves ONE handshake, closes, and reports.
@@ -41,8 +44,10 @@ impl ServerHandshaker {
         }
         let message = result
             .recovery
-            .error
-            .clone()
+            .delack
+            .as_ref()
+            .and_then(|d| d.error.clone())
+            .or_else(|| result.recovery.error.clone())
             .unwrap_or_else(|| "TCP_RTO_MIN_US is not readable".to_string());
         Some(PqbenchError::Config(format!(
             "recovery arm {}: {message}",
@@ -79,9 +84,9 @@ impl Handshaker for ServerHandshaker {
         let local = listener.local_addr()?;
         // The `rto_low` arm installs its floor on the LISTENING socket, BEFORE accept: accepted
         // sockets inherit it, and only then is the floor already in place when Linux takes the
-        // connection's first RTT sample off the SYN/SYN-ACK exchange (see `rto`). `base` touches
-        // nothing here.
-        if self.config.recovery_arm != RecoveryArm::Base {
+        // connection's first RTT sample off the SYN/SYN-ACK exchange (see `rto`). `base` and
+        // the late-floor `tlp_floor_*` arms and `tail_guard` (client-side) touch nothing here.
+        if self.config.recovery_arm.lowers_rto_floor() {
             result.recovery = rto::apply(
                 listener.as_raw_fd(),
                 self.config.recovery_arm,
@@ -90,6 +95,21 @@ impl Handshaker for ServerHandshaker {
             if let Some(e) = self.arm_failure(&result) {
                 return Err(e);
             }
+        }
+        // `delack_srv` puts the LISTENER in delayed-ACK mode before accept, for the same reason:
+        // the first ClientHello segment is usually processed before accept() returns (see
+        // `crate::delack`). Every other arm touches nothing here.
+        let mut delack = self
+            .config
+            .recovery_arm
+            .delays_server_acks()
+            .then(|| delack::apply_listener(listener.as_raw_fd()));
+        if let Some(d) = delack.as_ref().filter(|d| d.error.is_some()) {
+            return Err(PqbenchError::Config(format!(
+                "recovery arm {}: {}",
+                self.config.recovery_arm.as_str(),
+                d.error.clone().unwrap_or_default()
+            )));
         }
         (self.ready_sink)(local);
         result.timestamps.ready_ns = Some(ns(t0.elapsed()));
@@ -126,12 +146,39 @@ impl Handshaker for ServerHandshaker {
         // the one the claim is actually about -- and record the floor IT reports. Normally the
         // value was inherited from the listener and this is just a read; `late_set` records the
         // case where it was not. On `base` this is one read-only getsockopt. Restored in step 5.
-        if self.config.recovery_arm == RecoveryArm::Base {
-            result.recovery = rto::apply(fd, RecoveryArm::Base, self.config.rto_min_us);
+        // `tlp_floor_c` is client-only (this is the read-only `apply` path); `tlp_floor_cs` lowers
+        // the floor on the accepted socket here, after the SYN exchange (DESIGN.md §13.39), and
+        // `FloorStream` restores it when the client's next flight is read. The tail guard is a
+        // client-side intervention: on every `tail_guard_X` arm the server runs `X`'s code.
+        let floor_state = if self.config.recovery_arm.late_floor_server() {
+            let st = FloorState::install(
+                fd,
+                FloorRole::Server,
+                t0,
+                self.config.recovery_arm,
+                self.config.rto_min_us,
+            );
+            result.recovery = st.recovery.clone();
+            Some(Arc::new(Mutex::new(st)))
         } else {
-            rto::confirm(fd, &mut result.recovery);
+            if !self.config.recovery_arm.lowers_rto_floor() {
+                result.recovery = rto::apply(fd, self.config.recovery_arm, self.config.rto_min_us);
+            } else {
+                rto::confirm(fd, &mut result.recovery);
+            }
+            None
+        };
+        if let Some(mut d) = delack.take() {
+            delack::confirm_accepted(fd, &mut d);
+            result.recovery.delack = Some(d);
         }
         if let Some(e) = self.arm_failure(&result) {
+            if let Some(st) = &floor_state
+                && let Ok(mut st) = st.lock()
+            {
+                st.restore("handshake_end");
+                result.recovery = st.recovery.clone();
+            }
             return Ok(result.fail(&e));
         }
         let control = tcp.try_clone().ok();
@@ -139,6 +186,9 @@ impl Handshaker for ServerHandshaker {
         let counters = counting.counters();
         counters.set_deadline(deadline);
         let mut io = self.transport.wrap(counting)?;
+        if let Some(st) = &floor_state {
+            io = Box::new(FloorStream::new(io, Arc::clone(st)));
+        }
         // Runs after accept (READY was printed long ago), so this stays a trial error (`tls`,
         // exit 1) rather than a configuration error; with the default fragment size rustls
         // cannot actually fail here.
@@ -157,6 +207,13 @@ impl Handshaker for ServerHandshaker {
         result.timestamps.first_write_ns = snap.first_write_ns;
         record_negotiation(&mut result, &conn);
         result.tcp_info = read_tcp_info(fd);
+        if let Some(st) = &floor_state
+            && let Ok(mut st) = st.lock()
+        {
+            st.restore("handshake_end");
+            result.recovery = st.recovery.clone();
+            result.tlp_floor = Some(st.info.clone());
+        }
         // Restore the kernel default before the close: the arm is handshake-scoped by design.
         rto::restore(fd, &mut result.recovery);
         if let Err(e) = hs {

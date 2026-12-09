@@ -471,7 +471,7 @@ fn arm_failure(&self, result: &TrialResult) -> Option<PqbenchError> {
 **Step 6 [M] — record it in the JSON result.** In `pqbench-core/src/result.rs`: add the field to
 `TrialResult`, fill a control-arm default in `TrialResult::empty()` (a trial that never reached a
 socket is still a control trial, and the dataset must say so rather than leave the arm unknown), bump
-`SCHEMA_VERSION` (currently **2**; the history is documented in its doc comment — keep that habit),
+`SCHEMA_VERSION` (currently **3**; the history is documented in its doc comment — keep that habit),
 and extend `EXPECTED_KEYS` in the module test, which asserts the exact key *count* as well as the
 presence of every key.
 
@@ -516,17 +516,24 @@ compares them to `PRAGMA table_info` on open:
 - `pqbench/storage/schema.sql`: the new columns, with a comment saying what each one *proves*; add
   the arm column to the `trials` `UNIQUE (…)` key and to `idx_trials_condition`;
 - `pqbench/storage/models.py`: the same fields on the `Trial` dataclass, same names;
-- `pqbench/storage/repository.py`: bump `SCHEMA_VERSION` (currently **4**), and add every new
+- `pqbench/storage/repository.py`: bump `SCHEMA_VERSION` (currently **7**), and add every new
   *numeric* column to `METRIC_COLUMNS` — that frozenset is the whitelist `fetch_metric_rows()` may
   select from, and `tests/test_storage.py` checks it against `PRAGMA table_info(trials)`.
 
-**A migration exists only for purely additive bumps.** If your bump changes a key or a constraint
+**A migration exists only for additive bumps (plus a widened CHECK).** If your bump changes a key
 (as v3 did), it means a **new database file**: `check_schema()` refuses a file whose `PRAGMA
 user_version` is neither 0 nor the current version, naming both. If it only *appends* nullable
 `trials` columns (as v4 did, DESIGN §13.38), register a `Migration` in `repository.MIGRATIONS` (one
 `ALTER TABLE … ADD COLUMN` per column, declarations identical to `schema.sql`, columns appended at
 the end of the table): the old file then stays readable with the new columns as NULL, refuses
-writes, and is upgraded only by an explicit `pqbench migrate-db --db PATH`. Write
+writes, and is upgraded only by an explicit `pqbench migrate-db --db PATH`. A new arm widens the
+`recovery_arm` CHECK, which SQLite cannot alter: give the step a `check_rewrite=(old, new)` (as v5
+did for the `tlp_floor_*` arms, DESIGN §13.39, v6 for `ack_hold`/`delack_srv`, §13.40, and v7 for the
+`tail_guard*` arms, §13.42) and `migrate()` rebuilds `trials` from its live
+definition with that text substituted, ids and packets preserved, in the same transaction. If your
+intervention should compose with an existing one, add a combined arm the way §13.42 did
+(`tail_guard_<arm>`: one enum value, decomposed by predicates such as `without_tail_guard`) rather
+than a second arm column. Write
 this in your config header the way `sweep-arms.yaml` does ("A NEW DATABASE IS REQUIRED… Use
 `--db results-arms.db`"), and leave the old databases frozen as baselines.
 
@@ -856,6 +863,15 @@ Every item is here because this project got it wrong at least once.
 - [ ] **9. Write the limitations section as specifics, not hedges.** One machine, one kernel, one
       emulated network; which axes were fixed; which intervals span zero; which counters mean
       something other than their name; and an explicit list of claims the dataset **cannot** support.
+- [ ] **10. If the intervention changes what goes on the wire, check it against other TLS stacks.**
+      The sweep only pairs pqbench-core with itself. Extra records, moved records or a new
+      segmentation need the interop matrix (`scripts/interop/`, `docs/INTEROP.md`, DESIGN §13.43):
+      add a probe case (or a `--plan`), add your arm's client flags to `E2E_ARMS` in
+      `scripts/interop/matrix.py` (e2e only runs the arms listed there), and run
+      `matrix.py e2e --client <your build>` for complete handshakes per arm (1-RTT only:
+      pqbench-core aborts on a HelloRetryRequest, so an HRR path must be argued from the probe
+      rows and the server's CCS limits). The matrix found that a third CCS is fatal to rustls and that an early CCS
+      is fatal to all three TLS 1.2 servers tested. The sweep could not have shown either.
 
 ---
 

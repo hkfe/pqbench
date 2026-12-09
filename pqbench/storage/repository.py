@@ -120,6 +120,10 @@ class ArmMetricRow(NamedTuple):
     cert_profile: str
     values: dict[str, float | int | None]
 
+FORCED_DROP_NONE: Final[str] = "none"
+"""``trials.drop_target`` of an ordinary (not forced-drop) trial."""
+
+
 class FirstFlightRow(NamedTuple):
     """One measured trial's first-flight loss attribution (schema v4, DESIGN §13.38) with its condition.
 
@@ -139,6 +143,8 @@ class FirstFlightRow(NamedTuple):
     tcp_connect_ns: int | None
     handshake_ns: int | None
     attribution: dict[str, Any]
+    #: the trial's forced drop (schema v6; ``"none"`` on an ordinary trial and on older databases)
+    drop_target: str = FORCED_DROP_NONE
 
 
 class BoundaryMetricRow(NamedTuple):
@@ -165,7 +171,7 @@ _FINAL_STATUSES: Final[frozenset[str]] = frozenset({"finished", "aborted"})
 """The statuses :meth:`ResultRepository.finish_run` may set; only :meth:`ResultRepository.reopen_run`
 returns a run to ``running`` (otherwise a row could carry ``finished_at`` while still ``running``)."""
 
-SCHEMA_VERSION: Final[int] = 4
+SCHEMA_VERSION: Final[int] = 7
 """Stamped into ``PRAGMA user_version`` by :meth:`ResultRepository.init_schema`.
 
 History: 1 = initial schema; 2 = ``profile_verifications.rtt_quantum_ms`` (the print resolution of
@@ -184,6 +190,23 @@ nullable columns APPENDED to ``trials``, so -- unlike v3 -- this bump has a migr
 (:data:`MIGRATIONS`): ``ALTER TABLE trials ADD COLUMN`` for each, run only by an explicit
 :meth:`ResultRepository.migrate`.  Migrated rows carry NULL in the new columns (their pcaps were
 analysed before the attribution existed); a v3 file opens read-only-compatible without migrating.
+5 = the TLP-only floor (DESIGN §13.39): the ``trials.recovery_arm`` CHECK admits ``tlp_floor_c`` and
+``tlp_floor_cs``, and the :data:`V5_TRIAL_COLUMNS` (APPENDED after the v4 ones) record the late
+floor's read-backs, the kernel timer state at set and restore, and the per-namespace sysctl overrides
+of the block.  SQLite cannot alter a CHECK constraint, so the v4 -> v5 step REBUILDS ``trials`` from
+its live definition (every row copied with its ``trial_id``; ``packets`` keeps pointing at the same
+ids) in the same single transaction as every other step.  A v3 or v4 file opens read-only-compatible
+without migrating.
+6 = the ack_hold arm and the forced-drop cells (DESIGN §13.40): the ``trials.recovery_arm`` CHECK
+also admits ``ack_hold`` and ``delack_srv``, and the :data:`V6_TRIAL_COLUMNS` (APPENDED after the v5
+ones) record each trial's forced drop and the tc programs' counters.  Like v4 -> v5, the v5 -> v6 step
+REBUILDS ``trials`` from its live definition with the widened CHECK, in the same single transaction.
+7 = the tail guard (DESIGN §13.42): the ``trials.recovery_arm`` CHECK also admits ``tail_guard`` and
+the combined ``tail_guard_<arm>`` arms (``rto_low``, ``tlp_floor_c``, ``tlp_floor_cs``, ``ack_hold``,
+``delack_srv``), and the :data:`V7_TRIAL_COLUMNS` evidence columns (APPENDED after the v6 ones) record
+what the client's guard wrote, what the capture saw, and the arm-agnostic tail-loss timestamps.  Like
+v5 -> v6, the v6 -> v7 step REBUILDS ``trials`` from its live definition with the widened CHECK.  (The
+tail-guard branch drafted this as v5 / §13.39; it was renumbered when #6 and #7 took v5 and v6 first.)
 
 The column comparison in :meth:`ResultRepository.check_schema` is the primary compatibility
 guard: databases created before this stamp existed carry ``user_version`` 0, which is
@@ -191,6 +214,38 @@ indistinguishable from a current, never-stamped one. Any other value that differ
 :data:`SCHEMA_VERSION` is refused, naming both versions, so a file written by a newer pqbench
 (or, once this number is bumped, by an older one) never reaches the generated INSERT/SELECT.
 """
+
+_V5_TRIAL_DECLS: Final[tuple[tuple[str, str], ...]] = (
+    ("client_rto_min_restored_us", "INTEGER"), ("server_rto_min_restored_us", "INTEGER"),
+    ("client_floor_restore_trigger", "TEXT"), ("server_floor_restore_trigger", "TEXT"),
+    ("client_floor_window_ns", "INTEGER"),
+    ("client_tcpi_rto_at_set_us", "INTEGER"), ("client_tcpi_rto_at_restore_us", "INTEGER"),
+    ("client_tcpi_rttvar_at_restore_us", "INTEGER"),
+    ("server_tcpi_rto_at_restore_us", "INTEGER"), ("server_tcpi_unacked_at_restore", "INTEGER"),
+    ("client_floor_before_restore_us", "INTEGER"), ("server_floor_before_restore_us", "INTEGER"),
+    ("client_tcpi_backoff_at_restore", "INTEGER"), ("server_tcpi_rto_at_set_us", "INTEGER"),
+    ("server_tcpi_backoff_at_restore", "INTEGER"),
+    ("client_sysctls", "TEXT"), ("server_sysctls", "TEXT"),
+)
+"""The schema-v5 ``trials`` columns exactly as ``schema.sql`` declares them, in table order."""
+
+V5_TRIAL_COLUMNS: Final[tuple[str, ...]] = tuple(name for name, _ in _V5_TRIAL_DECLS)
+"""The ``trials`` columns schema v5 (the TLP-only floor) added, in table order.  A v4 database lacks exactly these."""
+
+V6_TRIAL_COLUMNS: Final[tuple[str, ...]] = (
+    "drop_target", "drop_done", "server_acks_withheld", "server_partial_acks_passed", "ack_hold_expired",
+    "tc_ch_record_len", "server_delack", "server_delack_inherited", "server_partial_acks_seen",
+    "server_first_partial_ack_us", "drop_seq_rel", "tc_gso_skipped",
+)
+"""The ``trials`` columns schema v6 (ack_hold, forced drops) added, in table order.  A v5 database lacks exactly these."""
+
+V7_TRIAL_COLUMNS: Final[tuple[str, ...]] = (
+    "tail_guard_variant", "guard_records_sent", "guard_bytes_sent", "guard_eor_writes",
+    "guard_compat_ccs_suppressed", "guard_error", "pre_reply_ccs_records", "pre_reply_ccs_frames",
+    "hello_head_ns", "hello_tail_ns",
+)
+"""The ``trials`` columns schema v7 (the tail guard) added, in table order.  A v6 database lacks exactly these."""
+
 
 METRIC_COLUMNS: Final[frozenset[str]] = frozenset({
     # condition / configuration (numeric)
@@ -226,6 +281,19 @@ METRIC_COLUMNS: Final[frozenset[str]] = frozenset({
     "ch_segments", "ch_lost_count", "ch_head_lost", "ch_tail_lost", "ch_recovery_delay_us",
     "sf_segments", "sf_lost_count", "sf_head_lost", "sf_tail_lost", "sf_recovery_delay_us",
     "syn_retransmits", "synack_retransmits", "syn_phase_loss", "syn_rtt_us",
+    # TLP-only floor (schema v5): the late floor's read-backs and the kernel timer state
+    "client_rto_min_restored_us", "server_rto_min_restored_us", "client_floor_window_ns",
+    "client_tcpi_rto_at_set_us", "client_tcpi_rto_at_restore_us", "client_tcpi_rttvar_at_restore_us",
+    "server_tcpi_rto_at_restore_us", "server_tcpi_unacked_at_restore",
+    "client_floor_before_restore_us", "server_floor_before_restore_us",
+    "client_tcpi_backoff_at_restore", "server_tcpi_rto_at_set_us", "server_tcpi_backoff_at_restore",
+    # ack_hold arm and forced drops (schema v6): the tc programs' per-trial counters
+    "drop_done", "server_acks_withheld", "server_partial_acks_passed", "ack_hold_expired", "tc_ch_record_len",
+    "server_delack", "server_delack_inherited", "server_partial_acks_seen", "server_first_partial_ack_us",
+    "drop_seq_rel", "tc_gso_skipped",
+    # tail guard (schema v7): what the client's guard wrote, and the capture's wire proof
+    "guard_records_sent", "guard_bytes_sent", "guard_eor_writes", "guard_compat_ccs_suppressed",
+    "pre_reply_ccs_records", "pre_reply_ccs_frames", "hello_head_ns", "hello_tail_ns",
     # bookkeeping
     "server_port", "client_port", "wall_clock_ns", "client_exit_code", "server_exit_code",
 })
@@ -259,7 +327,46 @@ class Migration(NamedTuple):
     added_columns: Mapping[str, frozenset[str]]
     """Table -> columns the step adds (what a database at ``from_version`` legitimately lacks)."""
     statements: tuple[str, ...]
+    check_rewrite: tuple[str, str] | None = None
+    """``(old, new)`` CHECK text for ``trials``, applied AFTER ``statements``.  SQLite cannot alter a
+    CHECK in place, so :meth:`ResultRepository.migrate` rebuilds the table from its LIVE definition
+    (``sqlite_master``, i.e. whatever earlier steps left) with exactly this text substituted, copies
+    every row with its ``trial_id``, and requires a clean ``PRAGMA foreign_key_check`` before stamping.
+    Working from the live definition (not ``schema.sql``) keeps the step valid when later versions add
+    columns of their own."""
 
+
+_RECOVERY_ARM_CHECK_V3: Final[str] = "CHECK (recovery_arm IN ('base','rto_low'))"
+_RECOVERY_ARM_CHECK_V5: Final[str] = "CHECK (recovery_arm IN ('base','rto_low','tlp_floor_c','tlp_floor_cs'))"
+
+
+_V6_TRIAL_DECLS: Final[tuple[tuple[str, str], ...]] = (
+    ("drop_target", "TEXT"), ("drop_done", "INTEGER"), ("server_acks_withheld", "INTEGER"),
+    ("server_partial_acks_passed", "INTEGER"), ("ack_hold_expired", "INTEGER"), ("tc_ch_record_len", "INTEGER"),
+    ("server_delack", "INTEGER"), ("server_delack_inherited", "INTEGER"),
+    ("server_partial_acks_seen", "INTEGER"), ("server_first_partial_ack_us", "INTEGER"),
+    ("drop_seq_rel", "INTEGER"), ("tc_gso_skipped", "INTEGER"),
+)
+assert tuple(name for name, _ in _V6_TRIAL_DECLS) == V6_TRIAL_COLUMNS
+
+_RECOVERY_ARM_CHECK_V6: Final[str] = (
+    "CHECK (recovery_arm IN ('base','rto_low','tlp_floor_c','tlp_floor_cs','ack_hold','delack_srv'))"
+)
+
+
+_V7_TRIAL_DECLS: Final[tuple[tuple[str, str], ...]] = (
+    ("tail_guard_variant", "TEXT"), ("guard_records_sent", "INTEGER"), ("guard_bytes_sent", "INTEGER"),
+    ("guard_eor_writes", "INTEGER"), ("guard_compat_ccs_suppressed", "INTEGER"), ("guard_error", "TEXT"),
+    ("pre_reply_ccs_records", "INTEGER"), ("pre_reply_ccs_frames", "INTEGER"),
+    ("hello_head_ns", "INTEGER"), ("hello_tail_ns", "INTEGER"),
+)
+assert tuple(name for name, _ in _V7_TRIAL_DECLS) == V7_TRIAL_COLUMNS
+
+_RECOVERY_ARM_CHECK_V7: Final[str] = (
+    "CHECK (recovery_arm IN ('base','rto_low','tlp_floor_c','tlp_floor_cs','ack_hold','delack_srv',"
+    "'tail_guard','tail_guard_rto_low','tail_guard_tlp_floor_c','tail_guard_tlp_floor_cs',"
+    "'tail_guard_ack_hold','tail_guard_delack_srv'))"
+)
 
 MIGRATIONS: Final[Mapping[int, Migration]] = MappingProxyType({
     3: Migration(
@@ -267,9 +374,39 @@ MIGRATIONS: Final[Mapping[int, Migration]] = MappingProxyType({
         added_columns=MappingProxyType({"trials": frozenset(name for name, _ in _V4_TRIAL_COLUMNS)}),
         statements=tuple(f"ALTER TABLE trials ADD COLUMN {name} {decl}" for name, decl in _V4_TRIAL_COLUMNS),
     ),
+    4: Migration(
+        from_version=4,
+        added_columns=MappingProxyType({"trials": frozenset(V5_TRIAL_COLUMNS)}),
+        statements=tuple(f"ALTER TABLE trials ADD COLUMN {name} {decl}" for name, decl in _V5_TRIAL_DECLS),
+        check_rewrite=(_RECOVERY_ARM_CHECK_V3, _RECOVERY_ARM_CHECK_V5),
+    ),
+    5: Migration(
+        from_version=5,
+        added_columns=MappingProxyType({"trials": frozenset(V6_TRIAL_COLUMNS)}),
+        statements=tuple(f"ALTER TABLE trials ADD COLUMN {name} {decl}" for name, decl in _V6_TRIAL_DECLS),
+        check_rewrite=(_RECOVERY_ARM_CHECK_V5, _RECOVERY_ARM_CHECK_V6),
+    ),
+    6: Migration(
+        from_version=6,
+        added_columns=MappingProxyType({"trials": frozenset(V7_TRIAL_COLUMNS)}),
+        statements=tuple(f"ALTER TABLE trials ADD COLUMN {name} {decl}" for name, decl in _V7_TRIAL_DECLS),
+        check_rewrite=(_RECOVERY_ARM_CHECK_V6, _RECOVERY_ARM_CHECK_V7),
+    ),
 })
 """Registered schema migrations keyed by the version they upgrade FROM.  Only additive, nullable
-columns qualify; v1 -> v2 -> v3 changed a UNIQUE key and have none (regenerate those databases)."""
+columns (plus, v4 -> v5, a WIDENED CHECK) qualify; v1 -> v2 -> v3 changed a UNIQUE key and have none
+(regenerate those databases)."""
+
+
+def _chain_added_columns(chain: Sequence[Migration] | None) -> dict[str, frozenset[str]] | None:
+    """Table -> every column the steps of ``chain`` add together (``None`` for no chain)."""
+    if chain is None:
+        return None
+    added: dict[str, set[str]] = {}
+    for step in chain:
+        for table, columns in step.added_columns.items():
+            added.setdefault(table, set()).update(columns)
+    return {table: frozenset(columns) for table, columns in added.items()}
 
 
 def _migration_chain(version: int) -> list[Migration] | None:
@@ -366,6 +503,8 @@ class ResultRepository:
         self._snapshot_depth = 0
         self._absent: dict[str, frozenset[str]] = {}
         """Model columns an older, migratable database lacks (set by :meth:`check_schema`)."""
+        self._absent_from_version: int | None = None
+        """The schema version that older layout corresponds to (inferred when ``user_version`` is 0)."""
 
     @classmethod
     def open_read_only(cls, path: Path | str, *, timeout_s: float = 2.0,
@@ -498,18 +637,66 @@ class ResultRepository:
         if not self._absent:
             return []
         version = self.schema_version()
-        chain = _migration_chain(version if version else min(MIGRATIONS))
+        from_version = self._absent_from_version if self._absent_from_version is not None else version
+        chain = _migration_chain(from_version)
         if chain is None:  # pragma: no cover - check_schema only admits a migratable file
-            raise StorageError(f"database {self._path}: no migration from schema version {version}")
-        with self._transaction("migrate") as tx:
-            tx.execute("BEGIN IMMEDIATE")
-            for step in chain:
-                for statement in step.statements:
-                    tx.execute(statement)
-            tx.execute(f"PRAGMA user_version = {SCHEMA_VERSION:d}")
+            raise StorageError(f"database {self._path}: no migration from schema version {from_version}")
+        rebuilds = any(step.check_rewrite is not None for step in chain)
+        if rebuilds:
+            # a table rebuild DROPs trials while packets still reference it: foreign-key enforcement
+            # must be off (it cannot change inside a transaction), and foreign_key_check proves the
+            # rebuilt table still satisfies every reference before anything is committed
+            conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            with self._transaction("migrate") as tx:
+                tx.execute("BEGIN IMMEDIATE")
+                for step in chain:
+                    for statement in step.statements:
+                        tx.execute(statement)
+                    if step.check_rewrite is not None:
+                        self._rebuild_trials(tx, *step.check_rewrite)
+                if rebuilds:
+                    broken = tx.execute("PRAGMA foreign_key_check").fetchall()
+                    if broken:
+                        raise StorageError(f"migrate: foreign key check failed after the rebuild ({len(broken)} rows)")
+                tx.execute(f"PRAGMA user_version = {SCHEMA_VERSION:d}")
+        finally:
+            if rebuilds:
+                conn.execute("PRAGMA foreign_keys = ON")
+        _LOG.info("migrated %s from schema v%d to v%d", self._path, from_version, SCHEMA_VERSION)
         self._absent = {}
+        self._absent_from_version = None
         self.check_schema()
         return [step.from_version + 1 for step in chain]
+
+    def _rebuild_trials(self, tx: sqlite3.Connection, old_check: str, new_check: str) -> None:
+        """Rebuild ``trials`` from its LIVE definition with ``old_check`` replaced by ``new_check``.
+
+        Every row is copied with its ``trial_id`` (so ``packets`` keeps pointing at the same ids), the
+        old table is dropped, the new one renamed into place, and every index the old table carried
+        is recreated from its own stored definition.  Runs inside :meth:`migrate`'s transaction.
+        """
+        row = tx.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'trials'").fetchone()
+        ddl = str(row[0]) if row is not None else ""
+        if ddl.count(old_check) != 1:
+            raise StorageError(
+                f"migrate: database {self._path}: trials does not carry the expected constraint {old_check!r} "
+                "exactly once; refusing to rebuild it"
+            )
+        head = ddl.index("(")
+        new_ddl = "CREATE TABLE trials_rebuild " + ddl[head:].replace(old_check, new_check)
+        indexes = [
+            str(r[0]) for r in tx.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'trials' AND sql IS NOT NULL"
+            ).fetchall()
+        ]
+        columns = ", ".join(str(r[1]) for r in tx.execute("PRAGMA table_info(trials)").fetchall())
+        tx.execute(new_ddl)
+        tx.execute(f"INSERT INTO trials_rebuild ({columns}) SELECT {columns} FROM trials")
+        tx.execute("DROP TABLE trials")
+        tx.execute("ALTER TABLE trials_rebuild RENAME TO trials")
+        for index in indexes:
+            tx.execute(index)
 
     def _require_current(self, what: str) -> None:
         """``StorageError`` when the database is an older schema that must be migrated before any write."""
@@ -697,25 +884,35 @@ class ResultRepository:
                 f"database {self._path} has schema version {version}, this pqbench expects {SCHEMA_VERSION}; "
                 "there is no automatic migration, use a fresh database file"
             )
-        if version == 0:  # never stamped: it may still be laid out like a migratable older version
-            chain = _migration_chain(min(MIGRATIONS)) if MIGRATIONS else None
-        tolerated: dict[str, set[str]] = {}
-        for step in chain or ():
-            for table, columns in step.added_columns.items():
-                tolerated.setdefault(table, set()).update(columns)
         existing = set(self.table_names())
-        problems: list[str] = []
-        absent: dict[str, frozenset[str]] = {}
+        missing_by_table: dict[str, frozenset[str]] = {}
         for table, expected in _TABLE_COLUMNS.items():
             if table not in existing:
                 continue
             present = set(self.table_columns(table))
-            missing = [column for column in expected if column not in present]
-            if missing and set(missing) == tolerated.get(table):
-                absent[table] = frozenset(missing)  # an older, migratable layout: readable, not writable
-            elif missing:
-                problems.append(f"table {table!r} is missing columns {', '.join(missing)}")
-        self._absent = absent
+            missing = frozenset(column for column in expected if column not in present)
+            if missing:
+                missing_by_table[table] = missing
+        # never stamped: it may still be laid out like ANY migratable older version -- the one whose
+        # chain adds exactly the missing columns
+        starts = [version] if version else sorted(MIGRATIONS)
+        from_version: int | None = None
+        for start in starts:
+            if start == SCHEMA_VERSION:
+                break
+            if missing_by_table == _chain_added_columns(_migration_chain(start)):
+                from_version = start
+                break
+        if missing_by_table and from_version is not None:
+            self._absent = missing_by_table  # an older, migratable layout: readable, not writable
+            self._absent_from_version = from_version
+            return
+        self._absent = {}
+        self._absent_from_version = None
+        problems = [
+            f"table {table!r} is missing columns {', '.join(c for c in _TABLE_COLUMNS[table] if c in missing)}"
+            for table, missing in missing_by_table.items()
+        ]
         if problems:
             raise StorageError(
                 f"database {self._path} has an incompatible schema ({'; '.join(problems)}); "
@@ -1101,6 +1298,19 @@ class ResultRepository:
         missing = self._absent.get("trials", frozenset())
         return "".join(f", NULL AS {m}" if m in missing else f", {m}" for m in selected)
 
+    def _ordinary_trials(self) -> str:
+        """`` AND <not a forced-drop trial>`` -- or nothing on a database without ``drop_target``.
+
+        Forced-drop cells (DESIGN §13.40) are 0 %-loss profiles whose condition key (latency, loss,
+        ...) is the same as the ordinary 0 % cell's; pooled, one deliberate drop per trial would
+        land in the clean-link distribution.  Every condition-keyed reader excludes them; the
+        mechanism analysis reads them through :meth:`fetch_trials`.
+        """
+        _ = self._connection
+        if "drop_target" in self._absent.get("trials", frozenset()):
+            return ""
+        return f" AND (drop_target IS NULL OR drop_target = '{FORCED_DROP_NONE}')"
+
     def fetch_metric_rows(self, run_id: int, metrics: Sequence[str]) -> list[MetricRow]:
         """Per-trial rows for the analysis layer, **excluding warm-ups and failures**.
 
@@ -1112,7 +1322,8 @@ class ResultRepository:
         extra = self._metric_select(selected)
         sql = (
             "SELECT latency_ms, loss_pct, jitter_ms, kex_group, cert_profile, chain_depth" + extra +
-            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1 ORDER BY trial_id"
+            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1" + self._ordinary_trials() +
+            " ORDER BY trial_id"
         )
         rows = self._query(sql, (run_id,))
         return [
@@ -1139,7 +1350,8 @@ class ResultRepository:
         extra = self._metric_select(selected)
         sql = (
             "SELECT recovery_arm, latency_ms, loss_pct, cert_profile" + extra +
-            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1 ORDER BY trial_id"
+            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1" + self._ordinary_trials() +
+            " ORDER BY trial_id"
         )
         rows = self._query(sql, (run_id,))
         return [
@@ -1153,20 +1365,30 @@ class ResultRepository:
             for r in rows
         ]
 
-    def fetch_boundary_rows(self, run_id: int, metrics: Sequence[str]) -> list[BoundaryMetricRow]:
+    def fetch_boundary_rows(
+        self, run_id: int, metrics: Sequence[str], *, recovery_arm: str | None = "base"
+    ) -> list[BoundaryMetricRow]:
         """Per-trial rows keyed by MTU and kex config, excluding warm-ups and failures.
 
         The packet-boundary split of :meth:`fetch_metric_rows`: each row is
         ``(mtu, kex_group, latency_ms, loss_pct, {metric: value | None})``.  ``metrics`` must be a
         subset of :data:`METRIC_COLUMNS` (``ValueError`` otherwise).
+
+        Only ``recovery_arm`` rows are returned (default ``base``; ``None`` = every arm): the row
+        carries no arm key, and the arms are NOT interchangeable for packet-boundary quantities --
+        a tail-guard arm adds one c2s data frame per trial, which would shift
+        ``data_packet_count_c2s`` if its rows were pooled with the control (DESIGN §13.42).
         """
         selected = self.validate_metrics(metrics)
         extra = self._metric_select(selected)
+        arm_filter = "" if recovery_arm is None else " AND recovery_arm = ?"
+        params: tuple[Any, ...] = (run_id,) if recovery_arm is None else (run_id, recovery_arm)
         sql = (
             "SELECT mtu, kex_group, latency_ms, loss_pct" + extra +
-            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1 ORDER BY trial_id"
+            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1" + arm_filter +
+            self._ordinary_trials() + " ORDER BY trial_id"
         )
-        rows = self._query(sql, (run_id,))
+        rows = self._query(sql, params)
         return [
             BoundaryMetricRow(
                 mtu=int(r["mtu"]),
@@ -1178,23 +1400,29 @@ class ResultRepository:
             for r in rows
         ]
 
-    def fetch_first_flight_rows(self, run_id: int) -> list[FirstFlightRow]:
+    def fetch_first_flight_rows(self, run_id: int, *, include_forced_drops: bool = False) -> list[FirstFlightRow]:
         """Per-trial first-flight loss attribution, **excluding warm-ups and failures**, in trial order.
+
+        Forced-drop trials (DESIGN §13.40) are excluded like in every condition-keyed reader, unless
+        ``include_forced_drops`` (the mechanism analysis of those cells); each row carries its
+        ``drop_target`` either way.
 
         Every schema-v4 attribution column is returned (``*_lost_segments`` as its JSON text,
         ``*_head_lost`` / ``*_tail_lost`` / ``syn_phase_loss`` as ``bool``).  A database that has not
-        been migrated to v4 has no attribution at all and returns ``[]`` rather than a row of NULLs;
+        been migrated to v4 has no attribution at all and returns ``[]`` rather than a row of NULLs (a v4
+        file not yet migrated to v5 has it, and returns its rows);
         a migrated one returns a row per trial, whose attribution is all ``None`` for trials recorded
         before the migration (or without a capture).  Callers telling "no data" from "not migrated"
         should check :attr:`needs_migration`.
         """
-        if self.needs_migration:
-            return []
         columns = [name for name, _ in _V4_TRIAL_COLUMNS]
+        if self.needs_migration and not self._absent.get("trials", frozenset()).isdisjoint(columns):
+            return []  # older than v4: no attribution at all (a v4 file lacking only v5 columns has it)
         sql = (
             "SELECT trial_id, profile_id, latency_ms, loss_pct, mtu, kex_group, cert_profile, recovery_arm, "
-            "tcp_connect_ns, handshake_ns, " + ", ".join(columns) +
-            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1 ORDER BY trial_id"
+            "tcp_connect_ns, handshake_ns" + self._metric_select(("drop_target",)) + ", " + ", ".join(columns) +
+            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1" +
+            ("" if include_forced_drops else self._ordinary_trials()) + " ORDER BY trial_id"
         )
         bools = Trial._BOOL_FIELDS  # noqa: SLF001 - the model owns which columns are 0/1 flags
         out: list[FirstFlightRow] = []
@@ -1207,6 +1435,7 @@ class ResultRepository:
                 recovery_arm=str(r["recovery_arm"]),
                 tcp_connect_ns=r["tcp_connect_ns"], handshake_ns=r["handshake_ns"],
                 attribution=attribution,
+                drop_target=str(r["drop_target"] or FORCED_DROP_NONE),
             ))
         return out
 
@@ -1228,11 +1457,13 @@ class ResultRepository:
         """Distinct ``(latency_ms, loss_pct, jitter_ms, kex_group, cert_profile, chain_depth)`` of a run, sorted.
 
         Every stored trial contributes (warm-ups and failures included) so the list equals
-        the executed grid; :meth:`fetch_metric_rows` is what excludes them.
+        the executed grid; :meth:`fetch_metric_rows` is what excludes them.  Forced-drop trials
+        (DESIGN §13.40) do not: their key equals the clean 0 % cell's, and no condition-keyed reader
+        returns them.
         """
         rows = self._query(
             "SELECT DISTINCT latency_ms, loss_pct, jitter_ms, kex_group, cert_profile, chain_depth "
-            "FROM trials WHERE run_id = ? ORDER BY latency_ms, loss_pct, jitter_ms, kex_group, cert_profile, chain_depth",
+            "FROM trials WHERE run_id = ?" + self._ordinary_trials() + " ORDER BY latency_ms, loss_pct, jitter_ms, kex_group, cert_profile, chain_depth",
             (run_id,),
         )
         return [
@@ -1246,6 +1477,10 @@ __all__ = [
     "METRIC_COLUMNS",
     "RUN_STATUSES",
     "SCHEMA_VERSION",
+    "FORCED_DROP_NONE",
+    "V5_TRIAL_COLUMNS",
+    "V6_TRIAL_COLUMNS",
+    "V7_TRIAL_COLUMNS",
     "ArmMetricRow",
     "BoundaryMetricRow",
     "Condition",

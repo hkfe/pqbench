@@ -220,11 +220,13 @@ class Trial:
     _BOOL_FIELDS: ClassVar[frozenset[str]] = frozenset(
         {"is_warmup", "success", "capture_ok", "server_flight_aligned", "hello_retry_request",
          "recovery_late_set", "ch_head_lost", "ch_tail_lost", "sf_head_lost", "sf_tail_lost",
-         "syn_phase_loss"}
+         "syn_phase_loss", "server_delack", "server_delack_inherited"}
     )
     _JSON_FIELDS: ClassVar[frozenset[str]] = frozenset({"capture_issues", "offered_groups"})
     _STR_FIELDS: ClassVar[frozenset[str]] = frozenset(
-        {"profile_id", "kex_group", "cert_profile", "recovery_arm", "pcap_path"}
+        {"profile_id", "kex_group", "cert_profile", "recovery_arm", "pcap_path",
+         "client_floor_restore_trigger", "server_floor_restore_trigger", "client_sysctls", "server_sysctls",
+         "tail_guard_variant"}
     )
 
     trial_id: int | None = None
@@ -349,6 +351,49 @@ class Trial:
     synack_retransmits: int | None = None
     syn_phase_loss: bool | None = None
     syn_rtt_us: int | None = None
+    # schema v5: the TLP-only floor (DESIGN.md §13.39); NULL where no late floor was installed
+    client_rto_min_restored_us: int | None = None
+    server_rto_min_restored_us: int | None = None
+    client_floor_restore_trigger: str | None = None
+    server_floor_restore_trigger: str | None = None
+    client_floor_window_ns: int | None = None
+    client_tcpi_rto_at_set_us: int | None = None
+    client_tcpi_rto_at_restore_us: int | None = None
+    client_tcpi_rttvar_at_restore_us: int | None = None
+    server_tcpi_rto_at_restore_us: int | None = None
+    server_tcpi_unacked_at_restore: int | None = None
+    client_floor_before_restore_us: int | None = None
+    server_floor_before_restore_us: int | None = None
+    client_tcpi_backoff_at_restore: int | None = None
+    server_tcpi_rto_at_set_us: int | None = None
+    server_tcpi_backoff_at_restore: int | None = None
+    #: per-namespace sysctl overrides read back for the block (JSON object text); NULL = none set
+    client_sysctls: str | None = None
+    server_sysctls: str | None = None
+    # schema v6: the ack_hold arm and the forced-drop cells (DESIGN.md §13.40); see schema.sql.
+    drop_target: str | None = None
+    drop_done: int | None = None
+    server_acks_withheld: int | None = None
+    server_partial_acks_passed: int | None = None
+    ack_hold_expired: int | None = None
+    tc_ch_record_len: int | None = None
+    server_delack: bool | None = None
+    server_delack_inherited: bool | None = None
+    server_partial_acks_seen: int | None = None
+    server_first_partial_ack_us: int | None = None
+    drop_seq_rel: int | None = None
+    tc_gso_skipped: int | None = None
+    # schema v7: the tail guard (DESIGN.md §13.42); NULL on every arm without a guard
+    tail_guard_variant: str | None = None
+    guard_records_sent: int | None = None
+    guard_bytes_sent: int | None = None
+    guard_eor_writes: int | None = None
+    guard_compat_ccs_suppressed: int | None = None
+    guard_error: str | None = None
+    pre_reply_ccs_records: int | None = None
+    pre_reply_ccs_frames: int | None = None
+    hello_head_ns: int | None = None
+    hello_tail_ns: int | None = None
 
     def __post_init__(self) -> None:
         _coerce_fields(self, bool_fields=self._BOOL_FIELDS, json_fields=self._JSON_FIELDS,

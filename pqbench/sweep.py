@@ -24,6 +24,7 @@ trial is captured"); the ``packets``-table decision stays a sweep-level flag.
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import itertools
 import json
@@ -51,6 +52,7 @@ from pqbench.netns import (
     RttTolerance,
     RttVerdict,
     RttVerifier,
+    SYSCTL_OVERRIDE_KEYS,
 )
 from pqbench.profiles import (
     CLIENT_HELLO_EXTRA_RANGE,
@@ -59,15 +61,18 @@ from pqbench.profiles import (
     RTO_MIN_US_RANGE,
     SUPPORTED_MTU,
     CertProfile,
+    DropTarget,
     KexConfig,
     NetworkProfile,
     RecoveryArm,
+    TailGuardVariant,
     TrialConfig,
     effective_mss,
 )
 from pqbench.runner import TrialOutcome, TrialRunner
 from pqbench.storage.models import PacketRecord, ProfileVerification, Trial
 from pqbench.storage.repository import ResultRepository
+from pqbench.tcbpf import TcPrograms, TcTrialStats, sweep_needs_tc
 
 _LOG = logging.getLogger("pqbench.sweep")
 
@@ -95,7 +100,8 @@ _YAML_KEYS: frozenset[str] = frozenset(
         "latencies_ms", "jitter_ms", "losses_pct", "mtu", "mtus", "bandwidth_mbit", "kex_configs", "cert_profiles",
         "chain_depths", "repetitions", "warmup", "capture_packets", "pcap", "rtt_tolerance", "trial_timeout_s",
         "loss_probe", "notes", "recovery_arms", "rto_min_us", "client_hello_extra_bytes",
-        "client_fallback_x25519", "loss_burst_packets",
+        "client_fallback_x25519", "loss_burst_packets", "client_sysctls", "server_sysctls", "drop_targets",
+        "tail_guard_variant",
     }
 )
 
@@ -138,6 +144,26 @@ def _int_tuple(name: str, value: Any) -> tuple[int, ...]:
     return tuple(out)
 
 
+def _sysctl_pairs(name: str, value: Any) -> tuple[tuple[str, str], ...]:
+    """A ``{key: value}`` mapping (or ``(key, value)`` pairs) of namespace sysctl overrides, validated and sorted."""
+    if not value:
+        return ()
+    if isinstance(value, Mapping):
+        items = list(value.items())
+    elif isinstance(value, (list, tuple)) and all(isinstance(p, (list, tuple)) and len(p) == 2 for p in value):
+        items = [tuple(p) for p in value]
+    else:
+        raise ValueError(f"{name} must be a mapping of sysctl name -> value")
+    out: dict[str, str] = {}
+    for key, val in items:
+        if str(key) not in SYSCTL_OVERRIDE_KEYS:
+            raise ValueError(f"{name}: {key!r} is not an allowed override; allowed: {sorted(SYSCTL_OVERRIDE_KEYS)}")
+        if isinstance(val, bool) or not isinstance(val, (int, str)) or not str(val).strip():
+            raise ValueError(f"{name}: {key} must be an integer or a non-empty string, got {val!r}")
+        out[str(key)] = str(val).strip()
+    return tuple(sorted(out.items()))
+
+
 def _str_tuple(name: str, value: Any) -> tuple[str, ...]:
     if isinstance(value, str):
         value = [value]
@@ -169,6 +195,9 @@ class SweepConfig:
     recovery_arms: tuple[RecoveryArm, ...] = (RecoveryArm.BASE,)
     #: ``--rto-min-us`` handed to both ``pqbench-core`` processes (the ``rto_low`` arm's floor)
     rto_min_us: int = DEFAULT_RTO_MIN_US
+    #: ``--tail-guard-variant`` handed to the client on the ``tail_guard*`` arms (DESIGN.md §13.42);
+    #: a run-level constant like ``rto_min_us``, recorded per trial in ``trials.tail_guard_variant``
+    tail_guard_variant: TailGuardVariant = TailGuardVariant.GUARD_CCS
     #: bytes added to every ClientHello to reach browser size (``--client-hello-extra``,
     #: DESIGN.md §13.33); 0 = the minimal hello.  The SAME constant for every kex config, so the
     #: ClientHello still differs between configs only by the key share (§13.6).
@@ -179,6 +208,16 @@ class SweepConfig:
     #: 0 = independent (``loss random``); >= 1 = the same mean loss in Gilbert-Elliott bursts of
     #: this mean length in packets (DESIGN.md §13.37)
     loss_burst_packets: float = 0.0
+    #: per-namespace sysctl overrides applied (and read back) at the start of every profile block,
+    #: e.g. ``{net.ipv4.tcp_early_retrans: 0}`` for the TLP-off ablation (DESIGN.md §13.39).  Only
+    #: ``netns.SYSCTL_OVERRIDE_KEYS``; stored per trial in ``trials.client_sysctls`` / ``server_sysctls``.
+    client_sysctls: tuple[tuple[str, str], ...] = ()
+    server_sysctls: tuple[tuple[str, str], ...] = ()
+    #: deterministic forced-drop cells (DESIGN.md §13.40).  ``none`` is the ordinary cell; every
+    #: other target adds one profile per latency x jitter x MTU at 0 % loss ONLY (a forced drop
+    #: under random loss would confound the mechanism it exists to isolate).  The default keeps
+    #: every existing config's exact meaning.
+    drop_targets: tuple[DropTarget, ...] = (DropTarget.NONE,)
     repetitions: int = 100
     warmup: int = 10
     capture_packets: bool = False  # store per-packet rows in `packets` (SPEC §4.4 opt-in); requires pcap
@@ -197,6 +236,11 @@ class SweepConfig:
         set_(self, "kex_configs", tuple(KexConfig(k) for k in _str_tuple("kex_configs", self.kex_configs)))
         set_(self, "cert_profiles", tuple(CertProfile(c) for c in _str_tuple("cert_profiles", self.cert_profiles)))
         set_(self, "recovery_arms", tuple(RecoveryArm(a) for a in _str_tuple("recovery_arms", self.recovery_arms)))
+        set_(self, "drop_targets", tuple(DropTarget(d) for d in _str_tuple("drop_targets", self.drop_targets)))
+        if not self.drop_targets or len(set(self.drop_targets)) != len(self.drop_targets):
+            raise ValueError(f"drop_targets must be non-empty and free of duplicates: {[d.value for d in self.drop_targets]}")
+        if any(d is not DropTarget.NONE for d in self.drop_targets) and 0.0 not in [float(v) for v in self.losses_pct]:
+            raise ValueError("forced-drop cells run at 0 % loss only: drop_targets other than none need 0 in losses_pct")
         if isinstance(self.mtu, bool) or not isinstance(self.mtu, int):
             raise ValueError("mtu must be an integer")
         set_(self, "mtus", _int_tuple("mtus", self.mtus) if self.mtus else (self.mtu,))
@@ -227,6 +271,13 @@ class SweepConfig:
             raise ValueError("cert_profiles contains duplicates")
         if len(set(self.recovery_arms)) != len(self.recovery_arms):
             raise ValueError("recovery_arms contains duplicates")
+        try:
+            set_(self, "tail_guard_variant", TailGuardVariant(self.tail_guard_variant))
+        except ValueError:
+            raise ValueError(
+                f"tail_guard_variant must be one of {[v.value for v in TailGuardVariant]} "
+                f"(got {self.tail_guard_variant!r})"
+            ) from None
         if isinstance(self.rto_min_us, bool) or not isinstance(self.rto_min_us, int):
             raise ValueError("rto_min_us must be an integer")
         low, high = RTO_MIN_US_RANGE
@@ -253,6 +304,8 @@ class SweepConfig:
         if burst != 0 and not 1.0 <= float(burst) <= MAX_LOSS_BURST_PACKETS:
             raise ValueError(f"loss_burst_packets must be 0 (independent loss) or within [1, {MAX_LOSS_BURST_PACKETS:g}], got {burst}")
         object.__setattr__(self, "loss_burst_packets", float(burst))
+        set_(self, "client_sysctls", _sysctl_pairs("client_sysctls", self.client_sysctls))
+        set_(self, "server_sysctls", _sysctl_pairs("server_sysctls", self.server_sysctls))
         if any(v < 0 for v in self.latencies_ms):
             raise ValueError("latencies_ms must be >= 0")
         if any(v < 0 for v in self.jitter_ms):
@@ -320,13 +373,16 @@ class SweepConfig:
             raise ValueError(f"{path}: {exc}") from exc
 
     def profiles(self) -> list[NetworkProfile]:
-        """``product(latencies, jitter, losses, mtus)`` as profiles; impossible combinations are skipped with a warning."""
+        """``product(latencies, jitter, losses, mtus, drop_targets)`` as profiles; impossible combinations
+        are skipped with a warning.  A forced drop other than ``none`` is only combined with 0 % loss."""
         out: list[NetworkProfile] = []
-        for latency, jitter, loss, mtu in itertools.product(
-            self.latencies_ms, self.jitter_ms, self.losses_pct, self.mtus
+        for latency, jitter, loss, mtu, drop in itertools.product(
+            self.latencies_ms, self.jitter_ms, self.losses_pct, self.mtus, self.drop_targets
         ):
+            if drop is not DropTarget.NONE and loss != 0:
+                continue
             try:
-                out.append(NetworkProfile(latency, jitter, loss, mtu, self.bandwidth_mbit))
+                out.append(NetworkProfile(latency, jitter, loss, mtu, self.bandwidth_mbit, drop))
             except ValueError as exc:
                 _LOG.warning(
                     "skipping profile latency=%g jitter=%g loss=%g mtu=%d: %s", latency, jitter, loss, mtu, exc
@@ -359,8 +415,24 @@ class SweepConfig:
             # `--resume` of an older run is unaffected.
             **({"client_hello_extra_bytes": self.client_hello_extra_bytes} if self.client_hello_extra_bytes else {}),
             **({"client_fallback_x25519": True} if self.client_fallback_x25519 else {}),
+            # Only when a guard arm runs: configs without one keep a byte-identical canonical JSON.
+            **(
+                {"tail_guard_variant": self.tail_guard_variant.value}
+                if any(a.sends_tail_guard for a in self.recovery_arms)
+                else {}
+            ),
             **({"loss_burst_packets": self.loss_burst_packets} if self.loss_burst_packets else {}),
+            # Only when set: configs without overrides keep a byte-identical canonical JSON.
+            **({"client_sysctls": dict(self.client_sysctls)} if self.client_sysctls else {}),
+            **({"server_sysctls": dict(self.server_sysctls)} if self.server_sysctls else {}),
+            **({"drop_targets": [d.value for d in self.drop_targets]}
+               if self.drop_targets != (DropTarget.NONE,) else {}),
         }
+
+    @property
+    def needs_tc_programs(self) -> bool:
+        """Whether the sweep must attach the tc programs (an ``ack_hold`` arm or a forced-drop cell)."""
+        return sweep_needs_tc(self.recovery_arms, self.drop_targets)
 
     def to_json(self) -> str:
         """Canonical JSON (sorted keys) — stored in ``runs.sweep_config_json`` and compared on ``--resume``."""
@@ -701,6 +773,7 @@ class SweepExecutor:
         max_consecutive_config_failures: int = 3,
         capture_failure_abort_fraction: float = 0.05,
         on_trial_stored: Callable[[Path], None] | None = None,
+        tc_factory: Callable[[NamespaceManager], TcPrograms] | None = None,
     ) -> None:
         self._repository = repository
         self._trial_runner_factory = trial_runner_factory
@@ -714,6 +787,7 @@ class SweepExecutor:
         self._max_config_failures = int(max_consecutive_config_failures)
         self._capture_abort_fraction = float(capture_failure_abort_fraction)
         self._on_trial_stored = on_trial_stored
+        self._tc_factory = tc_factory
         self._clock = time.monotonic
 
     def execute(self, plan: Sequence[TrialConfig], run_id: int, *, resume: bool = False) -> SweepResult:
@@ -730,14 +804,14 @@ class SweepExecutor:
         # with pending trials re-runs `warmup` discarded handshakes before its measured trials.
         prewarm = resume
         try:
-            with self._namespace_factory() as ns:
+            with self._namespace_factory() as ns, self._tc_programs(ns) as tc:
                 for profile, block in self._blocks(plan):
                     pending = [(index, trial) for index, trial in block if trial.trial_key not in done]
                     state.skipped += len(block) - len(pending)
                     if not pending:
                         _LOG.info("profile %s: all %d trials already stored, skipping", profile.label(), len(block))
                         continue
-                    self._run_block(ns, profile, pending, run_id, state, prewarm=prewarm)
+                    self._run_block(ns, profile, pending, run_id, state, prewarm=prewarm, tc=tc)
                     prewarm = False
         except SweepAborted as exc:
             reason = exc.reason
@@ -758,6 +832,19 @@ class SweepExecutor:
 
     # ---------------------------------------------------------------- internals
 
+    def _tc_programs(self, ns: NamespaceManager) -> contextlib.AbstractContextManager[TcPrograms | None]:
+        """The tc programs for this namespace pair, attached once for the whole sweep -- or nothing.
+
+        Only a sweep with an ``ack_hold`` arm or a forced-drop cell attaches them; any other sweep
+        runs exactly the qdisc path it always ran (DESIGN.md §13.40).
+        """
+        if not self._config.needs_tc_programs:
+            return contextlib.nullcontext(None)
+        if self._tc_factory is None:
+            raise SweepAborted("TC_PROGRAMS_UNAVAILABLE: the config needs the tc programs (ack_hold arm or "
+                               "drop_targets) but the executor was built without a tc factory")
+        return self._tc_factory(ns)
+
     @staticmethod
     def _blocks(plan: Sequence[TrialConfig]) -> Iterable[tuple[NetworkProfile, list[tuple[int, TrialConfig]]]]:
         """Consecutive runs of the same profile, each with the trials' global plan indices."""
@@ -775,6 +862,7 @@ class SweepExecutor:
         state: _ExecState,
         *,
         prewarm: bool = False,
+        tc: TcPrograms | None = None,
     ) -> None:
         cfg = self._config
         # The MTU is a sweep axis, and `profile_id` includes it, so a block boundary is also an MTU
@@ -783,6 +871,10 @@ class SweepExecutor:
         applied_mtu = ns.set_mtu(profile.mtu)
         if applied_mtu != profile.mtu:  # pragma: no cover - set_mtu raises rather than returning wrong
             raise SweepAborted(f"MTU_NOT_APPLIED {profile.label()}: veths carry {applied_mtu}, want {profile.mtu}")
+        # Namespace sysctl overrides (ablation / safety cells, DESIGN.md §13.39): re-applied and READ
+        # BACK at every block boundary, so each block proves its own setting; the read-back is what
+        # every trial of the block stores.  No command at all when the sweep sets none.
+        sysctls = self._apply_sysctl_overrides(ns, profile)
         with self._netem_factory(ns, profile) as netem:
             verifier = self._rtt_verifier_factory(ns)
             # Two ping-based checks with deliberately different failure policies.  The RTT check is
@@ -815,13 +907,16 @@ class SweepExecutor:
 
             runner = self._trial_runner_factory(ns)
             if prewarm:
-                self._prewarm(ns, runner, pending, run_id, state, netem.configured_rtt_ms)
+                self._prewarm(ns, runner, pending, run_id, state, netem.configured_rtt_ms, tc=tc)
             for index, trial in pending:
                 self._flush_metrics(ns)
+                self._tc_arm(tc, trial)
                 before = self._counters(netem)
                 outcome = self._run_one(runner, trial, index, netem.configured_rtt_ms)
                 after = self._counters(netem)
-                row = build_trial(run_id, trial, outcome, verdict, before, after)
+                tc_stats = self._tc_collect(tc)
+                row = build_trial(run_id, trial, outcome, verdict, before, after, sysctls=sysctls,
+                                  tc_stats=tc_stats)
                 records = self._packet_records(outcome, trial)
                 self._store(row, records)
                 state.executed += 1
@@ -851,6 +946,20 @@ class SweepExecutor:
                         f"CAPTURE_FAILURES: {state.capture_failures}/{state.captured} captures unusable "
                         f"(> {self._capture_abort_fraction:.0%}; last profile {profile.label()})"
                     )
+
+    def _apply_sysctl_overrides(self, ns: NamespaceManager, profile: NetworkProfile) -> tuple[str | None, str | None]:
+        """Apply the configured client/server sysctl overrides; the read-backs as canonical JSON (or ``None``)."""
+        out: list[str | None] = []
+        for ns_name, settings in ((ns.client_ns, self._config.client_sysctls), (ns.server_ns, self._config.server_sysctls)):
+            if not settings:
+                out.append(None)
+                continue
+            try:
+                values = ns.apply_sysctl_overrides(ns_name, settings)
+            except PqbenchError as exc:
+                raise SweepAborted(f"SYSCTL_OVERRIDE_FAILED {profile.label()}: {exc}") from exc
+            out.append(json.dumps(values, sort_keys=True, separators=(",", ":")))
+        return out[0], out[1]
 
     def _loss_probe(self, verifier: RttVerifier, profile: NetworkProfile) -> tuple[RttMeasurement | None, str | None]:
         """``(measurement, None)``, ``(None, None)`` when no probe is due, or ``(None, reason)`` when it failed.
@@ -899,6 +1008,8 @@ class SweepExecutor:
         run_id: int,
         state: _ExecState,
         rtt_ms: float,
+        *,
+        tc: TcPrograms | None = None,
     ) -> None:
         """Resume only: run the first ``warmup`` pending trials once more, discarded.
 
@@ -916,7 +1027,9 @@ class SweepExecutor:
         _LOG.info("resume: %d discarded warm-up handshake(s) before plan index %d", n, first_index)
         for index, trial in pending[:n]:
             self._flush_metrics(ns)
+            self._tc_arm(tc, trial)
             outcome = self._run_one(runner, dataclasses.replace(trial, capture_packets=False), index, rtt_ms)
+            self._tc_collect(tc)
             if outcome.error_kind == "config":
                 state.consecutive_config_failures += 1
                 if state.consecutive_config_failures >= self._max_config_failures:
@@ -1014,6 +1127,26 @@ class SweepExecutor:
             _LOG.warning("tcp_metrics flush failed: %s", exc)
 
     @staticmethod
+    def _tc_arm(tc: TcPrograms | None, trial: TrialConfig) -> None:
+        """Switch the tc programs to ``trial``'s config.  A failure ABORTS: a trial whose forced drop
+        or withholding silently did not run would be stored as if it had."""
+        if tc is None:
+            return
+        try:
+            tc.arm(trial)
+        except Exception as exc:  # noqa: BLE001
+            raise SweepAborted(f"TC_PROGRAMS_ARM_FAILED: {type(exc).__name__}: {exc}") from exc
+
+    @staticmethod
+    def _tc_collect(tc: TcPrograms | None) -> TcTrialStats | None:
+        if tc is None:
+            return None
+        try:
+            return tc.collect()
+        except Exception as exc:  # noqa: BLE001
+            raise SweepAborted(f"TC_PROGRAMS_READ_FAILED: {type(exc).__name__}: {exc}") from exc
+
+    @staticmethod
     def _counters(netem: NetemController) -> tuple[NetemCounters, NetemCounters] | None:
         try:
             return netem.read_counters()
@@ -1106,6 +1239,17 @@ def _recovery_late_set(client: Any, server: Any) -> bool | None:
     return any(present) if present else None
 
 
+def _guard_variant(config: TrialConfig, client: Any) -> str | None:
+    """``trials.tail_guard_variant``: the variant the client REPORTED running, ``None`` off the guard arms.
+
+    Read back from the client's ``tail_guard`` block rather than copied from the sweep config, so a
+    guard arm whose client never reached the handshake (no block) stores NULL, not a claim.
+    """
+    if not config.recovery_arm.sends_tail_guard or client is None:
+        return None
+    return client.guard_variant
+
+
 def build_trial(
     run_id: int,
     config: TrialConfig,
@@ -1113,8 +1257,17 @@ def build_trial(
     verdict: RttVerdict | None,
     netem_before: tuple[NetemCounters, NetemCounters] | None,
     netem_after: tuple[NetemCounters, NetemCounters] | None,
+    *,
+    sysctls: tuple[str | None, str | None] = (None, None),
+    tc_stats: TcTrialStats | None = None,
 ) -> Trial:
-    """Pure mapping ``TrialOutcome`` → ``Trial`` row (one field per ``trials`` column)."""
+    """Pure mapping ``TrialOutcome`` → ``Trial`` row (one field per ``trials`` column).
+
+    ``sysctls`` is the block's (client, server) sysctl-override read-back as JSON text (``None``:
+    no override configured for that namespace).  ``tc_stats`` is the tc programs' per-trial
+    counters, ``None`` when the sweep attached none (the ack_hold / forced-drop columns are then
+    NULL, except ``drop_target``, a property of the profile).
+    """
     profile = config.profile
     client = outcome.client
     server = outcome.server
@@ -1212,6 +1365,42 @@ def build_trial(
         "server_rto_min_us": server.rto_min_us if server else None,
         "recovery_error": _first_recovery_error(client, server),
         "recovery_late_set": _recovery_late_set(client, server),
+        # The TLP-only floor's evidence (schema v5, DESIGN.md §13.39): the floor read back after each
+        # restore, why/when the late floor went back, and the kernel timer state at set and restore
+        # (tcpi_rto at restore is the decoupling signature).  NULL wherever no late floor ran.
+        "client_rto_min_restored_us": client.rto_min_restored_us if client else None,
+        "server_rto_min_restored_us": server.rto_min_restored_us if server else None,
+        "client_floor_restore_trigger": client.floor_restore_trigger if client else None,
+        "server_floor_restore_trigger": server.floor_restore_trigger if server else None,
+        "client_floor_window_ns": client.floor_window_ns if client else None,
+        "client_tcpi_rto_at_set_us": client.tcpi_rto_at_set_us if client else None,
+        "client_tcpi_rto_at_restore_us": client.tcpi_rto_at_restore_us if client else None,
+        "client_tcpi_rttvar_at_restore_us": client.tcpi_rttvar_at_restore_us if client else None,
+        "server_tcpi_rto_at_restore_us": server.tcpi_rto_at_restore_us if server else None,
+        "server_tcpi_unacked_at_restore": server.tcpi_unacked_at_restore if server else None,
+        "client_floor_before_restore_us": client.floor_before_restore_us if client else None,
+        "server_floor_before_restore_us": server.floor_before_restore_us if server else None,
+        "client_tcpi_backoff_at_restore": client.tcpi_backoff_at_restore if client else None,
+        "server_tcpi_rto_at_set_us": server.tcpi_rto_at_set_us if server else None,
+        "server_tcpi_backoff_at_restore": server.tcpi_backoff_at_restore if server else None,
+        "client_sysctls": sysctls[0],
+        "server_sysctls": sysctls[1],
+        # The tail guard's evidence (schema v7, DESIGN.md §13.42): what the CLIENT wrote, read off
+        # its own result -- NULL on every arm without a guard -- and, from the capture, how many CCS
+        # records left before the server's first data frame and how many of them rode ALONE in a
+        # frame (the on-the-wire proof that the guard was its own segment; 0 / 0 on `base`).
+        "tail_guard_variant": _guard_variant(config, client),
+        "guard_records_sent": client.guard_records_sent if client else None,
+        "guard_bytes_sent": client.guard_bytes_sent if client else None,
+        "guard_eor_writes": client.guard_eor_writes if client else None,
+        "guard_compat_ccs_suppressed": client.guard_compat_ccs_suppressed if client else None,
+        "guard_error": client.guard_error if client else None,
+        "pre_reply_ccs_records": capture.pre_reply_ccs_records if capture else None,
+        "pre_reply_ccs_frames": capture.pre_reply_ccs_frames if capture else None,
+        # The arm-agnostic tail-loss classifier (sweep-guard.yaml S1): when the hello's first / last
+        # byte first left the client, from the SYN-ACK, read off the capture.
+        "hello_head_ns": capture.hello_head_ns if capture else None,
+        "hello_tail_ns": capture.hello_tail_ns if capture else None,
         # tcpi_rto: the EFFECTIVE timeout at the end of the handshake -- the proof the arm changed
         # TCP's behaviour, not merely a socket option (~204000 us base vs ~12000 us rto_low).
         "client_tcpi_rto_us": (client.tcp_info or {}).get("rto_us") if client else None,
@@ -1241,7 +1430,30 @@ def build_trial(
         "error_message": outcome.error_message,
     }
     values.update(_first_flight_columns(capture, client, server))
+    values.update(_ack_hold_columns(config, server, tc_stats))
     return _construct(Trial, values)
+
+
+def _ack_hold_columns(config: TrialConfig, server: Any, tc: TcTrialStats | None) -> dict[str, Any]:
+    """The schema-v6 ack_hold / forced-drop columns (DESIGN.md §13.40)."""
+    delack = (server.recovery.get("delack") if server is not None else None) or None
+    return {
+        "drop_target": config.profile.drop_target.value,
+        "drop_done": tc.drops_done if tc is not None else None,
+        "server_acks_withheld": tc.acks_withheld if tc is not None else None,
+        "server_partial_acks_passed": tc.acks_passed_partial if tc is not None else None,
+        "ack_hold_expired": tc.hold_expired if tc is not None else None,
+        "tc_ch_record_len": (tc.ch_record_len if tc.ch_records_seen else None) if tc is not None else None,
+        # observe-only, every arm: what the server's partial ACK did (H3 compares the arms on this)
+        "server_partial_acks_seen": tc.partial_acks_seen if tc is not None else None,
+        "server_first_partial_ack_us": tc.first_partial_ack_us if tc is not None else None,
+        "drop_seq_rel": (tc.drop_seq_rel if tc.drops_done else None) if tc is not None else None,
+        "tc_gso_skipped": tc.gso_skipped if tc is not None else None,
+        "server_delack": (bool(delack.get("accepted_delack")) if isinstance(delack, dict) else None),
+        "server_delack_inherited": (
+            None if not isinstance(delack, dict) or delack.get("inherited") is None else bool(delack["inherited"])
+        ),
+    }
 
 
 def _first_flight_columns(capture: Any, client: Any, server: Any) -> dict[str, Any]:
