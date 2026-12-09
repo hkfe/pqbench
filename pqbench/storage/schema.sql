@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS trials (
   kex_group TEXT NOT NULL,                    -- CONFIG name: classical|hybrid|pq_only (spec column; see decisions)
   kex_group_name TEXT, kex_codepoint INTEGER, -- + negotiated IANA name / codepoint
   cert_profile TEXT NOT NULL, chain_depth INTEGER NOT NULL,
-  recovery_arm TEXT NOT NULL DEFAULT 'base' CHECK (recovery_arm IN ('base','rto_low')),  -- + schema v3: comparative recovery arm
+  recovery_arm TEXT NOT NULL DEFAULT 'base' CHECK (recovery_arm IN ('base','rto_low','tail_guard','tail_guard_rto_low')),  -- + schema v3: comparative recovery arm; v5: the tail_guard arms
   repetition_index INTEGER NOT NULL, is_warmup INTEGER NOT NULL CHECK (is_warmup IN (0,1)),
   tcp_connect_ns INTEGER, handshake_ns INTEGER, total_ns INTEGER,          -- client-side
   server_handshake_ns INTEGER, server_total_ns INTEGER,                     -- +
@@ -93,6 +93,20 @@ CREATE TABLE IF NOT EXISTS trials (
   sf_segments INTEGER, sf_lost_segments TEXT, sf_lost_count INTEGER, sf_head_lost INTEGER, sf_tail_lost INTEGER,
   sf_recovery_mode TEXT CHECK (sf_recovery_mode IN ('fast','tlp','rto','unknown')), sf_recovery_delay_us INTEGER,
   syn_retransmits INTEGER, synack_retransmits INTEGER, syn_phase_loss INTEGER, syn_rtt_us INTEGER,
+  -- + schema v5: the tail guard's audit trail (DESIGN.md §13.39).  tail_guard_variant is the variant
+  -- the CLIENT reported running (NULL on every arm without a guard); guard_records_sent /
+  -- guard_bytes_sent are what it actually wrote; guard_eor_writes is how many of the ClientHello +
+  -- guard writes the kernel accepted MSG_EOR on (the segment-separation guarantee: records_sent + 1
+  -- on a clean trial); guard_compat_ccs_suppressed is rustls's own compatibility CCS the guard layer
+  -- dropped (1 on a completed handshake); guard_error should always be NULL (a failed guard fails the
+  -- trial as config).  pre_reply_ccs_records / pre_reply_ccs_frames come from the CAPTURE: client CCS
+  -- records that left before the server's first data frame, and how many of them rode alone in a
+  -- frame -- the on-the-wire proof the guard was its own segment (0/0 on base; exact at 0 % loss,
+  -- lower bounds under loss because the tap is post-qdisc).
+  tail_guard_variant TEXT, guard_records_sent INTEGER, guard_bytes_sent INTEGER, guard_eor_writes INTEGER,
+  guard_compat_ccs_suppressed INTEGER, guard_error TEXT,
+  pre_reply_ccs_records INTEGER, pre_reply_ccs_frames INTEGER,
+  -- (APPENDED after the v4 columns, like them, so a migrated v4 file and a fresh v5 file agree.)
   UNIQUE (run_id, profile_id, kex_group, cert_profile, chain_depth, recovery_arm, repetition_index)  -- recovery_arm since schema v3
 );
 CREATE INDEX IF NOT EXISTS idx_trials_condition ON trials (run_id, profile_id, kex_group, cert_profile, recovery_arm);

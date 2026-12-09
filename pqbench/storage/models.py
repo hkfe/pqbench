@@ -224,7 +224,7 @@ class Trial:
     )
     _JSON_FIELDS: ClassVar[frozenset[str]] = frozenset({"capture_issues", "offered_groups"})
     _STR_FIELDS: ClassVar[frozenset[str]] = frozenset(
-        {"profile_id", "kex_group", "cert_profile", "recovery_arm", "pcap_path"}
+        {"profile_id", "kex_group", "cert_profile", "recovery_arm", "pcap_path", "tail_guard_variant"}
     )
 
     trial_id: int | None = None
@@ -349,6 +349,15 @@ class Trial:
     synack_retransmits: int | None = None
     syn_phase_loss: bool | None = None
     syn_rtt_us: int | None = None
+    # schema v5: the tail guard (DESIGN.md §13.39); NULL on every arm without a guard
+    tail_guard_variant: str | None = None
+    guard_records_sent: int | None = None
+    guard_bytes_sent: int | None = None
+    guard_eor_writes: int | None = None
+    guard_compat_ccs_suppressed: int | None = None
+    guard_error: str | None = None
+    pre_reply_ccs_records: int | None = None
+    pre_reply_ccs_frames: int | None = None
 
     def __post_init__(self) -> None:
         _coerce_fields(self, bool_fields=self._BOOL_FIELDS, json_fields=self._JSON_FIELDS,

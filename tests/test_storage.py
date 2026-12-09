@@ -46,6 +46,7 @@ from pqbench.storage import (
     iso_utc_now,
     trial_keys,
 )
+from pqbench.storage.repository import V5_TRIAL_COLUMNS
 
 # SPEC.md §4.4 column names, verbatim. The schema must contain every one of them.
 SPEC_RUNS_COLUMNS = (
@@ -168,9 +169,26 @@ def make_verification(run_id: int, **overrides: Any) -> ProfileVerification:
 
 # --- fixtures -----------------------------------------------------------------------------------
 
-def v3_schema_sql() -> str:
-    """The packaged schema as it was at version 3: the schema-v4 attribution block removed."""
+V5_CHECK = "CHECK (recovery_arm IN ('base','rto_low','tail_guard','tail_guard_rto_low'))"
+V3_CHECK = "CHECK (recovery_arm IN ('base','rto_low'))"
+
+
+def v4_schema_sql() -> str:
+    """The packaged schema as it was at version 4: the schema-v5 tail-guard block and CHECK values removed."""
     current = ResultRepository.schema_sql()
+    assert current.count(V5_CHECK) == 1
+    current = current.replace(V5_CHECK, V3_CHECK)
+    start = current.index("  -- + schema v5: the tail guard's audit trail")
+    marker = "so a migrated v4 file and a fresh v5 file agree.)\n"
+    end = current.index(marker, start) + len(marker)
+    older = current[:start] + current[end:]
+    assert "guard_records_sent" not in older and "pre_reply_ccs_frames" not in older and "UNIQUE (run_id" in older
+    return older
+
+
+def v3_schema_sql() -> str:
+    """The packaged schema as it was at version 3: the v5 and v4 blocks removed."""
+    current = v4_schema_sql()
     start = current.index("  -- + schema v4: per-trial FIRST-FLIGHT")
     end = current.index("syn_rtt_us INTEGER,\n", start) + len("syn_rtt_us INTEGER,\n")
     older = current[:start] + current[end:]
@@ -188,7 +206,8 @@ def write_v3_database(path: Path, *, stamp: int = 3, with_trial: bool = True) ->
             run.pop("run_id")
             conn.execute(f"INSERT INTO runs ({', '.join(run)}) VALUES ({', '.join('?' * len(run))})", list(run.values()))
             trial = {k: v for k, v in make_trial(1).to_row().items()
-                     if k != "trial_id" and not k.startswith(("ch_", "sf_", "syn_ret", "synack_", "syn_phase", "syn_rtt"))}
+                     if k != "trial_id" and k not in V5_TRIAL_COLUMNS
+                     and not k.startswith(("ch_", "sf_", "syn_ret", "synack_", "syn_phase", "syn_rtt"))}
             conn.execute(f"INSERT INTO trials ({', '.join(trial)}) VALUES ({', '.join('?' * len(trial))})",
                          list(trial.values()))
         conn.execute(f"PRAGMA user_version = {stamp:d}")
@@ -244,7 +263,7 @@ class TestSchema:
         assert repo.table_names() == ["packets", "profile_verifications", "runs", "trials"]
 
     def test_init_schema_stamps_schema_version(self, repo: ResultRepository, db_path: Path) -> None:
-        assert SCHEMA_VERSION == 4  # 2 rtt_quantum_ms; 3 the recovery arm; 4 first-flight attribution
+        assert SCHEMA_VERSION == 5  # 2 rtt_quantum_ms; 3 the recovery arm; 4 first-flight attribution; 5 the tail guard
         assert repo.schema_version() == SCHEMA_VERSION
         repo.init_schema()  # idempotent: the stamp stays
         assert repo.schema_version() == SCHEMA_VERSION
@@ -415,7 +434,10 @@ class TestSchema:
 # --- runs ---------------------------------------------------------------------------------------
 
 class TestMigration:
-    """Schema v4 (DESIGN §13.38) is the first bump with a migration: additive, explicit, atomic."""
+    """Schema v4 (DESIGN §13.38) is the first bump with a migration: additive, explicit, atomic.
+
+    Since v5 (the tail guard, DESIGN §13.39) a v3 file migrates through both steps in one transaction;
+    ``tests/test_storage_migration.py`` covers the v4 -> v5 rebuild itself."""
 
     V4 = frozenset({
         "ch_segments", "ch_lost_segments", "ch_lost_count", "ch_head_lost", "ch_tail_lost", "ch_recovery_mode",
@@ -425,8 +447,9 @@ class TestMigration:
     })
 
     def test_registered_migration_adds_exactly_the_v4_columns(self) -> None:
-        assert set(MIGRATIONS) == {3}
+        assert set(MIGRATIONS) == {3, 4}
         assert MIGRATIONS[3].added_columns["trials"] == self.V4
+        assert MIGRATIONS[4].added_columns["trials"] == frozenset(V5_TRIAL_COLUMNS)
         assert self.V4 <= set(column_names(Trial))
         from pqbench.capture import FIRST_FLIGHT_COLUMNS
         assert set(FIRST_FLIGHT_COLUMNS) == self.V4  # the capture emits exactly the migrated columns
@@ -464,11 +487,11 @@ class TestMigration:
                 repo.init_schema()  # a sweep against an old file stops here, before touching it
         assert path.read_bytes() == before
 
-    def test_migrate_upgrades_in_place_and_matches_a_fresh_v4_schema(self, tmp_path: Path) -> None:
+    def test_migrate_upgrades_in_place_and_matches_a_fresh_schema(self, tmp_path: Path) -> None:
         path = write_v3_database(tmp_path / "v3.db")
         with ResultRepository(path) as repo:
-            assert repo.migrate() == [4]
-            assert repo.schema_version() == SCHEMA_VERSION == 4 and not repo.needs_migration
+            assert repo.migrate() == [4, 5]
+            assert repo.schema_version() == SCHEMA_VERSION == 5 and not repo.needs_migration
             migrated_types = repo.table_column_types("trials")
             migrated_order = repo.table_columns("trials")
             [old] = repo.fetch_trials(1)
@@ -496,14 +519,14 @@ class TestMigration:
         path = write_v3_database(tmp_path / "v0.db", stamp=0)
         with ResultRepository(path) as repo:
             assert repo.schema_version() == 0 and repo.needs_migration
-            assert repo.migrate() == [4]
-            assert repo.schema_version() == 4
+            assert repo.migrate() == [4, 5]
+            assert repo.schema_version() == 5
 
     def test_failed_migration_leaves_the_file_unchanged(self, tmp_path: Path,
                                                         monkeypatch: pytest.MonkeyPatch) -> None:
         path = write_v3_database(tmp_path / "v3.db")
         broken = MIGRATIONS[3]._replace(statements=(*MIGRATIONS[3].statements[:3], "ALTER TABLE nope ADD COLUMN x"))
-        monkeypatch.setattr(repository_module, "MIGRATIONS", {3: broken})
+        monkeypatch.setattr(repository_module, "MIGRATIONS", {3: broken, 4: MIGRATIONS[4]})
         with ResultRepository(path) as repo:
             with pytest.raises(StorageError):
                 repo.migrate()
