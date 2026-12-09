@@ -226,6 +226,8 @@ PY
     if [ "$cfg" = 0 ]; then clear_qdiscs; else split "$cfg"; fi
     hs idle "$cfg" pq_only
     idle_spin_on $(seq 0 $((ncpu-1))); hs "SCHED_IDLE spin all" "$cfg" pq_only; busy_off
+    # The shipped keeper period (KEEPER_PERIOD_US = 1000), and 0.5 ms for comparison.
+    keeper_on 0.001 $(seq 0 $((ncpu-1))); hs "keeper 0.001s" "$cfg" pq_only; keeper_off
     keeper_on 0.0005 $(seq 0 $((ncpu-1))); hs "keeper 0.0005s" "$cfg" pq_only; keeper_off
   done
 fi
