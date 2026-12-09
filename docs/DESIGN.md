@@ -2139,9 +2139,11 @@ depend on it, so I7 writes it from the storage contract).
       tail as an in-order segment that is simply *late*; neither is ever `is_retransmit`. A segment is
       a first-pass hole when (a) a higher segment of the same flight reached the tap more than RTT/2
       before it (a repair needs the SACK's round trip; less than that is netem-jitter reordering), or
-      (b) it arrived in order more than max(2 ms, RTT/2) after the previous on-time segment — unless it
-      is beyond `initcwnd` and a peer ACK seen up to RTT/2 + that gap earlier clocked it out (a new
-      cwnd burst, not a repair) — or (c), for the first on-time candidate, it is later than the anchor
+      (b) it arrived in order more than max(2 ms, RTT/2) after the previous on-time segment — unless a
+      peer ACK seen at most RTT/2 + that gap earlier clocked it out (a cwnd-limited send: a flight
+      beyond initcwnd, or cwnd = 1 after more than one SYN retransmission, Linux `tcp_init_transfer`;
+      the first VM smoke run mis-read exactly that as a tail loss until this rule stopped being limited
+      to indices ≥ initcwnd) — or (c), for the first on-time candidate, it is later than the anchor
       (client: SYN-ACK + RTT/2 + 5 ms; server: ClientHello completion + RTT/2 + 25 ms for the key
       exchange and signature). Segment boundaries are the start sequence numbers seen on the wire.
     * **Recovery mode** is the first repair's delay behind the time its original would have been seen
@@ -2155,7 +2157,9 @@ depend on it, so I7 writes it from the storage contract).
       `tcp_connect_ns` exceeds the RTT by more than half the 1 s SYN timer, 0 otherwise, NULL when
       neither the pcap nor the connect time can decide.
     * **Known limits.** netem jitter large enough to reorder by more than RTT/2 reads as loss; a lost
-      segment in a later cwnd burst has its delay over-stated by up to an RTT; re-segmented repairs
+      segment in a later cwnd burst has its delay over-stated by up to an RTT; the delay is measured
+      to the first repair that *reached the tap* (if the first repair was dropped too, it includes the
+      backoff); re-segmented repairs
       (a retransmission that collapses two segments) can lower `*_segments` by one. The columns are
       NULL without a capture, and every database written before v4 has no attribution at all.
     * **Migration.** v4 only appends nullable columns, so unlike v3 it has one:

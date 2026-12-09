@@ -1291,7 +1291,6 @@ ClientHello right after connect() returns (sub-ms); the server must first run th
 SYN_RTO_INIT_NS: Final[int] = 1_000_000_000
 """TCP_TIMEOUT_INIT: the SYN / SYN-ACK retransmission timer.  A connect() that took more than half
 of it beyond the RTT lost something in the SYN exchange, even when the pcap cannot show it."""
-DEFAULT_INITCWND: Final[int] = 10
 
 
 def classify_recovery(delay_ns: int | None, rtt_ns: int | None, rto_ns: int | None = None) -> str | None:
@@ -1453,7 +1452,6 @@ def _attribute_flight(
     *,
     anchor_ns: int | None,
     rtt_ns: int | None,
-    initcwnd: int,
 ) -> tuple[FlightAttribution | None, int | None]:
     """Attribute first-pass holes in ``direction``'s flight covering relative bytes ``[1, end)``.
 
@@ -1498,10 +1496,11 @@ def _attribute_flight(
             continue
         if first_ts[i] - first_ts[prev] <= gap_ns:
             continue
-        if i >= initcwnd and any(
-            first_ts[prev] < a < first_ts[i] and first_ts[i] - a <= half_rtt + gap_ns for a in peer_acks
-        ):
-            continue  # cwnd-limited: a new burst clocked out by the peer's ACK, not a repair
+        if any(first_ts[prev] < a < first_ts[i] and first_ts[i] - a <= half_rtt + gap_ns for a in peer_acks):
+            # Clocked out by the peer's ACK (a cwnd-limited send: a large flight beyond initcwnd, or
+            # cwnd = 1 after a SYN timeout -- Linux tcp_init_transfer), not a repair: an ACK-clocked
+            # segment reaches the tap RTT/2 after that ACK, a TLP >= 1.5 RTT + 8 ms, an RTO far later.
+            continue
         late[i] = True
     lost = tuple(i for i in range(n) if late[i])
     delay: int | None = None
@@ -1527,7 +1526,6 @@ def attribute_first_flights(
     *,
     client_hello_bytes: int | None,
     rtt_hint_ns: int | None = None,
-    initcwnd: int = DEFAULT_INITCWND,
 ) -> FirstFlightSummary:
     """Per-trial first-flight loss attribution from one flow's classified frames (DESIGN.md §13.38).
 
@@ -1535,8 +1533,8 @@ def attribute_first_flights(
     ``[1, 1 + client_hello_bytes)``); without it the client flight ends at the c2s high-water mark when
     the first server data arrives.  The server flight is every s2c byte seen before the client's
     second flight (its Finished) starts.  ``rtt_hint_ns`` (the configured RTT) stands in for the SYN
-    RTT when the SYN exchange was repeated.  ``initcwnd`` bounds the first burst of a large server
-    flight: a later segment clocked out by an ACK is a new burst, not a repair.
+    RTT when the SYN exchange was repeated.  A segment clocked out by a peer ACK (cwnd-limited) is a
+    new send, not a repair.
     """
     syn = _syn_phase(packets)
     rtt_ns = syn.syn_rtt_ns if syn.syn_rtt_ns is not None else rtt_hint_ns
@@ -1559,7 +1557,7 @@ def attribute_first_flights(
                    and (first_ch is None or p.timestamp_ns <= first_ch)]
         anchor = synacks[-1] + half_rtt if (synacks and half_rtt is not None) else None
         client, ch_complete_ns = _attribute_flight(
-            packets, C2S, ch_end, anchor_ns=anchor, rtt_ns=rtt_ns, initcwnd=initcwnd)
+            packets, C2S, ch_end, anchor_ns=anchor, rtt_ns=rtt_ns)
 
     server: FlightAttribution | None = None
     second_c2s = next((p.timestamp_ns for p in data
@@ -1569,7 +1567,7 @@ def attribute_first_flights(
     if sf_ends:
         anchor = ch_complete_ns + half_rtt if (ch_complete_ns is not None and half_rtt is not None) else None
         server, _ = _attribute_flight(
-            packets, S2C, max(sf_ends), anchor_ns=anchor, rtt_ns=rtt_ns, initcwnd=initcwnd)
+            packets, S2C, max(sf_ends), anchor_ns=anchor, rtt_ns=rtt_ns)
     return FirstFlightSummary(client, server, syn, rtt_ns)
 
 
@@ -1713,13 +1711,12 @@ class PcapAnalyzer:
         self._log = logging.getLogger(_LOG_NAME)
 
     def analyze(self, pcap_path: Path, server_port: int, *, client_port: int | None = None,
-                rtt_hint_ns: int | None = None, initcwnd: int = DEFAULT_INITCWND) -> CaptureSummary:
+                rtt_hint_ns: int | None = None) -> CaptureSummary:
         """Read, decode, classify and cross-check ``pcap_path`` for the flow to ``server_port``.
 
         ``client_port`` (the Rust client's reported local port) pins the flow when
         given; otherwise it is learned from the first SYN towards ``server_port``.
-        ``rtt_hint_ns`` (the configured RTT) and ``initcwnd`` feed the first-flight loss
-        attribution (:func:`attribute_first_flights`) when the SYN RTT is unusable.
+        ``rtt_hint_ns`` (the configured RTT) feeds the first-flight loss attribution (:func:`attribute_first_flights`) when the SYN RTT is unusable.
         """
         path = Path(pcap_path)
         try:
@@ -1772,7 +1769,7 @@ class PcapAnalyzer:
             anomalies=anomalies,
             packets=flow.packets,
             first_flights=attribute_first_flights(
-                flow.packets, client_hello_bytes=tls.client_hello_bytes, rtt_hint_ns=rtt_hint_ns, initcwnd=initcwnd),
+                flow.packets, client_hello_bytes=tls.client_hello_bytes, rtt_hint_ns=rtt_hint_ns),
         )
 
     def _anomalies(

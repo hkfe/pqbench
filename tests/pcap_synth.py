@@ -110,6 +110,8 @@ class HandshakeFixture:
     segment after it) waits for the timer: ``tail_recovery="rto"`` (RTT + 220 ms, the RTO re-armed
     at the first ACK) or ``"tlp"`` (2 RTT + 8 ms).  ``client_syn_lost`` drops the client's first SYN:
     the tap sees only its repair, one second later (TCP_TIMEOUT_INIT), and nothing else differs.
+    ``ch_cwnd_one`` sends each ClientHello segment only after the previous one's ACK (Linux sets
+    cwnd = 1 after more than one SYN retransmission): a late segment that is NOT a loss.
 
     Client ACKs during the server flight are cumulative: each acknowledges the
     contiguous prefix received so far, so in the ``reorder`` scenario the ACK
@@ -147,6 +149,7 @@ class HandshakeFixture:
     server_drop: tuple[int, ...] = ()
     tail_recovery: str = "rto"  # 'rto' | 'tlp': how a dropped tail segment is repaired
     client_syn_lost: bool = False
+    ch_cwnd_one: bool = False  # cwnd = 1 (after two SYN timeouts): each CH segment waits for the previous one's ACK
 
     # -- derived sizes (so tests can assert against the same numbers) ------
 
@@ -257,6 +260,8 @@ class HandshakeFixture:
         for i, seg in enumerate(ch_segs):
             flags = "PA" if i == len(ch_segs) - 1 else "A"
             sent = t + i * 0.01
+            if self.ch_cwnd_one and i > 0:  # ACK-clocked: the previous segment's ACK made a round trip
+                sent = ch_sent[i - 1] + self.rtt_ms + 2 * eps
             if i in self.ch_drop:
                 sent += self.repair_delay_ms(i, self.ch_drop, len(ch_segs))
             c2s(flags, cseq, sisn + 1, seg, ms=sent + cdelay)
@@ -264,7 +269,7 @@ class HandshakeFixture:
             if self.scenario == "ch_seg_dup" and i == 1:  # ACK for the 2nd segment lost -> RTO retransmit
                 c2s(flags, cseq, sisn + 1, seg, ms=t + cdelay + 210.0)
             cseq += len(seg)
-        if self.ch_drop:  # the server ACKs every arriving segment (cumulative: stops at the first hole)
+        if self.ch_drop or self.ch_cwnd_one:  # the server ACKs every arriving segment (cumulative: stops at the first hole)
             got: set[int] = set()
             for i in sorted(range(len(ch_segs)), key=lambda k: ch_sent[k]):
                 got.add(i)

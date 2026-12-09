@@ -132,6 +132,17 @@ def test_synack_lost_shows_a_visible_syn_repeat(tmp_path: Path) -> None:
 # ------------------------------------------------------------------------------------------------
 
 
+def test_ack_clocked_segment_after_syn_timeouts_is_not_a_loss(tmp_path: Path) -> None:
+    """cwnd = 1 after two SYN timeouts: the second segment waits an RTT for the first one's ACK.
+
+    Seen in the first VM smoke run (trial 44) before the ACK-clock rule applied below initcwnd.
+    """
+    _, summary = analyze(tmp_path, ch_cwnd_one=True)
+    assert row(summary)["ch_lost_segments"] == "[]"
+    _, lossy = analyze(tmp_path, ch_cwnd_one=True, ch_drop=(1,))  # ... while a real tail loss still shows
+    assert row(lossy, client_rto_us=220_000)["ch_lost_segments"] == "[1]"
+
+
 def test_tail_repaired_by_a_loss_probe_is_tlp(tmp_path: Path) -> None:
     _, summary = analyze(tmp_path, ch_drop=(1,), tail_recovery="tlp")
     assert row(summary, client_rto_us=220_000)["ch_recovery_mode"] == RECOVERY_TLP
