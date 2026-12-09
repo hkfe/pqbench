@@ -1,0 +1,144 @@
+# PRE-REGISTERED, NOT RUN -- Spec 1 (ack_hold) of docs/swarm/WAVE1-IDEATION.md; DESIGN.md §13.40.
+#
+# THE INTERVENTION: server-side record-aware ACK withholding.  A clsact BPF program on the server's
+# veth (bpf/pqtc.bpf.c, `make bpf`) drops ONE pure, SACK-free server ACK whose ack number falls
+# strictly inside the ClientHello record (record length from its 5-byte TLS header, kept per flow;
+# at most one ACK per connection, never later than 200 ms after the record head arrived).  The
+# client then keeps packets_out == 2, so if the ClientHello tail is lost its own TLP fires at about
+# 2*SRTT + 2 ms instead of 2*SRTT + 200 ms (packets_out == 1 adds TCP_RTO_MIN), capped by the RTO.
+# Zero bytes added; server-only; on the wire it is one lost ACK ("equivalent to ACK loss", not a
+# delayed-ACK RFC compliance claim).
+#
+# ORACLE (already run, PR evidence in docs/swarm/ackhold-oracle/): forced ch_seg2 drop + the
+# partial ACK dropped.  Tail retransmit after the ClientHello head, p50:
+#   nft oracle (30 trials/mode):          RTT 20: base 248 ms -> hold 54 ms;  RTT 100: 436 -> 224 ms
+#   production BPF programs (8/mode):     RTT 20: base 254 ms -> hold 50 ms;  RTT 100: 405 -> 223 ms
+# In base the repair is the TLP with packets_out == 1 (client tcpi_total_rto == 0 in every trial),
+# not an RTO: the 200 ms term is the PTO's FlightSize==1 allowance.
+#
+# ARMS (interleaved and shuffled inside every netem profile block):
+#   base       control.  The tc programs ARE attached (this sweep needs them); the config drops and
+#              withholds nothing, every program returns TC_ACT_OK.  pqbench-core: no setsockopt.
+#              EVERY arm (base, delack_srv, rto_low too) runs with the observe-only counters on:
+#              server_partial_acks_seen and server_first_partial_ack_us record what the server's
+#              partial ACK did without touching a packet, so the arms are compared on the same
+#              read-back.  Because clsact is attached, compare arms WITHIN this run only, never
+#              against base from an older database.
+#   ack_hold   the intervention above (tc config ack_hold = 1).  pqbench-core: base code path.
+#   delack_srv stock delayed-ACK baseline: server TCP_QUICKACK = 0 on the listener before accept
+#              (inherited by the accepted socket -- recorded per trial in server_delack_inherited)
+#              and again after accept.  The novelty discriminator (H3).
+#   rto_low    existing 8 ms TCP_RTO_MIN_US ablation on both sockets.
+#
+# CELLS:
+#   GE loss:      RTT {20, 100} x loss {0, 2, 5} %, Gilbert-Elliott mean burst 2 packets
+#   forced drops: RTT {20, 100} x {ch_seg1, ch_seg2, srv_tail} at 0 % loss (one deterministic drop
+#                 per trial; drop_target / drop_done recorded per trial)
+#   12 profiles x 3 kex x 1 cert x 1 depth x 4 arms = 144 cells x 120 repetitions (110 measured)
+#   = 17,280 trials.
+#   Deviation from the Spec 1 draft (165 measured reps on the GE cells; separate 60-rep mechanism
+#   file): one file, one repetition count.  The forced-drop cells replace the draft's mechanism file
+#   and carry H1's mechanism test deterministically, so 110 per cell there is ample; the GE cells
+#   lose ~1/3 of their reps, which costs H2 power (see POWER).
+#
+# DURATION: `pqbench sweep --config sweep-ackhold.yaml --dry-run` prints this machine's estimate.
+# The model is arm-agnostic and does not know about forced drops; add roughly
+#   3 drop profiles x 2 RTT x 3 kex x 4 arms x 120 reps x ~0.3 s = ~0.7 h
+# for the deliberate repairs.  Planner (uncalibrated, this commit): 17,280 trials, ~2.9 h (2.5-4.4 h);
+# with the forced-drop repairs, expect ~3.6 h (3.2-5.1 h).
+#
+# HYPOTHESES (pre-registered; tests one-sided unless stated, Holm over the 2 RTTs):
+#   H1 (mechanism, deterministic): in the ch_seg2 cells (hybrid, pq_only) the handshake excess
+#      (handshake_ns minus the same RTT's 0 %-loss, no-drop cell median for that kex and arm) is
+#      LOWER under ack_hold than base at each RTT.  Mann-Whitney U, alpha 0.05.  Predicted p50 excess:
+#      base ~250 ms @20 / ~450 ms @100; ack_hold ~52-70 ms @20 / ~220-300 ms @100.
+#   H1b (mechanism, random loss): same comparison on GE-lossy hybrid + pq_only trials whose ClientHello
+#      loss class is tail-only (ch_tail_lost = 1, ch_head_lost = 0; schema v4 attribution).
+#   H2 (unconditional): the pooled share of GE-lossy hybrid + pq_only trials with excess > 150 ms is
+#      lower under ack_hold than base; bootstrap (10k) on the difference in proportions.
+#   H3 (novelty discriminator): ack_hold < delack_srv on the ch_seg2 excess at each RTT.  CLIENT-SIDE
+#      metrics only (handshake_ns, client tcpi_*): delack_srv's pingpong mode stays on after the
+#      handshake, so server_total_ns differs for a reason unrelated to the claim.
+#      Prediction (revised before any run, after review): when the tail is lost, delack_srv still
+#      sends its partial ACK, only late -- the delayed-ACK timer (~40 ms, the minimum ATO) fires after
+#      the head arrives, so the ACK reaches the client ~RTT/2 + 40 ms after the head left.
+#        RTT 20:  that is ~50 ms, racing the client's PTO (2*SRTT + 2 ms ~= 42 ms with packets_out
+#                 == 2).  If the PTO wins, the tail is repaired as under ack_hold (~50 ms); if the
+#                 delayed ACK wins, packets_out drops to 1 and the PTO is re-armed at 2*SRTT +
+#                 200 ms as in base (~250 ms).  Predicted: delack_srv BIMODAL at 20 ms (modes near
+#                 ack_hold and near base), median between them; ack_hold < delack_srv on the median
+#                 and on the share of trials > 150 ms.
+#        RTT 100: the delayed ACK (~90 ms after the head left) beats the PTO (~202 ms) every time, so
+#                 delack_srv ~= base.  Predicted: ack_hold << delack_srv, delack_srv within 10 % of
+#                 base.
+#      Mechanism read-back: server_first_partial_ack_us (~40 ms on delack_srv, < 1 ms on base) and,
+#      for the race at 20 ms, whether the PTO or the delayed ACK came first (pcap order).  (Smoke
+#      observation, NOT a result: on a clean link delack_srv already sends no partial ACK, because the
+#      tail arrives before the delayed-ACK timer -- server_partial_acks_seen == 0 there.)
+#   H4 (mechanism): ch_seg2 cells -- client tcpi_total_retrans the same, handshake shorter; ch_seg1
+#      cells -- excess distribution unchanged by ack_hold (two-sided KS p > 0.05 and |median diff|
+#      < 5 ms): the head-loss/RACK path is not disturbed (server_acks_withheld must be 0 there).
+#
+# FAILURE CRITERIA (any one refutes the claim it names):
+#   (a) mechanism: ack_hold ch_seg2 p50 excess > 120 ms @20 or > 360 ms @100;
+#   (b) precondition: server_acks_withheld == 0 in > 10 % of ack_hold ch_seg2 trials (hybrid,
+#       pq_only), or in > 10 % of tail-only GE trials;
+#   (c) H1 not significant at either RTT;
+#   (d) the ch_seg1 cell median shifts by > 10 ms under ack_hold;
+#   (e) any classical trial records server_acks_withheld > 0 (the record parser is wrong);
+#   novelty: delack_srv within 10 % of ack_hold on the ch_seg2 excess at 100 ms => the write-up says
+#       "stock delayed ACK suffices";
+#   deployability: in the 0 %-loss no-drop cells, ack_hold shows more spurious retransmissions /
+#       DSACKs than base (client_tcpi_dsack_dups, client_tcpi_total_retrans; one-sided exact test), or
+#       a median handshake shift > 1 ms;
+#   double-loss harm (GE lossy cells, hybrid + pq_only): withholding keeps snd_una at the head, so
+#       when the tail AND its TLP probe are both lost the client's RTO retransmits from snd_una -- the
+#       HEAD, which the server already has: a spurious retransmission, a server DSACK and an extra
+#       RTT before the tail is resent.  Refuted if, among GE-lossy trials with server_acks_withheld
+#       == 1, client_tcpi_dsack_dups > 0 or client_tcpi_total_rto > 0 is more frequent than among
+#       base's tail-only trials of the same cells (one-sided Fisher exact, alpha 0.05), OR the p95
+#       excess of ack_hold exceeds base's at either loss rate by > 1 RTT.  Reported with the count
+#       of such events whatever the outcome (expected rare: ~1.9 % tail-only x the probe's loss).
+#
+# SAFETY CELLS: included here -- (1) the 0 %-loss cells for every kex at both RTTs (expected:
+# server_acks_withheld == 1 on every 2-segment hybrid / pq_only handshake, 0 on classical; no
+# retransmissions or DSACKs; median within 1 ms of base) and the classical ch_seg2 cells (no tail
+# exists: drop_done must be 0).  NOT included, need harness features this branch does not add and
+# are deferred to a follow-up file: (2) 1 Mbit/s uplink (needs a per-direction rate), (3) jitter,
+# (4) no-TLP client (client tcp_early_retrans = 0; client_sysctls now exists on main, §13.39 -- a
+# follow-up file can add it), (5) a DETERMINISTIC double loss (drop seg2 and its first
+# retransmission; the GE cells carry the random version, covered by the double-loss criterion above), (7) the client-mirror 2x2 cell (the
+# client mirror program is not implemented).  (6) the pcap audit of the seg1 first-ACK delay can be
+# run on this file's pcaps.
+#
+# POWER: forced-drop cells are near-deterministic (110 per cell, distributions barely overlap per
+# the oracle).  GE tail-only events: ~1.9 % of lossy 2-segment trials -> 2 kex x 2 RTT x 2 loss x
+# 110 = 880 per arm -> ~17 tail-only per arm; with base ~250 vs ~60 ms the Mann-Whitney power is
+# still > 0.95 per RTT, but H2 (5.5 % -> 3.5 %) drops to ~0.6 at this n and is reported as
+# exploratory.
+#
+# A NEW DATABASE IS REQUIRED (schema v6).  Use e.g. --db results-ackhold.db.  `make bpf` first.
+
+recovery_arms: [base, ack_hold, delack_srv, rto_low]
+rto_min_us: 8000
+drop_targets: [none, ch_seg1, ch_seg2, srv_tail]
+
+mtu: 1500
+latencies_ms: [20, 100]
+jitter_ms: [0]
+losses_pct: [0, 2, 5]
+loss_burst_packets: 2
+
+kex_configs: [classical, hybrid, pq_only]
+cert_profiles: [rsa2048]
+chain_depths: [2]
+client_hello_extra_bytes: 307
+client_fallback_x25519: true
+
+repetitions: 120
+warmup: 10
+pcap: true
+capture_packets: false
+loss_probe: true
+trial_timeout_s: 20
+notes: "sweep-ackhold.yaml: Spec 1 ack_hold vs delack_srv vs rto_low, GE + forced-drop cells (pre-registered)"

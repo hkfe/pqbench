@@ -14,11 +14,15 @@ OUT        ?= figures
 CONFIG     ?= sweep.yaml
 PORT       ?= 8787
 
-.PHONY: help venv build-core test-core certs test check-env check-env-full smoke sweep sweep-dry-run analyse analyze list-runs watch watch-demo clean
+BPF_SRC     = bpf/pqtc.bpf.c
+BPF_OBJ     = bpf/build/pqtc.bpf.o
+
+.PHONY: help venv build-core bpf test-core certs test check-env check-env-full smoke sweep sweep-dry-run analyse analyze list-runs watch watch-demo clean
 
 help:
 	@echo "make venv           create .venv with SYS_PYTHON=$(SYS_PYTHON) (>= 3.11 required) and install pqbench (editable) with test deps"
 	@echo "make build-core     cargo build --release the Rust core (several minutes the first time)"
+	@echo "make bpf            clang -target bpf the tc programs of the ack_hold arm and the forced-drop cells (Linux; needs clang + libbpf-dev)"
 	@echo "make test-core      cargo test + clippy -D warnings + fmt --check"
 	@echo "make certs          pqbench generate-certs (needs build-core)"
 	@echo "make test           pytest"
@@ -39,6 +43,12 @@ venv:
 build-core:
 	export PATH="$(CARGO_HOME)/bin:$$PATH"; cd $(CORE_DIR) && cargo build --release
 	@ls -l $(CORE_BIN)
+
+bpf: $(BPF_OBJ)
+
+$(BPF_OBJ): $(BPF_SRC)
+	mkdir -p $(dir $(BPF_OBJ))
+	clang -O2 -g -Wall -Werror -target bpf -I/usr/include/$$(uname -m)-linux-gnu -c $(BPF_SRC) -o $(BPF_OBJ)
 
 test-core:
 	export PATH="$(CARGO_HOME)/bin:$$PATH"; cd $(CORE_DIR) && cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --check

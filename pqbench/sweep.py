@@ -24,6 +24,7 @@ trial is captured"); the ``packets``-table decision stays a sweep-level flag.
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import itertools
 import json
@@ -60,6 +61,7 @@ from pqbench.profiles import (
     RTO_MIN_US_RANGE,
     SUPPORTED_MTU,
     CertProfile,
+    DropTarget,
     KexConfig,
     NetworkProfile,
     RecoveryArm,
@@ -69,6 +71,7 @@ from pqbench.profiles import (
 from pqbench.runner import TrialOutcome, TrialRunner
 from pqbench.storage.models import PacketRecord, ProfileVerification, Trial
 from pqbench.storage.repository import ResultRepository
+from pqbench.tcbpf import TcPrograms, TcTrialStats, sweep_needs_tc
 
 _LOG = logging.getLogger("pqbench.sweep")
 
@@ -96,7 +99,7 @@ _YAML_KEYS: frozenset[str] = frozenset(
         "latencies_ms", "jitter_ms", "losses_pct", "mtu", "mtus", "bandwidth_mbit", "kex_configs", "cert_profiles",
         "chain_depths", "repetitions", "warmup", "capture_packets", "pcap", "rtt_tolerance", "trial_timeout_s",
         "loss_probe", "notes", "recovery_arms", "rto_min_us", "client_hello_extra_bytes",
-        "client_fallback_x25519", "loss_burst_packets", "client_sysctls", "server_sysctls",
+        "client_fallback_x25519", "loss_burst_packets", "client_sysctls", "server_sysctls", "drop_targets",
     }
 )
 
@@ -205,6 +208,11 @@ class SweepConfig:
     #: ``netns.SYSCTL_OVERRIDE_KEYS``; stored per trial in ``trials.client_sysctls`` / ``server_sysctls``.
     client_sysctls: tuple[tuple[str, str], ...] = ()
     server_sysctls: tuple[tuple[str, str], ...] = ()
+    #: deterministic forced-drop cells (DESIGN.md §13.40).  ``none`` is the ordinary cell; every
+    #: other target adds one profile per latency x jitter x MTU at 0 % loss ONLY (a forced drop
+    #: under random loss would confound the mechanism it exists to isolate).  The default keeps
+    #: every existing config's exact meaning.
+    drop_targets: tuple[DropTarget, ...] = (DropTarget.NONE,)
     repetitions: int = 100
     warmup: int = 10
     capture_packets: bool = False  # store per-packet rows in `packets` (SPEC §4.4 opt-in); requires pcap
@@ -223,6 +231,11 @@ class SweepConfig:
         set_(self, "kex_configs", tuple(KexConfig(k) for k in _str_tuple("kex_configs", self.kex_configs)))
         set_(self, "cert_profiles", tuple(CertProfile(c) for c in _str_tuple("cert_profiles", self.cert_profiles)))
         set_(self, "recovery_arms", tuple(RecoveryArm(a) for a in _str_tuple("recovery_arms", self.recovery_arms)))
+        set_(self, "drop_targets", tuple(DropTarget(d) for d in _str_tuple("drop_targets", self.drop_targets)))
+        if not self.drop_targets or len(set(self.drop_targets)) != len(self.drop_targets):
+            raise ValueError(f"drop_targets must be non-empty and free of duplicates: {[d.value for d in self.drop_targets]}")
+        if any(d is not DropTarget.NONE for d in self.drop_targets) and 0.0 not in [float(v) for v in self.losses_pct]:
+            raise ValueError("forced-drop cells run at 0 % loss only: drop_targets other than none need 0 in losses_pct")
         if isinstance(self.mtu, bool) or not isinstance(self.mtu, int):
             raise ValueError("mtu must be an integer")
         set_(self, "mtus", _int_tuple("mtus", self.mtus) if self.mtus else (self.mtu,))
@@ -348,13 +361,16 @@ class SweepConfig:
             raise ValueError(f"{path}: {exc}") from exc
 
     def profiles(self) -> list[NetworkProfile]:
-        """``product(latencies, jitter, losses, mtus)`` as profiles; impossible combinations are skipped with a warning."""
+        """``product(latencies, jitter, losses, mtus, drop_targets)`` as profiles; impossible combinations
+        are skipped with a warning.  A forced drop other than ``none`` is only combined with 0 % loss."""
         out: list[NetworkProfile] = []
-        for latency, jitter, loss, mtu in itertools.product(
-            self.latencies_ms, self.jitter_ms, self.losses_pct, self.mtus
+        for latency, jitter, loss, mtu, drop in itertools.product(
+            self.latencies_ms, self.jitter_ms, self.losses_pct, self.mtus, self.drop_targets
         ):
+            if drop is not DropTarget.NONE and loss != 0:
+                continue
             try:
-                out.append(NetworkProfile(latency, jitter, loss, mtu, self.bandwidth_mbit))
+                out.append(NetworkProfile(latency, jitter, loss, mtu, self.bandwidth_mbit, drop))
             except ValueError as exc:
                 _LOG.warning(
                     "skipping profile latency=%g jitter=%g loss=%g mtu=%d: %s", latency, jitter, loss, mtu, exc
@@ -391,7 +407,14 @@ class SweepConfig:
             # Only when set: configs without overrides keep a byte-identical canonical JSON.
             **({"client_sysctls": dict(self.client_sysctls)} if self.client_sysctls else {}),
             **({"server_sysctls": dict(self.server_sysctls)} if self.server_sysctls else {}),
+            **({"drop_targets": [d.value for d in self.drop_targets]}
+               if self.drop_targets != (DropTarget.NONE,) else {}),
         }
+
+    @property
+    def needs_tc_programs(self) -> bool:
+        """Whether the sweep must attach the tc programs (an ``ack_hold`` arm or a forced-drop cell)."""
+        return sweep_needs_tc(self.recovery_arms, self.drop_targets)
 
     def to_json(self) -> str:
         """Canonical JSON (sorted keys) — stored in ``runs.sweep_config_json`` and compared on ``--resume``."""
@@ -732,6 +755,7 @@ class SweepExecutor:
         max_consecutive_config_failures: int = 3,
         capture_failure_abort_fraction: float = 0.05,
         on_trial_stored: Callable[[Path], None] | None = None,
+        tc_factory: Callable[[NamespaceManager], TcPrograms] | None = None,
     ) -> None:
         self._repository = repository
         self._trial_runner_factory = trial_runner_factory
@@ -745,6 +769,7 @@ class SweepExecutor:
         self._max_config_failures = int(max_consecutive_config_failures)
         self._capture_abort_fraction = float(capture_failure_abort_fraction)
         self._on_trial_stored = on_trial_stored
+        self._tc_factory = tc_factory
         self._clock = time.monotonic
 
     def execute(self, plan: Sequence[TrialConfig], run_id: int, *, resume: bool = False) -> SweepResult:
@@ -761,14 +786,14 @@ class SweepExecutor:
         # with pending trials re-runs `warmup` discarded handshakes before its measured trials.
         prewarm = resume
         try:
-            with self._namespace_factory() as ns:
+            with self._namespace_factory() as ns, self._tc_programs(ns) as tc:
                 for profile, block in self._blocks(plan):
                     pending = [(index, trial) for index, trial in block if trial.trial_key not in done]
                     state.skipped += len(block) - len(pending)
                     if not pending:
                         _LOG.info("profile %s: all %d trials already stored, skipping", profile.label(), len(block))
                         continue
-                    self._run_block(ns, profile, pending, run_id, state, prewarm=prewarm)
+                    self._run_block(ns, profile, pending, run_id, state, prewarm=prewarm, tc=tc)
                     prewarm = False
         except SweepAborted as exc:
             reason = exc.reason
@@ -789,6 +814,19 @@ class SweepExecutor:
 
     # ---------------------------------------------------------------- internals
 
+    def _tc_programs(self, ns: NamespaceManager) -> contextlib.AbstractContextManager[TcPrograms | None]:
+        """The tc programs for this namespace pair, attached once for the whole sweep -- or nothing.
+
+        Only a sweep with an ``ack_hold`` arm or a forced-drop cell attaches them; any other sweep
+        runs exactly the qdisc path it always ran (DESIGN.md §13.40).
+        """
+        if not self._config.needs_tc_programs:
+            return contextlib.nullcontext(None)
+        if self._tc_factory is None:
+            raise SweepAborted("TC_PROGRAMS_UNAVAILABLE: the config needs the tc programs (ack_hold arm or "
+                               "drop_targets) but the executor was built without a tc factory")
+        return self._tc_factory(ns)
+
     @staticmethod
     def _blocks(plan: Sequence[TrialConfig]) -> Iterable[tuple[NetworkProfile, list[tuple[int, TrialConfig]]]]:
         """Consecutive runs of the same profile, each with the trials' global plan indices."""
@@ -806,6 +844,7 @@ class SweepExecutor:
         state: _ExecState,
         *,
         prewarm: bool = False,
+        tc: TcPrograms | None = None,
     ) -> None:
         cfg = self._config
         # The MTU is a sweep axis, and `profile_id` includes it, so a block boundary is also an MTU
@@ -850,13 +889,16 @@ class SweepExecutor:
 
             runner = self._trial_runner_factory(ns)
             if prewarm:
-                self._prewarm(ns, runner, pending, run_id, state, netem.configured_rtt_ms)
+                self._prewarm(ns, runner, pending, run_id, state, netem.configured_rtt_ms, tc=tc)
             for index, trial in pending:
                 self._flush_metrics(ns)
+                self._tc_arm(tc, trial)
                 before = self._counters(netem)
                 outcome = self._run_one(runner, trial, index, netem.configured_rtt_ms)
                 after = self._counters(netem)
-                row = build_trial(run_id, trial, outcome, verdict, before, after, sysctls=sysctls)
+                tc_stats = self._tc_collect(tc)
+                row = build_trial(run_id, trial, outcome, verdict, before, after, sysctls=sysctls,
+                                  tc_stats=tc_stats)
                 records = self._packet_records(outcome, trial)
                 self._store(row, records)
                 state.executed += 1
@@ -948,6 +990,8 @@ class SweepExecutor:
         run_id: int,
         state: _ExecState,
         rtt_ms: float,
+        *,
+        tc: TcPrograms | None = None,
     ) -> None:
         """Resume only: run the first ``warmup`` pending trials once more, discarded.
 
@@ -965,7 +1009,9 @@ class SweepExecutor:
         _LOG.info("resume: %d discarded warm-up handshake(s) before plan index %d", n, first_index)
         for index, trial in pending[:n]:
             self._flush_metrics(ns)
+            self._tc_arm(tc, trial)
             outcome = self._run_one(runner, dataclasses.replace(trial, capture_packets=False), index, rtt_ms)
+            self._tc_collect(tc)
             if outcome.error_kind == "config":
                 state.consecutive_config_failures += 1
                 if state.consecutive_config_failures >= self._max_config_failures:
@@ -1061,6 +1107,26 @@ class SweepExecutor:
             ns.flush_tcp_metrics()
         except Exception as exc:  # noqa: BLE001 - best effort state reset
             _LOG.warning("tcp_metrics flush failed: %s", exc)
+
+    @staticmethod
+    def _tc_arm(tc: TcPrograms | None, trial: TrialConfig) -> None:
+        """Switch the tc programs to ``trial``'s config.  A failure ABORTS: a trial whose forced drop
+        or withholding silently did not run would be stored as if it had."""
+        if tc is None:
+            return
+        try:
+            tc.arm(trial)
+        except Exception as exc:  # noqa: BLE001
+            raise SweepAborted(f"TC_PROGRAMS_ARM_FAILED: {type(exc).__name__}: {exc}") from exc
+
+    @staticmethod
+    def _tc_collect(tc: TcPrograms | None) -> TcTrialStats | None:
+        if tc is None:
+            return None
+        try:
+            return tc.collect()
+        except Exception as exc:  # noqa: BLE001
+            raise SweepAborted(f"TC_PROGRAMS_READ_FAILED: {type(exc).__name__}: {exc}") from exc
 
     @staticmethod
     def _counters(netem: NetemController) -> tuple[NetemCounters, NetemCounters] | None:
@@ -1164,11 +1230,14 @@ def build_trial(
     netem_after: tuple[NetemCounters, NetemCounters] | None,
     *,
     sysctls: tuple[str | None, str | None] = (None, None),
+    tc_stats: TcTrialStats | None = None,
 ) -> Trial:
     """Pure mapping ``TrialOutcome`` → ``Trial`` row (one field per ``trials`` column).
 
     ``sysctls`` is the block's (client, server) sysctl-override read-back as JSON text (``None``:
-    no override configured for that namespace).
+    no override configured for that namespace).  ``tc_stats`` is the tc programs' per-trial
+    counters, ``None`` when the sweep attached none (the ack_hold / forced-drop columns are then
+    NULL, except ``drop_target``, a property of the profile).
     """
     profile = config.profile
     client = outcome.client
@@ -1316,7 +1385,30 @@ def build_trial(
         "error_message": outcome.error_message,
     }
     values.update(_first_flight_columns(capture, client, server))
+    values.update(_ack_hold_columns(config, server, tc_stats))
     return _construct(Trial, values)
+
+
+def _ack_hold_columns(config: TrialConfig, server: Any, tc: TcTrialStats | None) -> dict[str, Any]:
+    """The schema-v6 ack_hold / forced-drop columns (DESIGN.md §13.40)."""
+    delack = (server.recovery.get("delack") if server is not None else None) or None
+    return {
+        "drop_target": config.profile.drop_target.value,
+        "drop_done": tc.drops_done if tc is not None else None,
+        "server_acks_withheld": tc.acks_withheld if tc is not None else None,
+        "server_partial_acks_passed": tc.acks_passed_partial if tc is not None else None,
+        "ack_hold_expired": tc.hold_expired if tc is not None else None,
+        "tc_ch_record_len": (tc.ch_record_len if tc.ch_records_seen else None) if tc is not None else None,
+        # observe-only, every arm: what the server's partial ACK did (H3 compares the arms on this)
+        "server_partial_acks_seen": tc.partial_acks_seen if tc is not None else None,
+        "server_first_partial_ack_us": tc.first_partial_ack_us if tc is not None else None,
+        "drop_seq_rel": (tc.drop_seq_rel if tc.drops_done else None) if tc is not None else None,
+        "tc_gso_skipped": tc.gso_skipped if tc is not None else None,
+        "server_delack": (bool(delack.get("accepted_delack")) if isinstance(delack, dict) else None),
+        "server_delack_inherited": (
+            None if not isinstance(delack, dict) or delack.get("inherited") is None else bool(delack["inherited"])
+        ),
+    }
 
 
 def _first_flight_columns(capture: Any, client: Any, server: Any) -> dict[str, Any]:
