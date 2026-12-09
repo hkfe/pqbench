@@ -72,6 +72,7 @@ __all__ = [
     "RECOVERY_MODES",
     "SynPhase",
     "attribute_first_flights",
+    "ccs_run_after_hello",
     "classify_recovery",
     "DROPPED_RE",
     "DecodeCounters",
@@ -100,7 +101,6 @@ __all__ = [
     "parse_server_hello",
     "parse_tcpdump_summary",
     "pre_reply_ccs",
-    "pre_reply_guard_bytes",
     "reassemble",
     "scan_records",
 ]
@@ -1600,6 +1600,7 @@ def attribute_first_flights(
     client_hello_bytes: int | None,
     rtt_hint_ns: int | None = None,
     guard_bytes: int | None = None,
+    ccs_bytes: int | None = None,
 ) -> FirstFlightSummary:
     """Per-trial first-flight loss attribution from one flow's classified frames (DESIGN.md §13.38).
 
@@ -1610,14 +1611,19 @@ def attribute_first_flights(
     RTT when the SYN exchange was repeated.  A segment clocked out by a peer ACK (cwnd-limited) is a
     new send, not a repair.
 
-    ``guard_bytes`` is the tail guard's span (DESIGN.md §13.39): the dummy CCS record(s) written right
-    after the ClientHello on the ``tail_guard`` arms, relative bytes ``[ch_end, ch_end + guard_bytes)``.
-    They belong to neither flight: the guard is never a ClientHello segment (in the fallback without a
-    hello length the high-water mark is trimmed by a guard that rode its own frame(s)), and the second
-    flight starts at the first c2s data beyond the hello AND the guard that arrives after the first
-    s2c data -- so a guard whose original netem dropped and whose repair reaches the tap after the
-    server started replying (a 5 % loss cell) does not cut the server flight short.  ``None`` / 0: no
-    guard (every pre-§13.39 arm), and the attribution is exactly what it was.
+    The client's change_cipher_spec records directly after the ClientHello belong to neither flight
+    (DESIGN.md §13.39): the tail guard (``tail_guard`` arms, written right after the hello) and
+    rustls's own compatibility CCS (every other arm), which rustls writes the moment it processes
+    the ServerHello -- i.e. after the server's FIRST segment, so when the server's tail is late
+    (lost, or cwnd-limited) that 6-byte frame reaches the tap in the middle of the server flight.
+    The second flight therefore starts at the first c2s data beyond the hello AND that CCS run which
+    arrives after the first s2c data: in practice the client's Finished, which cannot leave before
+    the whole server flight has arrived.  ``ccs_bytes`` is the run's length read off the client's
+    byte stream (:func:`ccs_run_after_hello`); ``guard_bytes`` is the guard size the client
+    reported, used when the stream could not be read and to keep the guard out of the ClientHello in
+    the fallback without a hello length (the pre-reply high-water mark is trimmed by a guard that
+    rode its own frame(s)).  Both ``None``: the second flight starts at the first c2s data beyond
+    the hello after the first s2c data.
     """
     syn = _syn_phase(packets)
     rtt_ns = syn.syn_rtt_ns if syn.syn_rtt_ns is not None else rtt_hint_ns
@@ -1625,6 +1631,7 @@ def attribute_first_flights(
 
     data = [p for p in packets if p.payload_len and p.rel_seq >= 1]
     guard = max(0, guard_bytes or 0)
+    skip = max(guard, ccs_bytes or 0)  # the CCS run after the hello: guard and/or rustls's compat CCS
     if client_hello_bytes:
         ch_end: int | None = 1 + client_hello_bytes
     else:
@@ -1651,12 +1658,14 @@ def attribute_first_flights(
             packets, C2S, ch_end, anchor_ns=anchor, rtt_ns=rtt_ns)
 
     server: FlightAttribution | None = None
-    # The client's second flight is its first data beyond the ClientHello AND the tail guard sent
-    # AFTER server data arrived: c2s bytes past ch_end that precede every s2c byte (a guard that left
-    # on time) belong to the first flight's tail, and the guard's span is skipped outright so that a
-    # guard repaired after the server replied is not read as the second flight (DESIGN.md §13.39).
+    # The client's second flight is its first data beyond the ClientHello AND the CCS run after it
+    # (the tail guard, or rustls's compat CCS written on reading the ServerHello) that arrives AFTER
+    # server data: c2s bytes past ch_end that precede every s2c byte belong to the first flight's
+    # tail, and the CCS run is skipped outright, because it can reach the tap mid server flight (a
+    # guard repaired by the client's timer; a compat CCS sent while the server's tail is still lost)
+    # and would cut the server flight short, hiding exactly its tail losses (DESIGN.md §13.39).
     first_s2c_ts = next((p.timestamp_ns for p in data if p.direction == S2C), None)
-    second_from = ch_end + guard if ch_end is not None else None
+    second_from = ch_end + skip if ch_end is not None else None
     second_c2s = next((p.timestamp_ns for p in data
                        if p.direction == C2S and second_from is not None and p.rel_seq + p.payload_len > second_from
                        and first_s2c_ts is not None and p.timestamp_ns > first_s2c_ts), None)
@@ -1712,35 +1721,22 @@ def pre_reply_ccs(flow: FlowSummary, client_records: Sequence[TlsRecord]) -> tup
     return records, frames
 
 
-def pre_reply_guard_bytes(flow: FlowSummary, client_records: Sequence[TlsRecord],
-                          client_hello_bytes: int | None) -> int:
-    """Bytes of the CCS records directly after the ClientHello that left BEFORE the server's reply.
+def ccs_run_after_hello(client_records: Sequence[TlsRecord], client_hello_bytes: int | None) -> int:
+    """Bytes of the complete change_cipher_spec records that directly follow the ClientHello.
 
-    The capture's own reading of the tail guard's span (DESIGN.md §13.39), used by
-    :func:`attribute_first_flights` when the client's report is unavailable.  rustls sends its
-    compatibility CCS only after the ServerHello, so on every non-guard arm this is 0.  A guard netem
-    dropped (seen only after the reply) is not counted: in the byte stream it is indistinguishable
-    from the control arm's own CCS, which is why the runner passes the client-reported size instead.
-    0 without a parsed hello length.
+    In the client's reassembled byte stream, whenever they were sent: the tail guard on the guard
+    arms (DESIGN.md §13.39), rustls's compatibility CCS on every other arm (6 B either way; 12 B for
+    ``guard_ccs_x2``).  :func:`attribute_first_flights` skips this run when it looks for the client's
+    second flight.  0 without a parsed hello length or when the hello is not followed by a CCS.
     """
     if not client_hello_bytes:
         return 0
-    first_reply = min(
-        (p.timestamp_ns for p in flow.packets if p.direction == S2C and p.payload_len > 0),
-        default=None,
-    )
-    seen = ByteRangeSet()
-    for p in flow.packets:
-        if p.direction == C2S and p.payload_len > 0 and (first_reply is None or p.timestamp_ns < first_reply):
-            seen.add(p.rel_seq, p.rel_seq + p.payload_len)
     at = client_hello_bytes  # stream offset of the byte right after the hello (offset 0 = relative seq 1)
     total = 0
     for rec in sorted(client_records, key=lambda r: r.offset):
         if rec.offset < at:
             continue
         if rec.offset > at or rec.content_type != TLS_CCS or not rec.complete:
-            break
-        if not seen.covers(rec.offset + 1, rec.offset + 1 + rec.wire_len):
             break
         total += rec.wire_len
         at += rec.wire_len
@@ -1949,7 +1945,8 @@ class PcapAnalyzer:
         given; otherwise it is learned from the first SYN towards ``server_port``.
         ``rtt_hint_ns`` (the configured RTT) feeds the first-flight loss attribution (:func:`attribute_first_flights`) when the SYN RTT is unusable.
         ``guard_bytes`` is the tail-guard size the client reported (``None``: no guard block, e.g. the
-        control arm); without it the guard is read off the capture (:func:`pre_reply_guard_bytes`).
+        control arm); the CCS run after the hello is also read off the capture
+        (:func:`ccs_run_after_hello`), on every arm.
         """
         path = Path(pcap_path)
         try:
@@ -1974,11 +1971,10 @@ class PcapAnalyzer:
             self._log.debug("%s: anomalies %s", path.name, ",".join(anomalies))
         server_flight = flow.first_flight(S2C)
         try:
-            if guard_bytes is None:
-                guard_bytes = pre_reply_guard_bytes(flow, tls.client_records, tls.client_hello_bytes)
             first_flights: FirstFlightSummary | None = attribute_first_flights(
                 flow.packets, client_hello_bytes=tls.client_hello_bytes, rtt_hint_ns=rtt_hint_ns,
-                guard_bytes=guard_bytes)
+                guard_bytes=guard_bytes,
+                ccs_bytes=ccs_run_after_hello(tls.client_records, tls.client_hello_bytes))
         except Exception:  # noqa: BLE001 - an attribution bug must never cost the trial its capture columns
             self._log.exception("%s: first-flight attribution failed; its columns stay NULL", path.name)
             first_flights = None

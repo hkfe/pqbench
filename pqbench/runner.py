@@ -680,7 +680,7 @@ class TrialRunner:
                     client_port = client_result.local_port if client_result else None
                     rtt_hint_ns = int(configured_rtt_ms * 1_000_000) if configured_rtt_ms is not None else None
                     # the tail guard's span (DESIGN §13.39) as the client reported it; None on every
-                    # non-guard arm, where the analyzer reads it off the capture (always 0 there)
+                    # non-guard arm (the analyzer also reads the CCS run after the hello off the pcap)
                     guard_bytes = client_result.guard_bytes_sent if client_result else None
                     summary = self._analyzer.analyze(
                         pcap_path, server_port, client_port=client_port, rtt_hint_ns=rtt_hint_ns,

@@ -2274,27 +2274,29 @@ depend on it, so I7 writes it from the storage contract).
       refuses writes until `pqbench migrate-db --db COPY`. A migrated file matches a fresh v5 schema
       column for column (tested). This item was drafted as §13.38 / schema v4 on the tail-guard branch
       and renumbered when the first-flight attribution (§13.38) took v4 first.
-    * **Interaction with the first-flight attribution (§13.38).** The guard record sits right after
-      the ClientHello in the client's byte stream, so it is neither part of the ClientHello flight nor
-      the start of the client's second flight. `attribute_first_flights(..., guard_bytes=)` takes the
-      guard's span: the runner passes the size the client REPORTED (`tail_guard.bytes_sent`; absent,
-      i.e. `None`, on every non-guard arm), and without a report `PcapAnalyzer` reads it off the
-      capture (`pre_reply_guard_bytes`: the contiguous complete CCS records starting at the hello's
-      last byte that were seen before the server's first data, 0 on `base` by construction). Then
-      (a) the guard is never a `ch_*` segment: with a parsed hello length the flight ends at the
-      hello's last byte, and in the fallback without one the pre-reply c2s high-water mark is trimmed
-      by the guard when the guard rode its own frame(s) (a frame ends exactly where it starts and none
-      straddles that point; a dropped guard was not seen, so the mark is the hello's end already); and
-      (b) the second flight starts at the first c2s data beyond the hello AND the guard that arrives
-      after the first server data. Main already ignored c2s data seen before the reply (PR #2), so a
-      guard that left on time was handled; what (b) adds is the 5 %-loss case where the guard's
-      original was dropped: the guard is the client's tail (the server's ACKs show no hole), so it is
-      repaired by the client's TLP/RTO timer, independently of the server's data, and the repair can
-      reach the tap between server first-flight segments. Taken as the second flight it cut `sf_*`
-      short (`sf_segments` = the segments seen before it), silently. Without the client's report a
-      late guard repair is byte-for-byte the control arm's own compatibility CCS, so the capture alone
-      cannot skip it; the runner's report is what makes this exact. Tested on synthetic captures
-      (`tests/test_first_flight.py`, `HandshakeFixture(guard_repair_after_s2c=k)`).
+    * **Interaction with the first-flight attribution (§13.38), and a fix to §13.38 on every arm.**
+      The client's CCS records directly after the ClientHello belong to neither first flight: the
+      guard on the guard arms, rustls's compatibility CCS on every other arm. `PcapAnalyzer` reads
+      that run off the client's byte stream (`ccs_run_after_hello`, any timing) and the runner also
+      passes the guard size the client REPORTED (`tail_guard.bytes_sent`, `None` off the guard arms);
+      `attribute_first_flights(..., guard_bytes=, ccs_bytes=)` then (a) keeps the guard out of the
+      `ch_*` segments, including the fallback without a parsed hello length, where the pre-reply c2s
+      high-water mark is trimmed by a reported guard that rode its own frame(s) (a frame ends exactly
+      where it starts and none straddles that point); and (b) starts the second flight at the first c2s
+      data beyond the hello AND the CCS run that arrives after the first server data, in practice the
+      Finished, which cannot leave before the whole server flight has arrived. PR #2 already ignored c2s
+      data seen before the reply, so a guard that left on time was handled. Two cases were not, and
+      both cut `sf_*` short without any signal (`sf_segments` = the segments seen before the CCS, and a
+      lost server tail read as no loss): (1) a guard netem dropped is the client's tail (the server's
+      ACKs show no hole), so the client's TLP/RTO timer repairs it, independently of the server's data,
+      and the repair can land between server segments; (2) **on `base`**, rustls writes its compat CCS
+      as soon as it processes the ServerHello, i.e. after the server's FIRST segment. When the server's
+      tail is lost (or cwnd-limited), that 6-byte frame reaches the tap mid server flight. Case (2) was
+      found in the VM smoke of this change (20 ms, 5 % loss, 58 base trials: 4 had `sf_segments` = 1 and
+      `sf_lost_segments` = `[]` next to a visible ~400 ms RTO repair of the server tail). No shipped
+      database carries v4 attribution (migrated rows read NULL), so no published number moves. Tested on
+      synthetic captures (`tests/test_first_flight.py`: `HandshakeFixture(guard_repair_after_s2c=k)`,
+      `HandshakeFixture(compat_ccs_early=True, server_drop=(4,))`, hand-built fallback captures).
     * **Measured so far (not data).** Loopback: all four arms × both variants handshake; wire check in
       throwaway namespaces in the Lima VM (20 ms target RTT, hybrid browser hello): first flight
       `1448 | 301 | 6` (`guard_ccs`) and `1448 | 301 | 6 | 6` (`guard_ccs_x2`), Finished flight 58 B.

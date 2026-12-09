@@ -419,13 +419,30 @@ def test_guard_repaired_after_the_server_replied_is_not_the_second_flight(tmp_pa
     assert r["sf_segments"] == 5 and r["sf_lost_segments"] == "[]"
 
 
-def test_late_guard_repair_without_a_report_still_attributes_the_hello(tmp_path: Path) -> None:
-    """Without the client's report a late guard repair is indistinguishable from the base arm's own
-    compat CCS (same bytes), so the server flight ends there -- but the hello is still intact."""
+def test_late_guard_repair_without_a_report_is_skipped_from_the_byte_stream(tmp_path: Path) -> None:
+    """Without the client's report the CCS run after the hello is read off the client's byte stream."""
     summary = _guard_analyze(tmp_path, guard_bytes=None, tail_guards=1, guard_repair_after_s2c=2)
     r = row(summary)
     assert r["ch_segments"] == 2 and r["ch_lost_segments"] == "[]"
-    assert r["sf_segments"] == 3
+    assert r["sf_segments"] == 5 and r["sf_lost_segments"] == "[]"
+
+
+@pytest.mark.parametrize("recovery", ["rto", "tlp"])
+def test_base_compat_ccs_sent_on_the_serverhello_does_not_hide_a_server_tail_loss(
+        tmp_path: Path, recovery: str) -> None:
+    """Seen in the VM smoke on ``base``: rustls writes its compat CCS on processing the ServerHello, so
+    with the server's tail lost that 6-byte frame reaches the tap mid server flight.  Taken as the
+    second flight it cut the server flight to the segments before it and the tail loss vanished."""
+    summary = _guard_analyze(tmp_path, guard_bytes=None, compat_ccs_early=True, server_drop=(4,),
+                             tail_recovery=recovery)
+    r = row(summary)
+    assert r["ch_segments"] == 2 and r["ch_lost_segments"] == "[]"
+    assert r["sf_segments"] == 5 and r["sf_lost_segments"] == "[4]" and r["sf_tail_lost"] is True
+
+
+def test_base_compat_ccs_early_without_loss(tmp_path: Path) -> None:
+    r = row(_guard_analyze(tmp_path, guard_bytes=None, compat_ccs_early=True))
+    assert r["ch_segments"] == 2 and r["sf_segments"] == 5 and r["sf_lost_segments"] == "[]"
 
 
 def test_base_arm_is_unchanged_by_the_guard_logic(tmp_path: Path) -> None:
@@ -466,6 +483,17 @@ def test_guard_is_not_a_clienthello_segment_without_a_parsed_hello(guard_ms: flo
     assert r["sf_segments"] == 3 and r["sf_lost_segments"] == "[]"
 
 
-def test_guard_repair_between_server_segments_keeps_the_whole_server_flight() -> None:
-    r = attribute_first_flights(_guard_packets(guard_ms=30.51), client_hello_bytes=1749, guard_bytes=6).row_dict()
+@pytest.mark.parametrize(("guard_bytes", "ccs_bytes"), [(6, None), (None, 6), (6, 6)])
+def test_ccs_between_server_segments_keeps_the_whole_server_flight(guard_bytes: int | None,
+                                                                   ccs_bytes: int | None) -> None:
+    """A 6-byte CCS at the tap between server segments (a timer-repaired guard, or the base arm's compat
+    CCS) is skipped whether the span comes from the client's report or from the byte stream."""
+    r = attribute_first_flights(_guard_packets(guard_ms=30.51), client_hello_bytes=1749,
+                                guard_bytes=guard_bytes, ccs_bytes=ccs_bytes).row_dict()
     assert r["ch_segments"] == 2 and r["sf_segments"] == 3 and r["sf_lost_segments"] == "[]"
+
+
+def test_without_any_ccs_span_the_mid_flight_ccs_still_ends_the_server_flight() -> None:
+    """The pre-fix behaviour, kept for callers that pass neither span."""
+    r = attribute_first_flights(_guard_packets(guard_ms=30.51), client_hello_bytes=1749).row_dict()
+    assert r["sf_segments"] == 1

@@ -1101,16 +1101,18 @@ def test_hello_timing_one_segment_hello_head_equals_tail(tmp_path: Path) -> None
 
 
 @pytest.mark.parametrize(("knobs", "expected"), [
-    ({}, 0),  # base: rustls's own CCS leaves after the reply
+    ({}, 6),  # base: rustls's compat CCS, riding with the Finished
+    ({"compat_ccs_early": True}, 6),  # base: the compat CCS on its own, right after the ServerHello
     ({"tail_guards": 1}, 6),
     ({"tail_guards": 2}, 12),
-    ({"tail_guards": 1, "guard_repair_after_s2c": 1}, 0),  # dropped guard: only its late repair is seen
-    ({"tail_guards": 2, "guard_repair_after_s2c": 1}, 0),  # first guard missing: the second is not contiguous
+    ({"tail_guards": 1, "guard_repair_after_s2c": 1}, 6),  # timing is irrelevant: the byte stream decides
+    ({"tail_guards": 2, "guard_repair_after_s2c": 1}, 12),
+    ({"hrr": True}, 0),  # the HRR fixture's second ClientHello follows directly, no CCS
 ])
-def test_pre_reply_guard_bytes(tmp_path: Path, knobs: dict[str, Any], expected: int) -> None:
-    """The capture's own reading of the guard span (the attribution's fallback when the client's
-    report is unavailable): contiguous CCS records right after the hello, seen before the reply."""
-    from pqbench.capture import FrameDecoder, PcapFrameReader, TcpFlowAnalyzer, TlsRecordScanner, pre_reply_guard_bytes
+def test_ccs_run_after_hello(tmp_path: Path, knobs: dict[str, Any], expected: int) -> None:
+    """The CCS run right after the hello in the client's byte stream (DESIGN §13.39), which the
+    first-flight attribution skips when it looks for the client's second flight."""
+    from pqbench.capture import FrameDecoder, PcapFrameReader, TcpFlowAnalyzer, TlsRecordScanner, ccs_run_after_hello
 
     fx = HandshakeFixture(client_hello_target=1749, **knobs)
     path = fx.write(tmp_path / "g.pcap")
@@ -1120,5 +1122,5 @@ def test_pre_reply_guard_bytes(tmp_path: Path, knobs: dict[str, Any], expected: 
         frames = [d for d in (decoder.decode(raw) for raw in reader) if d is not None]
     flow = TcpFlowAnalyzer(fx.client_ip, fx.server_ip, fx.server_port).analyze(frames)
     tls = TlsRecordScanner().summarize(flow)
-    assert pre_reply_guard_bytes(flow, tls.client_records, tls.client_hello_bytes) == expected
-    assert pre_reply_guard_bytes(flow, tls.client_records, None) == 0
+    assert ccs_run_after_hello(tls.client_records, tls.client_hello_bytes) == expected
+    assert ccs_run_after_hello(tls.client_records, None) == 0
