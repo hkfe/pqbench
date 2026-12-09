@@ -1,8 +1,8 @@
 """Command-line entry point for pqbench (``pqbench`` / ``python -m pqbench``).
 
-Subcommands (DESIGN.md §11): ``check-env``, ``init-db``, ``generate-certs``, ``build-core``,
-``sweep``, ``analyse`` (alias ``analyze``), ``smoke``, ``list-runs`` and ``watch`` (the live
-read-only dashboard of DESIGN.md §13.28).
+Subcommands (DESIGN.md §11): ``check-env``, ``init-db``, ``migrate-db`` (DESIGN.md §13.36),
+``generate-certs``, ``build-core``, ``sweep``, ``analyse`` (alias ``analyze``), ``smoke``,
+``list-runs`` and ``watch`` (the live read-only dashboard of DESIGN.md §13.28).
 
 Design rules honoured here:
 
@@ -2291,6 +2291,34 @@ def cmd_init_db(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_migrate_db(args: argparse.Namespace) -> int:
+    """Upgrade an older database in place to the current schema (the only caller of ``migrate``).
+
+    ``--db`` is required (no ``results.db`` default): changing a frozen dataset must be deliberate.
+    ``--dry-run`` opens the file read-only and only reports what would happen.
+    """
+    storage_mod = _import("pqbench.storage.repository")
+    db = _abs(args.db, Path("results.db"))
+    if not db.is_file():
+        raise CliError(f"database not found: {db}", EXIT_CONFIG)
+    if args.dry_run:
+        with storage_mod.ResultRepository.open_read_only(db) as repository:
+            version = repository.schema_version()
+            if repository.needs_migration:
+                _out(f"{db}: schema version {version}, would migrate to {storage_mod.SCHEMA_VERSION}")
+            else:
+                _out(f"{db}: schema version {version}, already current ({storage_mod.SCHEMA_VERSION})")
+        return EXIT_OK
+    with storage_mod.ResultRepository(db) as repository:
+        before = repository.schema_version()
+        applied = repository.migrate()
+    if applied:
+        _out(f"migrated {db}: schema version {before} -> {applied[-1]} (existing rows read NULL in the new columns)")
+    else:
+        _out(f"{db}: already at schema version {storage_mod.SCHEMA_VERSION}; nothing to do")
+    return EXIT_OK
+
+
 def cmd_generate_certs(args: argparse.Namespace) -> int:
     paths = RepoPaths(_abs(args.repo_root, default_repo_root()))
     core = _abs(args.core, paths.core_binary)
@@ -2662,6 +2690,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="database path (default: results.db); --path is the SPEC §5 spelling, --db the name every other subcommand uses",
     )
     p.set_defaults(func=cmd_init_db)
+
+    p = sub.add_parser("migrate-db", parents=[common],
+                       help="upgrade an older database in place to the current schema (explicit, never automatic)")
+    p.add_argument("--db", type=Path, required=True, metavar="PATH", help="database to upgrade (required: no default)")
+    p.add_argument("--dry-run", action="store_true", help="open read-only and report what would happen")
+    p.set_defaults(func=cmd_migrate_db)
 
     p = sub.add_parser("generate-certs", parents=[common], help="run `pqbench-core gen-certs` into fixtures/certs")
     p.add_argument("--out", type=Path, default=None, metavar="PATH", help="output directory (default: <repo>/fixtures/certs)")

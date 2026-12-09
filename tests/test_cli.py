@@ -27,7 +27,7 @@ import pytest
 from pqbench import PqbenchError, __version__
 from pqbench import cli
 
-SUBCOMMANDS = ("check-env", "init-db", "generate-certs", "build-core", "sweep", "analyse", "analyze", "smoke",
+SUBCOMMANDS = ("check-env", "init-db", "migrate-db", "generate-certs", "build-core", "sweep", "analyse", "analyze", "smoke",
                "list-runs", "watch")
 
 
@@ -651,6 +651,21 @@ def test_init_db_and_list_runs(tmp_path: Path, capsys: pytest.CaptureFixture[str
     assert cli.main(["list-runs", "--db", str(db)]) == 0
     assert "no runs" in capsys.readouterr().out
     assert cli.main(["list-runs", "--db", str(tmp_path / "absent.db")]) == 2
+
+
+def test_migrate_db_upgrades_a_v3_database_explicitly(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _skip_unless_importable("pqbench.storage.repository")
+    from tests.test_storage import write_v3_database
+
+    db = write_v3_database(tmp_path / "old.db")
+    assert cli.main(["migrate-db", "--db", str(db), "--dry-run"]) == 0
+    assert "schema version 3, would migrate to 4" in capsys.readouterr().out
+    assert cli.main(["migrate-db", "--db", str(db)]) == 0
+    assert "schema version 3 -> 4" in capsys.readouterr().out
+    assert cli.main(["migrate-db", "--db", str(db)]) == 0
+    assert "nothing to do" in capsys.readouterr().out
+    assert cli.main(["migrate-db", "--db", str(tmp_path / "absent.db")]) == 2
+    assert cli.main(["migrate-db"]) == 2  # --db is required: no silent results.db default
 
 
 def test_analyse_on_synthetic_db(synthetic_populated_db: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

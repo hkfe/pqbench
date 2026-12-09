@@ -20,7 +20,15 @@ from typing import Any
 
 import pytest
 
-from pqbench.capture import CapturedPacket, CaptureProcessStats, CaptureSummary
+from pqbench.capture import (
+    FIRST_FLIGHT_COLUMNS,
+    CapturedPacket,
+    CaptureProcessStats,
+    CaptureSummary,
+    FirstFlightSummary,
+    FlightAttribution,
+    SynPhase,
+)
 from pqbench.commands import FakeResponse, FakeRunner
 from pqbench.environment import EnvironmentInfo
 from pqbench.netns import (
@@ -576,6 +584,36 @@ def test_build_trial_maps_a_successful_captured_outcome() -> None:
     assert trial.client_exit_code == 0 and trial.server_exit_code == 0
     assert json.loads(trial.client_json or "")["role"] == "client" and json.loads(trial.server_json or "")["role"] == "server"
     assert trial.trial_key == config.trial_key
+
+
+def test_build_trial_maps_the_first_flight_attribution_with_each_senders_rto() -> None:
+    """Schema v4 (DESIGN §13.36): the pcap says WHICH segments were lost; each sender's tcpi_rto says HOW."""
+    config = _config()
+    outcome = _outcome(config, with_capture=True)
+    assert outcome.capture is not None
+    attribution = FirstFlightSummary(
+        client=FlightAttribution("c2s", 2, (1,), 200_000_000),     # 200 ms >= 0.75 x 250 ms -> rto
+        server=FlightAttribution("s2c", 5, (2,), 30_000_000),      # 30 ms <= 1.6 x 50 ms + 2 ms -> fast
+        syn=SynPhase(0, 0, 50_000_000),
+        rtt_ns=50_000_000,
+    )
+    outcome = dataclasses.replace(outcome, capture=dataclasses.replace(outcome.capture, first_flights=attribution))
+    trial = build_trial(1, config, outcome, _verdict(50.0), None, None)
+    assert (trial.ch_segments, trial.ch_lost_segments, trial.ch_lost_count) == (2, "[1]", 1)
+    assert trial.ch_tail_lost is True and trial.ch_head_lost is False
+    assert trial.ch_recovery_mode == "rto" and trial.ch_recovery_delay_us == 200_000
+    assert (trial.sf_segments, trial.sf_lost_segments, trial.sf_recovery_mode) == (5, "[2]", "fast")
+    assert trial.sf_tail_lost is False and trial.sf_recovery_delay_us == 30_000
+    assert trial.syn_retransmits == 0 and trial.synack_retransmits == 0
+    assert trial.syn_phase_loss is False  # connect() took 50.1 ms at a 50 ms SYN RTT
+    assert trial.syn_rtt_us == 50_000
+
+
+def test_build_trial_leaves_first_flight_columns_null_without_attribution() -> None:
+    config = _config()
+    for outcome in (_outcome(config, with_capture=True), _outcome(_config(capture=False))):
+        trial = build_trial(1, config, outcome, _verdict(50.0), None, None)
+        assert all(getattr(trial, column) is None for column in FIRST_FLIGHT_COLUMNS)
 
 
 def test_build_trial_maps_a_failed_outcome_without_processes() -> None:
