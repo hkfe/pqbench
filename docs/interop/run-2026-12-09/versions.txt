@@ -1,0 +1,10 @@
+date: 2026-12-09T22:00:49Z
+repo: 53d94e966fe4fd4726fa478515c52d2a559c6f87
+os: Ubuntu 26.04 LTS kernel 7.0.0-38-generic aarch64
+openssl: OpenSSL 3.5.5 27 Jan 2026 (Library: OpenSSL 3.5.5 27 Jan 2026)
+python3: Python 3.14.4
+go: go version go1.26.8 linux/arm64
+gnutls-serv: gnutls-serv 3.8.12 (libgnutls 3.8.12-2ubuntu1.1)
+nginx: nginx version: nginx/1.28.3 (Ubuntu) (built with OpenSSL 3.5.5; runtime 3.5.5-1ubuntu3.7; libnginx-mod-stream 1.28.3-2ubuntu1.14)
+tcpdump: tcpdump version 4.99.6
+pqbench-core: pqbench-core 0.1.0 / rustls 0.23.45 aws-lc-rs 1.18.1
