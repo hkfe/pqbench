@@ -127,9 +127,15 @@ CREATE TABLE IF NOT EXISTS trials (
   -- 200 ms hold window had elapsed; tc_ch_record_len = the ClientHello record length the server-side
   -- program parsed from the 5-byte TLS header (NULL = it saw no record head).  server_delack /
   -- server_delack_inherited: delack_srv only -- the accepted socket ran in delayed-ACK mode / had
-  -- already inherited it from the listener.
+  -- already inherited it from the listener.  OBSERVE-ONLY, on every arm of a tc sweep (no packet
+  -- changed): server_partial_acks_seen = pure partial ACKs of the ClientHello the server emitted
+  -- (withheld or not); server_first_partial_ack_us = the first one minus the ClientHello head's
+  -- arrival at veth-s (NULL = none seen); drop_seq_rel = the forced-dropped segment's sequence
+  -- number relative to its sender's ISN + 1; tc_gso_skipped = multi-segment (GSO) skbs the programs
+  -- passed untouched (must be 0: offloads are off).
   drop_target TEXT, drop_done INTEGER, server_acks_withheld INTEGER, server_partial_acks_passed INTEGER,
   ack_hold_expired INTEGER, tc_ch_record_len INTEGER, server_delack INTEGER, server_delack_inherited INTEGER,
+  server_partial_acks_seen INTEGER, server_first_partial_ack_us INTEGER, drop_seq_rel INTEGER, tc_gso_skipped INTEGER,
   UNIQUE (run_id, profile_id, kex_group, cert_profile, chain_depth, recovery_arm, repetition_index)  -- recovery_arm since schema v3
 );
 CREATE INDEX IF NOT EXISTS idx_trials_condition ON trials (run_id, profile_id, kex_group, cert_profile, recovery_arm);

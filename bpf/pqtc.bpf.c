@@ -26,7 +26,14 @@
  * netem loss nor seen in the pcap -- the same visibility a netem drop has.
  *
  * Nothing is dropped unless the cfg map asks for it: with cfg = {0} every program returns TC_ACT_OK
- * after parsing (the base arm's packets are untouched).
+ * after parsing (the base arm's packets are untouched). cfg.observe = 1 (set by the orchestrator
+ * on EVERY arm of a sweep that attaches the programs) only COUNTS the server's partial ACKs of the
+ * ClientHello and timestamps the first one, so base / delack_srv / ack_hold can be compared on what
+ * their partial ACK did; it never changes a packet.
+ *
+ * One skb is assumed to be one TCP segment. That holds because the harness turns segmentation
+ * offloads off on both veths; a GSO skb (gso_segs > 1) is passed untouched and counted in
+ * stats.gso_skipped, which must be 0 in every trial.
  */
 #include <linux/bpf.h>
 #include <linux/pkt_cls.h>
@@ -63,6 +70,7 @@ struct cfg {
 	__u32 port;           /* server TCP port, host order; 0 = any */
 	__u32 hold_max;       /* ACKs withheld per connection at most (1) */
 	__u32 hold_window_ms; /* never withhold later than this after the ClientHello head arrived */
+	__u32 observe;        /* 1 = count partial ACKs and time the first one (every arm; no drops) */
 };
 
 struct flow_key { /* always client -> server orientation, network byte order */
@@ -74,28 +82,33 @@ struct flow_key { /* always client -> server orientation, network byte order */
 
 struct cflow {
 	__u32 isn;
-	__u32 ch_end;   /* seq one past the ClientHello record; 0 = unknown */
-	__u32 seg1_end;
-	__u32 flags;    /* 1 = have_isn, 2 = dropped */
+	__u32 ch_end;   /* seq one past the ClientHello record; valid only with flag 4 */
+	__u32 flags;    /* 1 = have_isn, 2 = dropped, 4 = have_ch (ch_end parsed from the record head) */
 };
 
 struct sflow {
-	__u32 isn;
+	__u32 isn;      /* the CLIENT's ISN (from its SYN) */
 	__u32 ch_end;
 	__u64 t0_ns;
 	__u32 held;
-	__u32 flags;    /* 1 = have_isn, 2 = have_ch, 4 = done (ClientHello fully ACKed), 8 = tail dropped */
+	__u32 flags;    /* 1 = have_isn, 2 = have_ch, 4 = done (ClientHello fully ACKed), 8 = tail dropped,
+			 * 16 = first partial ACK timed, 32 = have_sisn */
+	__u32 sisn;     /* the SERVER's ISN (from its SYN-ACK), for srv_tail's drop_seq_rel */
+	__u32 pad;
 };
 
 struct stats {
 	__u64 drops_done;          /* forced drops performed (0 or 1 per trial) */
-	__u64 drop_seq_rel;        /* relative seq of the dropped segment (client: from ISN+1) */
+	__u64 drop_seq_rel;        /* relative seq of the dropped segment (from the sender's ISN+1) */
 	__u64 acks_withheld;       /* server_acks_withheld */
 	__u64 acks_passed_partial; /* partial ACKs seen but NOT withheld (bound reached, SACK, window) */
 	__u64 hold_expired;        /* partial ACKs passed because hold_window_ms had elapsed */
 	__u64 ch_records_seen;     /* ClientHello record headers parsed at the server ingress */
 	__u64 ch_record_len;       /* the record length (5-byte header excluded) of the last one */
 	__u64 non_tls_head;        /* a first client data segment that was not a TLS handshake record */
+	__u64 partial_acks_seen;   /* (observe) every pure partial ACK of the ClientHello, held or not */
+	__u64 first_partial_ack_ns; /* (observe) first partial ACK minus ClientHello head arrival */
+	__u64 gso_skipped;         /* skbs with gso_segs > 1, passed untouched (must stay 0) */
 };
 
 struct {
@@ -192,6 +205,18 @@ static __always_inline struct stats *get_stats(void)
 	return bpf_map_lookup_elem(&pq_stats, &zero);
 }
 
+/* 1 when the skb carries more than one segment (GSO): every decision below assumes one skb is one
+ * segment, so such an skb is passed untouched and counted. */
+static __always_inline int gso_skip(struct __sk_buff *skb)
+{
+	if (skb->gso_segs <= 1)
+		return 0;
+	struct stats *st = get_stats();
+	if (st)
+		__sync_fetch_and_add(&st->gso_skipped, 1);
+	return 1;
+}
+
 /* The ClientHello record end (seq one past it) from the 5-byte TLS record header at the start
  * of the segment at ISN+1, or 0 when that segment is not a TLS handshake record. */
 static __always_inline __u32 record_end(struct __sk_buff *skb, const struct pkt *p, __u32 isn, __u32 *len_out)
@@ -209,10 +234,11 @@ static __always_inline __u32 record_end(struct __sk_buff *skb, const struct pkt 
 	return isn + 1 + 5 + len;
 }
 
-/* 1 when the TCP options are only NOP / EOL / timestamps (no SACK, MPTCP, MD5, AO, ...). */
+/* 1 when the TCP options are only NOP / EOL / 10-byte timestamps (no SACK, MPTCP, MD5, AO, ...); the
+ * walk stops at EOL. Mirrored by tcbpf.only_timestamp_options (tested). */
 static __always_inline int only_timestamp_options(struct __sk_buff *skb, const struct pkt *p)
 {
-	__u8 opts[MAX_TCP_OPTS];
+	__u8 opts[MAX_TCP_OPTS] = {};
 	__u32 n = p->opt_len;
 
 	if (n == 0)
@@ -234,8 +260,8 @@ static __always_inline int only_timestamp_options(struct __sk_buff *skb, const s
 		}
 		if (kind != TCPOPT_TIMESTAMP)
 			return 0;
-		if (i + 1 >= MAX_TCP_OPTS)
-			return 0;
+		if (i + 1 >= n || i + 1 >= MAX_TCP_OPTS)
+			return 0; /* a truncated option: malformed, never withhold */
 		__u8 len = opts[i + 1];
 		if (len != 10)
 			return 0;
@@ -254,6 +280,8 @@ int c_egress(struct __sk_buff *skb)
 		return TC_ACT_OK;
 	if (cfg->port && p.dport != cfg->port)
 		return TC_ACT_OK;
+	if (gso_skip(skb))
+		return TC_ACT_OK;
 	struct flow_key key = {.caddr = p.saddr, .saddr = p.daddr, .cport = p.sport, .sport = p.dport};
 
 	if ((p.flags & F_SYN) && !(p.flags & F_ACK)) {
@@ -267,17 +295,20 @@ int c_egress(struct __sk_buff *skb)
 	if (!f || !(f->flags & 1))
 		return TC_ACT_OK;
 	__s32 rel = (__s32)(p.seq - (f->isn + 1));
-	if (rel == 0 && f->ch_end == 0) {
+	if (rel == 0 && !(f->flags & 4)) {
 		__u32 len = 0;
-		f->ch_end = record_end(skb, &p, f->isn, &len);
-		f->seg1_end = p.seq + p.payload_len;
+		__u32 end = record_end(skb, &p, f->isn, &len);
+		if (end) { /* a non-TLS head leaves the flag clear (a retransmitted head is parsed again) */
+			f->ch_end = end;
+			f->flags |= 4;
+		}
 	}
 	if (f->flags & 2)
 		return TC_ACT_OK; /* once per connection */
 	int drop = 0;
 	if (cfg->drop_target == DT_CH_SEG1 && rel == 0)
 		drop = 1;
-	else if (cfg->drop_target == DT_CH_SEG2 && f->ch_end && rel > 0 && (__s32)(p.seq - f->ch_end) < 0 &&
+	else if (cfg->drop_target == DT_CH_SEG2 && (f->flags & 4) && rel > 0 && (__s32)(p.seq - f->ch_end) < 0 &&
 		 (__s32)(p.seq + p.payload_len - f->ch_end) >= 0)
 		drop = 1; /* starts inside the record, after its head, and reaches its end: the tail */
 	if (!drop)
@@ -300,6 +331,8 @@ int s_ingress(struct __sk_buff *skb)
 	if (!cfg || parse(skb, &p) < 0)
 		return TC_ACT_OK;
 	if (cfg->port && p.dport != cfg->port)
+		return TC_ACT_OK;
+	if (gso_skip(skb))
 		return TC_ACT_OK;
 	struct flow_key key = {.caddr = p.saddr, .saddr = p.daddr, .cport = p.sport, .sport = p.dport};
 
@@ -346,7 +379,9 @@ int s_egress(struct __sk_buff *skb)
 		return TC_ACT_OK;
 	if (cfg->port && p.sport != cfg->port)
 		return TC_ACT_OK;
-	if (!cfg->ack_hold && cfg->drop_target != DT_SRV_TAIL)
+	if (!cfg->ack_hold && cfg->drop_target != DT_SRV_TAIL && !cfg->observe)
+		return TC_ACT_OK;
+	if (gso_skip(skb))
 		return TC_ACT_OK;
 	struct flow_key key = {.caddr = p.daddr, .saddr = p.saddr, .cport = p.dport, .sport = p.sport};
 	struct sflow *f = bpf_map_lookup_elem(&pq_sflows, &key);
@@ -354,15 +389,21 @@ int s_egress(struct __sk_buff *skb)
 		return TC_ACT_OK;
 	struct stats *st = get_stats();
 
+	if ((p.flags & (F_SYN | F_ACK)) == (F_SYN | F_ACK)) {
+		f->sisn = p.seq; /* the server's ISN: srv_tail reports its drop relative to ISN+1 */
+		f->flags |= 32;
+		return TC_ACT_OK;
+	}
 	/* forced drop: the server's first data segment with PSH, i.e. the tail of its first flight */
 	if (cfg->drop_target == DT_SRV_TAIL && p.payload_len > 0 && (p.flags & F_PSH) && !(f->flags & 8)) {
 		f->flags |= 8;
-		if (st)
+		if (st) {
 			__sync_fetch_and_add(&st->drops_done, 1);
+			if (f->flags & 32)
+				st->drop_seq_rel = (__u64)(__u32)(p.seq - (f->sisn + 1));
+		}
 		return TC_ACT_STOLEN;
 	}
-	if (!cfg->ack_hold)
-		return TC_ACT_OK;
 	/* a pure ACK: no payload, ACK set, nothing else (PSH/URG/ECE/CWR/SYN/FIN/RST all excluded) */
 	if (p.payload_len != 0 || p.flags != F_ACK)
 		return TC_ACT_OK;
@@ -374,13 +415,22 @@ int s_egress(struct __sk_buff *skb)
 	}
 	if ((__s32)(p.ack - (f->isn + 1)) <= 0)
 		return TC_ACT_OK; /* acknowledges nothing of the ClientHello (e.g. a dup ACK) */
-	/* strictly inside the ClientHello record: a partial ACK */
+	/* strictly inside the ClientHello record: a partial ACK. Observed on every arm. */
+	__u64 age_ns = bpf_ktime_get_ns() - f->t0_ns;
+	if (cfg->observe && st) {
+		__sync_fetch_and_add(&st->partial_acks_seen, 1);
+		if (!(f->flags & 16)) {
+			f->flags |= 16;
+			st->first_partial_ack_ns = age_ns;
+		}
+	}
+	if (!cfg->ack_hold)
+		return TC_ACT_OK;
 	if (!only_timestamp_options(skb, &p) || f->held >= cfg->hold_max) {
 		if (st)
 			__sync_fetch_and_add(&st->acks_passed_partial, 1);
 		return TC_ACT_OK;
 	}
-	__u64 age_ns = bpf_ktime_get_ns() - f->t0_ns;
 	if (age_ns >= (__u64)cfg->hold_window_ms * 1000000ULL) {
 		if (st) {
 			__sync_fetch_and_add(&st->hold_expired, 1);

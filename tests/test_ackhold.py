@@ -18,6 +18,7 @@ from pqbench.commands import CompletedCommand
 from pqbench.profiles import CertProfile, DropTarget, KexConfig, NetworkProfile, RecoveryArm, TrialConfig
 from pqbench.runner import CoreResult
 from pqbench.sweep import SweepConfig, SweepPlanner, build_trial
+from pqbench.tcbpf import IDLE
 from pqbench.tcbpf import (
     ACK_HOLD_WINDOW_MS,
     CFG_FIELDS,
@@ -33,6 +34,7 @@ from pqbench.tcbpf import (
     TcConfig,
     TcPrograms,
     TcTrialStats,
+    only_timestamp_options,
     record_end,
     sweep_needs_tc,
 )
@@ -66,8 +68,8 @@ def pure_ack(ack: int, *, options: tuple[int, ...] = (1, 1, 8), t_ms: float = 0.
     return Segment(seq=S_ISN + 1, ack=ack & 0xFFFFFFFF, flags=flags, options=options, t_ms=t_ms)
 
 
-def model(*, drop: DropTarget = DropTarget.NONE, hold: bool = False) -> AckHoldModel:
-    return AckHoldModel(config=TcConfig(drop_target=drop, ack_hold=hold))
+def model(*, drop: DropTarget = DropTarget.NONE, hold: bool = False, observe: bool = False) -> AckHoldModel:
+    return AckHoldModel(config=TcConfig(drop_target=drop, ack_hold=hold, observe=observe))
 
 
 def server_saw(m: AckHoldModel, segs: list[Segment], isn: int = C_ISN) -> None:
@@ -172,6 +174,58 @@ class TestRecordBoundary:
         assert m.stats["ch_records_seen"] == 1
 
 
+# ------------------------------------------------------------------ observe-only counters, GSO guard
+
+
+class TestObserveAndGuards:
+    HYBRID_RECORD = 1744
+
+    @pytest.mark.parametrize("hold", [False, True])
+    def test_every_arm_counts_and_times_its_partial_acks(self, hold: bool) -> None:
+        m = model(hold=hold, observe=True)
+        segs = segments_of(client_hello(self.HYBRID_RECORD))
+        server_saw(m, segs[:1])
+        assert m.s_egress(pure_ack(C_ISN + 1 + MSS, t_ms=0.4)) is hold
+        assert m.s_egress(pure_ack(C_ISN + 1 + MSS, t_ms=42.0)) is False  # bound reached / observe only
+        assert m.stats["partial_acks_seen"] == 2
+        assert m.stats["first_partial_ack_ns"] == 400_000  # the FIRST one, from the head's arrival
+        assert m.stats["acks_withheld"] == int(hold)
+        # a full ACK is not partial
+        assert m.s_egress(pure_ack(C_ISN + 1 + 5 + self.HYBRID_RECORD, t_ms=43.0)) is False
+        assert m.stats["partial_acks_seen"] == 2
+
+    def test_without_observe_nothing_is_counted(self) -> None:
+        m = model()
+        server_saw(m, segments_of(client_hello(self.HYBRID_RECORD))[:1])
+        m.s_egress(pure_ack(C_ISN + 1 + MSS))
+        assert m.stats["partial_acks_seen"] == 0
+
+    def test_gso_skbs_pass_untouched_and_are_counted(self) -> None:
+        m = model(drop=DropTarget.CH_SEG1, hold=True, observe=True)
+        m.c_egress(syn())
+        seg = segments_of(client_hello(self.HYBRID_RECORD))[0]
+        gso = Segment(seq=seg.seq, ack=seg.ack, flags=seg.flags, payload=seg.payload, gso_segs=2)
+        assert m.c_egress(gso) is False
+        assert m.c_egress(seg) is True
+        assert m.stats["gso_skipped"] == 1
+
+    @pytest.mark.parametrize(("raw", "ok"), [
+        (b"", True),
+        (b"\x01\x01\x08\x0a" + bytes(8), True),
+        (b"\x08\x0a" + bytes(8) + b"\x00\x05\x0a", True),     # EOL ends the list: what follows is padding
+        (b"\x01\x01\x08\x06" + bytes(4), False),              # a timestamp option of the wrong length
+        (b"\x01\x01\x08", False),                               # truncated
+        (b"\x01\x01\x05\x0a" + bytes(8), False),              # SACK
+        (bytes(41), False),                                       # longer than any option area
+    ])
+    def test_option_walk_matches_the_c(self, raw: bytes, ok: bool) -> None:
+        assert only_timestamp_options(raw) is ok
+        m = model(hold=True)
+        server_saw(m, segments_of(client_hello(self.HYBRID_RECORD))[:1])
+        ack = Segment(seq=S_ISN + 1, ack=C_ISN + 1 + MSS, flags=TCP_ACK, raw_options=raw, t_ms=0.5)
+        assert m.s_egress(ack) is ok
+
+
 # ------------------------------------------------------------------ forced drops
 
 
@@ -213,6 +267,25 @@ class TestForcedDrops:
         assert [m.s_egress(head), m.s_egress(tail), m.s_egress(tail)] == [False, True, False]
         assert m.stats["drops_done"] == 1
 
+    def test_srv_tail_records_its_seq_relative_to_the_server_isn(self) -> None:
+        m = model(drop=DropTarget.SRV_TAIL)
+        m.s_ingress(syn())
+        assert m.s_egress(Segment(seq=S_ISN, ack=C_ISN + 1, flags=TCP_SYN | TCP_ACK)) is False
+        for seg in segments_of(client_hello(1744)):
+            m.s_ingress(seg)
+        tail = Segment(seq=S_ISN + 1 + 2 * MSS, ack=C_ISN + 1750, flags=TCP_ACK | TCP_PSH, payload=bytes(700))
+        assert m.s_egress(tail) is True
+        assert m.stats["drop_seq_rel"] == 2 * MSS
+
+    def test_ch_seg2_works_when_the_record_end_is_sequence_zero(self) -> None:
+        # ch_end == 0 is a legal sequence number: validity is a flag, not a sentinel value
+        record = client_hello(1744)
+        isn = (-(1 + len(record))) & 0xFFFFFFFF
+        assert record_end(isn, record) == 0
+        m = model(drop=DropTarget.CH_SEG2)
+        m.c_egress(syn(isn))
+        assert [m.c_egress(s) for s in segments_of(record, isn=isn)] == [False, True]
+
     def test_a_new_syn_resets_the_flow(self) -> None:
         m = model(drop=DropTarget.CH_SEG1)
         m.c_egress(syn())
@@ -239,7 +312,7 @@ class TestMatchesTheCSource:
 
     def test_cfg_layout(self) -> None:
         assert self._struct_fields(self.source, "cfg") == list(CFG_FIELDS)
-        assert re.search(r"struct cfg \{(.*?)\n\};", self.source, re.S).group(1).count("__u32") == 5  # type: ignore[union-attr]
+        assert re.search(r"struct cfg \{(.*?)\n\};", self.source, re.S).group(1).count("__u32") == 6  # type: ignore[union-attr]
 
     def test_stats_layout(self) -> None:
         assert self._struct_fields(self.source, "stats") == list(STATS_FIELDS)
@@ -280,7 +353,10 @@ def trial(arm: str = "base", drop: DropTarget = DropTarget.NONE, kex: str = "hyb
 class TestPlumbing:
     def test_config_encoding(self) -> None:
         cfg = TcConfig.for_trial(trial("ack_hold", DropTarget.CH_SEG2))
-        assert struct.unpack("<5I", cfg.pack()) == (2, 1, 0, 1, ACK_HOLD_WINDOW_MS)
+        assert struct.unpack("<6I", cfg.pack()) == (2, 1, 0, 1, ACK_HOLD_WINDOW_MS, 1)
+        # every arm observes (counts partial ACKs, changes nothing); the idle config between trials does not
+        assert all(TcConfig.for_trial(trial(a)).observe for a in ("base", "ack_hold", "delack_srv"))
+        assert struct.unpack("<6I", IDLE.pack()) == (0, 0, 0, 0, 0, 0)
         assert TcConfig.for_trial(trial("base")).is_idle
         assert TcConfig.for_trial(trial("delack_srv")).is_idle  # delack is a socket option, not tc
         assert not TcConfig.for_trial(trial("base", DropTarget.CH_SEG1)).is_idle
@@ -288,10 +364,12 @@ class TestPlumbing:
     def test_stats_parse_formatted_and_raw(self) -> None:
         formatted = json.dumps([{"key": 0, "value": {"drops_done": 1, "acks_withheld": 1}}])
         assert TcTrialStats.from_bpftool_json(formatted).acks_withheld == 1
-        raw = struct.pack("<8Q", 1, 1448, 1, 0, 0, 1, 1744, 0)
+        raw = struct.pack("<11Q", 1, 1448, 1, 0, 0, 1, 1744, 0, 2, 41_000_000, 0)
         hexed = json.dumps([{"key": ["0x00"] * 4, "value": [f"0x{b:02x}" for b in raw]}])
         stats = TcTrialStats.from_bpftool_json(hexed)
         assert (stats.drops_done, stats.drop_seq_rel, stats.ch_record_len) == (1, 1448, 1744)
+        assert (stats.partial_acks_seen, stats.first_partial_ack_us, stats.gso_skipped) == (2, 41_000, 0)
+        assert TcTrialStats(first_partial_ack_ns=5).first_partial_ack_us is None  # none seen -> NULL
         btf = json.dumps([{"key": 0, "formatted": {"value": {"acks_withheld": 1}}}])
         assert TcTrialStats.from_bpftool_json(btf).acks_withheld == 1
 
@@ -364,6 +442,12 @@ class TestGridAndRows:
         assert (row.recovery_arm, row.drop_target, row.drop_done, row.server_acks_withheld) == (
             "ack_hold", "ch_seg2", 1, 1)
         assert row.tc_ch_record_len == 1744 and row.server_delack is None
+        assert row.server_partial_acks_seen == 0 and row.server_first_partial_ack_us is None
+        assert row.drop_seq_rel == 0 and row.tc_gso_skipped == 0
+        seen = TcTrialStats(partial_acks_seen=1, first_partial_ack_ns=40_500_000)
+        base_row = build_trial(1, trial(), _outcome(trial()), _verdict(20.0), None, None, tc_stats=seen)
+        assert (base_row.server_partial_acks_seen, base_row.server_first_partial_ack_us) == (1, 40_500)
+        assert base_row.drop_seq_rel is None  # no drop happened
         plain = build_trial(1, trial(), _outcome(trial()), _verdict(20.0), None, None)
         assert plain.drop_target == "none" and plain.drop_done is None and plain.server_acks_withheld is None
 

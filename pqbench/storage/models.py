@@ -378,6 +378,10 @@ class Trial:
     tc_ch_record_len: int | None = None
     server_delack: bool | None = None
     server_delack_inherited: bool | None = None
+    server_partial_acks_seen: int | None = None
+    server_first_partial_ack_us: int | None = None
+    drop_seq_rel: int | None = None
+    tc_gso_skipped: int | None = None
 
     def __post_init__(self) -> None:
         _coerce_fields(self, bool_fields=self._BOOL_FIELDS, json_fields=self._JSON_FIELDS,

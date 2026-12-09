@@ -120,6 +120,10 @@ class ArmMetricRow(NamedTuple):
     cert_profile: str
     values: dict[str, float | int | None]
 
+FORCED_DROP_NONE: Final[str] = "none"
+"""``trials.drop_target`` of an ordinary (not forced-drop) trial."""
+
+
 class FirstFlightRow(NamedTuple):
     """One measured trial's first-flight loss attribution (schema v4, DESIGN §13.38) with its condition.
 
@@ -139,6 +143,8 @@ class FirstFlightRow(NamedTuple):
     tcp_connect_ns: int | None
     handshake_ns: int | None
     attribution: dict[str, Any]
+    #: the trial's forced drop (schema v6; ``"none"`` on an ordinary trial and on older databases)
+    drop_target: str = FORCED_DROP_NONE
 
 
 class BoundaryMetricRow(NamedTuple):
@@ -222,12 +228,11 @@ V5_TRIAL_COLUMNS: Final[tuple[str, ...]] = tuple(name for name, _ in _V5_TRIAL_D
 
 V6_TRIAL_COLUMNS: Final[tuple[str, ...]] = (
     "drop_target", "drop_done", "server_acks_withheld", "server_partial_acks_passed", "ack_hold_expired",
-    "tc_ch_record_len", "server_delack", "server_delack_inherited",
+    "tc_ch_record_len", "server_delack", "server_delack_inherited", "server_partial_acks_seen",
+    "server_first_partial_ack_us", "drop_seq_rel", "tc_gso_skipped",
 )
 """The ``trials`` columns schema v6 (ack_hold, forced drops) added, in table order.  A v5 database lacks exactly these."""
 
-FORCED_DROP_NONE: Final[str] = "none"
-"""``trials.drop_target`` of an ordinary (not forced-drop) trial."""
 
 METRIC_COLUMNS: Final[frozenset[str]] = frozenset({
     # condition / configuration (numeric)
@@ -271,7 +276,8 @@ METRIC_COLUMNS: Final[frozenset[str]] = frozenset({
     "client_tcpi_backoff_at_restore", "server_tcpi_rto_at_set_us", "server_tcpi_backoff_at_restore",
     # ack_hold arm and forced drops (schema v6): the tc programs' per-trial counters
     "drop_done", "server_acks_withheld", "server_partial_acks_passed", "ack_hold_expired", "tc_ch_record_len",
-    "server_delack", "server_delack_inherited",
+    "server_delack", "server_delack_inherited", "server_partial_acks_seen", "server_first_partial_ack_us",
+    "drop_seq_rel", "tc_gso_skipped",
     # bookkeeping
     "server_port", "client_port", "wall_clock_ns", "client_exit_code", "server_exit_code",
 })
@@ -322,6 +328,8 @@ _V6_TRIAL_DECLS: Final[tuple[tuple[str, str], ...]] = (
     ("drop_target", "TEXT"), ("drop_done", "INTEGER"), ("server_acks_withheld", "INTEGER"),
     ("server_partial_acks_passed", "INTEGER"), ("ack_hold_expired", "INTEGER"), ("tc_ch_record_len", "INTEGER"),
     ("server_delack", "INTEGER"), ("server_delack_inherited", "INTEGER"),
+    ("server_partial_acks_seen", "INTEGER"), ("server_first_partial_ack_us", "INTEGER"),
+    ("drop_seq_rel", "INTEGER"), ("tc_gso_skipped", "INTEGER"),
 )
 assert tuple(name for name, _ in _V6_TRIAL_DECLS) == V6_TRIAL_COLUMNS
 
@@ -1346,8 +1354,12 @@ class ResultRepository:
             for r in rows
         ]
 
-    def fetch_first_flight_rows(self, run_id: int) -> list[FirstFlightRow]:
+    def fetch_first_flight_rows(self, run_id: int, *, include_forced_drops: bool = False) -> list[FirstFlightRow]:
         """Per-trial first-flight loss attribution, **excluding warm-ups and failures**, in trial order.
+
+        Forced-drop trials (DESIGN §13.40) are excluded like in every condition-keyed reader, unless
+        ``include_forced_drops`` (the mechanism analysis of those cells); each row carries its
+        ``drop_target`` either way.
 
         Every schema-v4 attribution column is returned (``*_lost_segments`` as its JSON text,
         ``*_head_lost`` / ``*_tail_lost`` / ``syn_phase_loss`` as ``bool``).  A database that has not
@@ -1362,8 +1374,9 @@ class ResultRepository:
             return []  # older than v4: no attribution at all (a v4 file lacking only v5 columns has it)
         sql = (
             "SELECT trial_id, profile_id, latency_ms, loss_pct, mtu, kex_group, cert_profile, recovery_arm, "
-            "tcp_connect_ns, handshake_ns, " + ", ".join(columns) +
-            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1 ORDER BY trial_id"
+            "tcp_connect_ns, handshake_ns" + self._metric_select(("drop_target",)) + ", " + ", ".join(columns) +
+            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1" +
+            ("" if include_forced_drops else self._ordinary_trials()) + " ORDER BY trial_id"
         )
         bools = Trial._BOOL_FIELDS  # noqa: SLF001 - the model owns which columns are 0/1 flags
         out: list[FirstFlightRow] = []
@@ -1376,6 +1389,7 @@ class ResultRepository:
                 recovery_arm=str(r["recovery_arm"]),
                 tcp_connect_ns=r["tcp_connect_ns"], handshake_ns=r["handshake_ns"],
                 attribution=attribution,
+                drop_target=str(r["drop_target"] or FORCED_DROP_NONE),
             ))
         return out
 
@@ -1397,11 +1411,13 @@ class ResultRepository:
         """Distinct ``(latency_ms, loss_pct, jitter_ms, kex_group, cert_profile, chain_depth)`` of a run, sorted.
 
         Every stored trial contributes (warm-ups and failures included) so the list equals
-        the executed grid; :meth:`fetch_metric_rows` is what excludes them.
+        the executed grid; :meth:`fetch_metric_rows` is what excludes them.  Forced-drop trials
+        (DESIGN §13.40) do not: their key equals the clean 0 % cell's, and no condition-keyed reader
+        returns them.
         """
         rows = self._query(
             "SELECT DISTINCT latency_ms, loss_pct, jitter_ms, kex_group, cert_profile, chain_depth "
-            "FROM trials WHERE run_id = ? ORDER BY latency_ms, loss_pct, jitter_ms, kex_group, cert_profile, chain_depth",
+            "FROM trials WHERE run_id = ?" + self._ordinary_trials() + " ORDER BY latency_ms, loss_pct, jitter_ms, kex_group, cert_profile, chain_depth",
             (run_id,),
         )
         return [

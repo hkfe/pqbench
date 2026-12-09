@@ -11,7 +11,9 @@
 :class:`TcPrograms` loads the object ONCE per namespace pair (``bpftool prog loadall ... pinmaps``),
 attaches the three programs, and then only rewrites a one-entry config map between trials, so arms
 interleave inside a netem block without attach/detach churn.  With the config all-zero every program
-parses and returns ``TC_ACT_OK``: the control arm's packets are untouched.  The programs are only
+parses and returns ``TC_ACT_OK``.  Every arm's trial config sets ``observe``, which only COUNTS the
+server's partial ACKs of the ClientHello and times the first one (``partial_acks_seen``,
+``first_partial_ack_ns``): the control arm's packets are untouched, but its partial ACK is on record.  The programs are only
 attached at all when the sweep needs them (an ``ack_hold`` arm or a forced-drop profile), so a sweep
 without either runs exactly the qdisc path it always ran.
 
@@ -45,6 +47,7 @@ __all__ = [
     "TcPrograms",
     "TcProgramsError",
     "TcTrialStats",
+    "only_timestamp_options",
     "sweep_needs_tc",
 ]
 
@@ -67,14 +70,15 @@ ACK_HOLD_WINDOW_MS: Final[int] = 200
 TLS_HANDSHAKE: Final[int] = 0x16
 TCP_FIN, TCP_SYN, TCP_RST, TCP_PSH, TCP_ACK = 0x01, 0x02, 0x04, 0x08, 0x10
 
-#: ``struct cfg`` (5 x u32, little endian on every Linux this runs on: x86-64 and aarch64).
-_CFG: Final[struct.Struct] = struct.Struct("<5I")
-CFG_FIELDS: Final[tuple[str, ...]] = ("drop_target", "ack_hold", "port", "hold_max", "hold_window_ms")
-#: ``struct stats`` (8 x u64).
-_STATS: Final[struct.Struct] = struct.Struct("<8Q")
+#: ``struct cfg`` (6 x u32, little endian on every Linux this runs on: x86-64 and aarch64).
+_CFG: Final[struct.Struct] = struct.Struct("<6I")
+CFG_FIELDS: Final[tuple[str, ...]] = ("drop_target", "ack_hold", "port", "hold_max", "hold_window_ms", "observe")
+#: ``struct stats`` (11 x u64).
+_STATS: Final[struct.Struct] = struct.Struct("<11Q")
 STATS_FIELDS: Final[tuple[str, ...]] = (
     "drops_done", "drop_seq_rel", "acks_withheld", "acks_passed_partial", "hold_expired",
-    "ch_records_seen", "ch_record_len", "non_tls_head",
+    "ch_records_seen", "ch_record_len", "non_tls_head", "partial_acks_seen", "first_partial_ack_ns",
+    "gso_skipped",
 )
 PROGRAMS: Final[tuple[str, ...]] = ("c_egress", "s_ingress", "s_egress")
 _CMD_TIMEOUT_S: Final[float] = 15.0
@@ -98,19 +102,24 @@ class TcConfig:
     port: int = 0  # 0 = any port (the namespaces carry nothing but the trial)
     hold_max: int = ACK_HOLD_MAX_PER_CONNECTION
     hold_window_ms: int = ACK_HOLD_WINDOW_MS
+    #: count (never drop) the server's partial ACKs on every arm, so the arms can be compared
+    observe: bool = False
 
     @classmethod
     def for_trial(cls, trial: TrialConfig) -> TcConfig:
-        """The config of ``trial``: its profile's forced drop, and withholding iff its arm is ``ack_hold``."""
-        return cls(drop_target=trial.profile.drop_target, ack_hold=trial.recovery_arm in TC_RECOVERY_ARMS)
+        """The config of ``trial``: its profile's forced drop, withholding iff its arm is ``ack_hold``,
+        and the observe-only partial-ACK counters on every arm."""
+        return cls(drop_target=trial.profile.drop_target, ack_hold=trial.recovery_arm in TC_RECOVERY_ARMS,
+                   observe=True)
 
     @property
     def is_idle(self) -> bool:
+        """Whether the config changes no packet (``observe`` only counts)."""
         return self.drop_target is DropTarget.NONE and not self.ack_hold
 
     def pack(self) -> bytes:
         return _CFG.pack(DROP_TARGET_CODES[self.drop_target], int(self.ack_hold), self.port, self.hold_max,
-                         self.hold_window_ms)
+                         self.hold_window_ms, int(self.observe))
 
     def hex_words(self) -> list[str]:
         """``bpftool map update ... value hex`` arguments."""
@@ -132,6 +141,14 @@ class TcTrialStats:
     ch_records_seen: int = 0
     ch_record_len: int = 0
     non_tls_head: int = 0
+    partial_acks_seen: int = 0
+    first_partial_ack_ns: int = 0
+    gso_skipped: int = 0
+
+    @property
+    def first_partial_ack_us(self) -> int | None:
+        """First partial ACK minus the ClientHello head's arrival at veth-s, in µs; ``None`` if none was seen."""
+        return self.first_partial_ack_ns // 1000 if self.partial_acks_seen else None
 
     @classmethod
     def unpack(cls, raw: bytes) -> TcTrialStats:
@@ -292,13 +309,67 @@ class Segment:
     ack: int = 0
     flags: int = TCP_ACK
     payload: bytes = b""
-    #: TCP option kinds present (8 = timestamps; 5 = SACK; ...)
+    #: TCP option kinds present (8 = timestamps; 5 = SACK; ...), encoded by :meth:`option_bytes`
     options: tuple[int, ...] = (8,)
     t_ms: float = 0.0
+    #: the raw TCP option bytes, overriding ``options`` (for malformed / EOL-terminated lists)
+    raw_options: bytes | None = None
+    #: ``skb->gso_segs`` (the programs assume 1)
+    gso_segs: int = 1
 
     @property
     def payload_len(self) -> int:
         return len(self.payload)
+
+    def option_bytes(self) -> bytes:
+        """The option area as on the wire: NOP/EOL one byte, timestamps 10, SACK-permitted 2,
+        anything else 2 + 8 bytes."""
+        if self.raw_options is not None:
+            return self.raw_options
+        out = bytearray()
+        for kind in self.options:
+            if kind in (TCPOPT_EOL, TCPOPT_NOP):
+                out.append(kind)
+            elif kind == TCPOPT_TIMESTAMP:
+                out += bytes((kind, 10)) + bytes(8)
+            elif kind == 4:
+                out += bytes((kind, 2))
+            else:
+                out += bytes((kind, 10)) + bytes(8)
+        return bytes(out)
+
+
+TCPOPT_EOL, TCPOPT_NOP, TCPOPT_TIMESTAMP = 0, 1, 8
+MAX_TCP_OPTS: Final[int] = 40
+
+
+def only_timestamp_options(opts: bytes) -> bool:
+    """Mirror of ``only_timestamp_options`` in the C: NOP / EOL / 10-byte timestamps only, the walk
+    stopping at EOL (whatever follows it is padding)."""
+    n = len(opts)
+    if n == 0:
+        return True
+    if n > MAX_TCP_OPTS:
+        return False
+    i = 0
+    for _ in range(MAX_TCP_OPTS):
+        if i >= n or i >= MAX_TCP_OPTS:
+            break
+        kind = opts[i]
+        if kind == TCPOPT_EOL:
+            break
+        if kind == TCPOPT_NOP:
+            i += 1
+            continue
+        if kind != TCPOPT_TIMESTAMP:
+            return False
+        if i + 1 >= n or i + 1 >= MAX_TCP_OPTS:
+            return False  # a truncated option: malformed, never withhold
+        length = opts[i + 1]
+        if length != 10:
+            return False
+        i += length
+    return True
 
 
 def _s32(x: int) -> int:
@@ -328,7 +399,7 @@ class AckHoldModel:
     stats: dict[str, int] = field(default_factory=lambda: dict.fromkeys(STATS_FIELDS, 0))
     # client-egress flow state
     c_isn: int | None = None
-    c_ch_end: int = 0
+    c_ch_end: int | None = None  # the C's flag bit 4: None = no record head parsed (any value is valid)
     c_dropped: bool = False
     # server flow state
     s_isn: int | None = None
@@ -338,21 +409,31 @@ class AckHoldModel:
     s_have_ch: bool = False
     s_done: bool = False
     s_tail_dropped: bool = False
+    s_first_partial_timed: bool = False
+    s_sisn: int | None = None
+
+    def _gso_skip(self, p: Segment) -> bool:
+        if p.gso_segs <= 1:
+            return False
+        self.stats["gso_skipped"] += 1
+        return True
 
     def c_egress(self, p: Segment) -> bool:
+        if self._gso_skip(p):
+            return False
         if (p.flags & TCP_SYN) and not (p.flags & TCP_ACK):
-            self.c_isn, self.c_ch_end, self.c_dropped = p.seq, 0, False
+            self.c_isn, self.c_ch_end, self.c_dropped = p.seq, None, False
             return False
         if p.payload_len == 0 or (p.flags & (TCP_SYN | TCP_RST)) or self.c_isn is None:
             return False
         rel = _s32(p.seq - (self.c_isn + 1))
-        if rel == 0 and self.c_ch_end == 0:
-            self.c_ch_end = record_end(self.c_isn, p.payload) or 0
+        if rel == 0 and self.c_ch_end is None:
+            self.c_ch_end = record_end(self.c_isn, p.payload)  # None again on a non-TLS head
         if self.c_dropped:
             return False
         target = self.config.drop_target
         drop = (target is DropTarget.CH_SEG1 and rel == 0) or (
-            target is DropTarget.CH_SEG2 and self.c_ch_end != 0 and rel > 0
+            target is DropTarget.CH_SEG2 and self.c_ch_end is not None and rel > 0
             and _s32(p.seq - self.c_ch_end) < 0 and _s32(p.seq + p.payload_len - self.c_ch_end) >= 0
         )
         if drop:
@@ -362,9 +443,12 @@ class AckHoldModel:
         return drop
 
     def s_ingress(self, p: Segment) -> bool:
+        if self._gso_skip(p):
+            return False
         if (p.flags & TCP_SYN) and not (p.flags & TCP_ACK):
             self.s_isn, self.s_ch_end, self.s_held = p.seq, 0, 0
-            self.s_have_ch = self.s_done = self.s_tail_dropped = False
+            self.s_have_ch = self.s_done = self.s_tail_dropped = self.s_first_partial_timed = False
+            self.s_sisn = None
             return False
         if p.payload_len == 0 or self.s_isn is None or self.s_have_ch:
             return False
@@ -382,17 +466,22 @@ class AckHoldModel:
 
     def s_egress(self, p: Segment) -> bool:
         cfg = self.config
-        if not cfg.ack_hold and cfg.drop_target is not DropTarget.SRV_TAIL:
+        if not cfg.ack_hold and cfg.drop_target is not DropTarget.SRV_TAIL and not cfg.observe:
+            return False
+        if self._gso_skip(p):
             return False
         if self.s_isn is None:
+            return False
+        if (p.flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK):
+            self.s_sisn = p.seq
             return False
         if (cfg.drop_target is DropTarget.SRV_TAIL and p.payload_len > 0 and (p.flags & TCP_PSH)
                 and not self.s_tail_dropped):
             self.s_tail_dropped = True
             self.stats["drops_done"] += 1
+            if self.s_sisn is not None:
+                self.stats["drop_seq_rel"] = (p.seq - (self.s_sisn + 1)) & 0xFFFFFFFF
             return True
-        if not cfg.ack_hold:
-            return False
         if p.payload_len != 0 or p.flags != TCP_ACK:
             return False  # not a pure ACK
         if not self.s_have_ch or self.s_done:
@@ -402,10 +491,18 @@ class AckHoldModel:
             return False
         if _s32(p.ack - (self.s_isn + 1)) <= 0:
             return False  # acknowledges none of the ClientHello (a duplicate ACK)
-        if any(k not in (0, 1, 8) for k in p.options) or self.s_held >= cfg.hold_max:
+        age_ms = p.t_ms - self.s_t0_ms
+        if cfg.observe:
+            self.stats["partial_acks_seen"] += 1
+            if not self.s_first_partial_timed:
+                self.s_first_partial_timed = True
+                self.stats["first_partial_ack_ns"] = int(round(age_ms * 1e6))
+        if not cfg.ack_hold:
+            return False
+        if not only_timestamp_options(p.option_bytes()) or self.s_held >= cfg.hold_max:
             self.stats["acks_passed_partial"] += 1
             return False
-        if p.t_ms - self.s_t0_ms >= cfg.hold_window_ms:
+        if age_ms >= cfg.hold_window_ms:
             self.stats["hold_expired"] += 1
             self.stats["acks_passed_partial"] += 1
             return False

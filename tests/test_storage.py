@@ -180,7 +180,7 @@ def v5_schema_sql() -> str:
     assert current.count(V6_CHECK) == 1
     current = current.replace(V6_CHECK, V5_CHECK)
     start = current.index("  -- + schema v6: the ack_hold arm")
-    marker = "server_delack_inherited INTEGER,\n"
+    marker = "tc_gso_skipped INTEGER,\n"
     end = current.index(marker, start) + len(marker)
     older = current[:start] + current[end:]
     assert "drop_target" not in older and "client_sysctls" in older and "UNIQUE (run_id" in older
@@ -647,6 +647,14 @@ class TestMigrationV6:
         for fetch in (repo.fetch_metric_rows, repo.fetch_arm_rows, repo.fetch_boundary_rows):
             assert [r.values["handshake_ns"] for r in fetch(run_id, ("handshake_ns",))] == [1], fetch.__name__
         assert len(repo.fetch_trials(run_id)) == 2
+        assert [(r.handshake_ns, r.drop_target) for r in repo.fetch_first_flight_rows(run_id)] == [(1, "none")]
+        every = repo.fetch_first_flight_rows(run_id, include_forced_drops=True)
+        assert [(r.handshake_ns, r.drop_target) for r in every] == [(1, "none"), (2, "ch_seg2")]
+        assert len(repo.conditions(run_id)) == 1
+
+    def test_conditions_omit_a_cell_that_only_has_forced_drops(self, repo: ResultRepository, run_id: int) -> None:
+        repo.insert_trial(make_trial(run_id, repetition_index=0, drop_target="srv_tail", profile_id="dropprofile2"))
+        assert repo.conditions(run_id) == []
 
 
 class TestRuns:

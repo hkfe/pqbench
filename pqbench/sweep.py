@@ -1399,6 +1399,11 @@ def _ack_hold_columns(config: TrialConfig, server: Any, tc: TcTrialStats | None)
         "server_partial_acks_passed": tc.acks_passed_partial if tc is not None else None,
         "ack_hold_expired": tc.hold_expired if tc is not None else None,
         "tc_ch_record_len": (tc.ch_record_len if tc.ch_records_seen else None) if tc is not None else None,
+        # observe-only, every arm: what the server's partial ACK did (H3 compares the arms on this)
+        "server_partial_acks_seen": tc.partial_acks_seen if tc is not None else None,
+        "server_first_partial_ack_us": tc.first_partial_ack_us if tc is not None else None,
+        "drop_seq_rel": (tc.drop_seq_rel if tc.drops_done else None) if tc is not None else None,
+        "tc_gso_skipped": tc.gso_skipped if tc is not None else None,
         "server_delack": (bool(delack.get("accepted_delack")) if isinstance(delack, dict) else None),
         "server_delack_inherited": (
             None if not isinstance(delack, dict) or delack.get("inherited") is None else bool(delack["inherited"])
