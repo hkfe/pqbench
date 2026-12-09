@@ -36,7 +36,8 @@
 use std::os::fd::RawFd;
 
 /// `TCP_RTO_MIN_US` — get/set the per-socket minimum retransmission timeout, in
-/// MICROSECONDS. Added to Linux in 6.11 (`tcp: add TCP_RTO_MIN_US socket option`).
+/// MICROSECONDS. Added to Linux in 6.15 (upstream f38805c5d26f, `tcp: support TCP_RTO_MIN_US for
+/// set/getsockopt use`; absent from the v6.14 uapi header, present in v6.15's).
 ///
 /// `libc` 0.2.189 (the version pinned in `Cargo.lock`) does **not** export it, so the value
 /// is spelled out here. Read from this machine's kernel uapi header:
@@ -241,7 +242,7 @@ pub fn set_rto_min_us(fd: RawFd, us: u32) -> std::io::Result<()> {
     if !RTO_MIN_US_SUPPORTED {
         return Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "TCP_RTO_MIN_US is a Linux-only socket option (6.11+); the rto_low arm cannot run on \
+            "TCP_RTO_MIN_US is a Linux-only socket option (6.15+); the rto_low arm cannot run on \
              this platform",
         ));
     }

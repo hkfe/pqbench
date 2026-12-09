@@ -16,8 +16,8 @@
 //! * **TLP** — `net/ipv4/tcp_output.c:tcp_schedule_loss_probe` recomputes the probe timeout every
 //!   time it is armed: `2*SRTT + tcp_rto_min_us(sk)` when exactly ONE packet is outstanding
 //!   (`packets_out == 1`, the "delayed-ACK allowance"), `2*SRTT + 2 ms` otherwise, then
-//!   `min(that, RTO)`. The floor is read LIVE (since upstream 1c2709cfff1d, v6.7; before that the
-//!   constant `TCP_RTO_MIN` was added).
+//!   `min(that, RTO)`. The floor is read LIVE (since upstream 1c2709cfff1d, first in v6.6; in v6.5
+//!   the constant `TCP_RTO_MIN` was added).
 //!
 //! So a floor installed after `connect()` and before the ClientHello is written moves only the
 //! probe: after a partial ACK leaves one ClientHello segment outstanding, `tcp_set_xmit_timer`
@@ -30,9 +30,11 @@
 //!   bytes, i.e. the floor covers exactly the ClientHello flight.
 //! * **Server** (`tlp_floor_cs` only): installed on the accepted socket before the first read;
 //!   restored on the first read that returns client bytes AFTER the server has written its flight
-//!   (the client's Finished, which cumulatively acknowledges the whole server flight). The kernel's
-//!   `tcpi_unacked` at that moment is recorded so the "flight fully ACKed" claim is checked per
-//!   trial rather than assumed.
+//!   AND finds `tcpi_unacked == 0`, i.e. the whole flight is cumulatively acknowledged. A read of
+//!   the client's compatibility CCS that arrives while part of the flight is still in flight (the
+//!   client sends it on the ServerHello, before the certificate has arrived) does NOT restore; the
+//!   client's Finished, which can only be sent after the whole flight arrived, does. The kernel's
+//!   `tcpi_unacked` at the restore is recorded, so the claim is checked per trial.
 //! * A floor still installed when the handshake ends (failure, timeout) is restored there, with
 //!   `restore_trigger = "handshake_end"`.
 //!
@@ -129,7 +131,8 @@ mod platform {
 pub enum FloorRole {
     /// Restore on the first read that returns server bytes.
     Client,
-    /// Restore on the first read that returns client bytes after the first write (the flight).
+    /// Restore on the first read that returns client bytes after the first write (the flight)
+    /// and finds the flight fully acknowledged (`tcpi_unacked == 0`).
     Server,
 }
 
@@ -214,7 +217,9 @@ impl FloorState {
         }
         match self.role {
             FloorRole::Client => self.restore("first_server_bytes"),
-            FloorRole::Server if self.wrote => self.restore("client_flight"),
+            FloorRole::Server if self.wrote && read_timer_state(self.fd).unacked == Some(0) => {
+                self.restore("client_flight");
+            }
             FloorRole::Server => {}
         }
     }
