@@ -5,6 +5,7 @@ use crate::config::KeyExchangeConfig;
 use crate::error::PqbenchError;
 use crate::rto::RecoveryInfo;
 use crate::tcpinfo::TcpInfoSummary;
+use crate::tlp_floor::FloorInfo;
 
 /// Version strings baked in by `build.rs` from `Cargo.lock`.
 pub const RUSTLS_VERSION: &str = env!("PQBENCH_RUSTLS_VERSION");
@@ -20,8 +21,11 @@ pub const PQBENCH_CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// (`crate::rto::RecoveryInfo`: the arm plus every `TCP_RTO_MIN_US` value read back off the
 /// socket) and four new `tcp_info` counters (`dsack_dups`, `total_rto`, `total_rto_time_ms`,
 /// `total_rto_recoveries`) without which a lower RTO floor cannot be told apart from a lower
-/// floor that merely manufactures spurious retransmissions.
-pub const SCHEMA_VERSION: u32 = 2;
+/// floor that merely manufactures spurious retransmissions; 3 = the TLP-only floor — `tlp_floor`
+/// (`crate::tlp_floor::FloorInfo`: the kernel timer state at set and at restore, the floor read
+/// back just before the restore, when and why it was restored; `null` on every process that
+/// installed no late floor) and the `tlp_floor_c` / `tlp_floor_cs` values of `recovery.arm`.
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// The key-exchange group the two peers agreed on.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -94,6 +98,9 @@ pub struct TrialResult {
     pub tcp_info: Option<TcpInfoSummary>,
     /// Which recovery arm ran and what the socket's RTO floor actually was (schema v2).
     pub recovery: RecoveryInfo,
+    /// The late, flight-scoped floor of the `tlp_floor_*` arms (schema v3); `None` on every
+    /// process that installed none (both peers on other arms, the server on `tlp_floor_c`).
+    pub tlp_floor: Option<FloorInfo>,
     pub timestamps: Timestamps,
     pub transport: String,
     pub rustls_version: String,
@@ -142,6 +149,7 @@ impl TrialResult {
             post_handshake_bytes_written: 0,
             tcp_info: None,
             recovery: RecoveryInfo::base(),
+            tlp_floor: None,
             timestamps: Timestamps {
                 epoch_start_ns,
                 ..Timestamps::default()
@@ -229,6 +237,7 @@ mod tests {
         "post_handshake_bytes_written",
         "tcp_info",
         "recovery",
+        "tlp_floor",
         "timestamps",
         "transport",
         "rustls_version",
@@ -268,6 +277,10 @@ mod tests {
         assert!(v["recovery"]["requested_us"].is_null());
         assert!(v["recovery"]["applied_us"].is_null());
         assert!(v["recovery"]["error"].is_null());
+        assert!(
+            v["tlp_floor"].is_null(),
+            "no late floor unless the arm sets one"
+        );
         assert_eq!(v["timestamps"]["epoch_start_ns"], 42);
         assert!(v["timestamps"]["ready_ns"].is_null());
         assert_eq!(v["read_calls"], 0);

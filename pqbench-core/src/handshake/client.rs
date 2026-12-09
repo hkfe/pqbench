@@ -3,6 +3,7 @@
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use rustls::pki_types::ServerName;
@@ -17,6 +18,7 @@ use crate::error::PqbenchError;
 use crate::result::{Role, TrialResult, ns, unix_now_ns};
 use crate::rto::{self, RecoveryArm};
 use crate::tcpinfo::read_tcp_info;
+use crate::tlp_floor::{FloorRole, FloorState, FloorStream};
 use crate::transport::Transport;
 
 /// Connects, handshakes once, closes, and reports.
@@ -95,11 +97,12 @@ impl Handshaker for ClientHandshaker {
         // 3. TCP connect, measured separately, bounded by what is left of the trial budget.
         //    The `rto_low` arm needs its floor installed BEFORE the SYN exchange (that is where
         //    Linux takes the connection's first RTT sample, and the floor bounds the variance term
-        //    it seeds -- see `rto`), so that arm creates the socket itself. `base` keeps
+        //    it seeds -- see `rto`), so that arm creates the socket itself. `base` (and the
+        //    `tlp_floor_*` arms, which install their floor only after connect() returns) keeps
         //    `TcpStream::connect_timeout` untouched: the control is the code that ran before.
         let connect_start = Instant::now();
         result.timestamps.connect_start_ns = Some(ns(connect_start - t0));
-        let tcp = if self.config.recovery_arm == RecoveryArm::Base {
+        let tcp = if !self.config.recovery_arm.lowers_rto_floor() {
             match TcpStream::connect_timeout(&self.connect, remaining_budget(t0, timeout)) {
                 Ok(s) => s,
                 Err(e) => return Ok(result.fail(&PqbenchError::from_io(e, timeout))),
@@ -143,12 +146,35 @@ impl Handshaker for ClientHandshaker {
         // Confirm the arm on the socket the handshake will run on, before any TLS byte moves, and
         // record the floor IT reports (step 6 puts the default back). On `base` this is one
         // read-only getsockopt and nothing else, so no socket state changes on the control arm.
-        if self.config.recovery_arm == RecoveryArm::Base {
-            result.recovery = rto::apply(fd, RecoveryArm::Base, self.config.rto_min_us);
+        //
+        // The `tlp_floor_*` arms (DESIGN.md §13.39) connected exactly like `base`; THEIR floor is
+        // installed here, after the SYN exchange and before the first TLS byte, on purpose: the RTO
+        // estimator has already latched the default, the tail loss probe reads the floor live.
+        let floor_state = if self.config.recovery_arm.late_floor_client() {
+            let st = FloorState::install(
+                fd,
+                FloorRole::Client,
+                t0,
+                self.config.recovery_arm,
+                self.config.rto_min_us,
+            );
+            result.recovery = st.recovery.clone();
+            Some(Arc::new(Mutex::new(st)))
         } else {
-            rto::confirm(fd, &mut result.recovery);
-        }
+            if self.config.recovery_arm == RecoveryArm::Base {
+                result.recovery = rto::apply(fd, RecoveryArm::Base, self.config.rto_min_us);
+            } else {
+                rto::confirm(fd, &mut result.recovery);
+            }
+            None
+        };
         if let Some(e) = self.arm_failure(&result) {
+            if let Some(st) = &floor_state
+                && let Ok(mut st) = st.lock()
+            {
+                st.restore("handshake_end");
+                result.recovery = st.recovery.clone();
+            }
             return Ok(result.fail(&e));
         }
         // A dup of the socket to shut it down after the stream is boxed.
@@ -157,6 +183,12 @@ impl Handshaker for ClientHandshaker {
         let counters = counting.counters();
         counters.set_deadline(deadline);
         let mut io = self.transport.wrap(counting)?;
+        // The late floor goes back on the first read that returns server bytes (`FloorStream`), so
+        // it covers the ClientHello flight and nothing after it. Every other arm talks to the
+        // transport directly, so the control's byte stream and syscalls are untouched.
+        if let Some(st) = &floor_state {
+            io = Box::new(FloorStream::new(io, Arc::clone(st)));
+        }
 
         // 5. Handshake.
         let hs = drive_handshake(&mut conn, &mut *io, deadline, timeout);
@@ -168,9 +200,18 @@ impl Handshaker for ClientHandshaker {
         result.timestamps.first_read_ns = snap.first_read_ns;
         record_negotiation(&mut result, &conn);
         result.tcp_info = read_tcp_info(fd);
+        // A late floor still installed here (the handshake failed before any server byte) goes
+        // back now; the normal case restored it on the first server bytes already.
+        if let Some(st) = &floor_state
+            && let Ok(mut st) = st.lock()
+        {
+            st.restore("handshake_end");
+            result.recovery = st.recovery.clone();
+            result.tlp_floor = Some(st.info.clone());
+        }
         // Put the kernel default back before anything downstream (the close, and every byte
         // after it) can be affected by the arm. Read AFTER tcp_info so `rto_us` is the value
-        // the handshake actually ran with.
+        // the handshake actually ran with. Idempotent for the late floor (already restored).
         rto::restore(fd, &mut result.recovery);
         if let Err(e) = hs {
             // Keep whatever was measured (partial byte counts are informative on failure) and
