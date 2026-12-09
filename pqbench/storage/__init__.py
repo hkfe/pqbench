@@ -24,11 +24,13 @@ from pqbench.storage.models import (
 )
 from pqbench.storage.repository import (
     METRIC_COLUMNS,
+    MIGRATIONS,
     RUN_STATUSES,
     SCHEMA_VERSION,
     Condition,
     DatabaseBusyError,
     DatabaseMissingError,
+    FirstFlightRow,
     MetricRow,
     ResultRepository,
     StorageError,
@@ -36,6 +38,7 @@ from pqbench.storage.repository import (
 
 __all__ = [
     "METRIC_COLUMNS",
+    "MIGRATIONS",
     "PACKET_DIRECTIONS",
     "RUN_STATUSES",
     "SCHEMA_VERSION",
@@ -43,6 +46,7 @@ __all__ = [
     "Condition",
     "DatabaseBusyError",
     "DatabaseMissingError",
+    "FirstFlightRow",
     "MetricRow",
     "PacketRecord",
     "ProfileCount",

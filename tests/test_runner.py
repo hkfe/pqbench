@@ -507,9 +507,12 @@ class _StubAnalyzer:
     def __init__(self, summary: CaptureSummary) -> None:
         self.summary = summary
         self.calls: list[tuple[Path, int, int | None]] = []
+        self.rtt_hints: list[int | None] = []
 
-    def analyze(self, pcap_path: Path, server_port: int, *, client_port: int | None = None) -> CaptureSummary:
+    def analyze(self, pcap_path: Path, server_port: int, *, client_port: int | None = None,
+                rtt_hint_ns: int | None = None) -> CaptureSummary:
         self.calls.append((pcap_path, server_port, client_port))
+        self.rtt_hints.append(rtt_hint_ns)  # the first-flight attribution's RTT fallback (DESIGN §13.36)
         return self.summary
 
 
@@ -544,6 +547,7 @@ def test_capture_path_merges_pcap_and_runner_anomalies(tmp_path: Path, fake_core
     assert stub.stop_calls[0] == pytest.approx(0.05 + 0.2)  # rtt_s + 0.2 grace, then the idempotent cleanup stop
     assert len(stub.stop_calls) == 2 and stub.stop_calls[1] is None
     assert analyzer.calls == [(outcome.pcap_path, outcome.server_port, outcome.client_port)]
+    assert analyzer.rtt_hints == [50_000_000]  # the configured RTT, in ns, for the first-flight attribution
 
 
 def test_hanging_client_with_capture_stops_capture(tmp_path: Path, fake_core_path: Path,

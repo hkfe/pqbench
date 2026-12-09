@@ -41,7 +41,7 @@ from typing import Any, Final
 import yaml
 
 from pqbench import PqbenchError
-from pqbench.capture import capture_usable
+from pqbench.capture import FIRST_FLIGHT_COLUMNS, capture_usable
 from pqbench.environment import EnvironmentInfo
 from pqbench.netns import (
     NamespaceManager,
@@ -1240,7 +1240,25 @@ def build_trial(
         "success": outcome.success,
         "error_message": outcome.error_message,
     }
+    values.update(_first_flight_columns(capture, client, server))
     return _construct(Trial, values)
+
+
+def _first_flight_columns(capture: Any, client: Any, server: Any) -> dict[str, Any]:
+    """The schema-v4 first-flight attribution columns (DESIGN.md §13.36); all NULL without a capture.
+
+    The pcap fixes WHICH segments were lost; classifying HOW the first repair came needs each
+    sender's own retransmission timeout (the client repairs the ClientHello, the server its flight),
+    and a client SYN dropped before the tap is visible only in the client's connect() time.
+    """
+    attribution = getattr(capture, "first_flights", None) if capture is not None else None
+    if attribution is None:
+        return dict.fromkeys(FIRST_FLIGHT_COLUMNS)
+    return attribution.row_dict(
+        client_rto_us=(client.tcp_info or {}).get("rto_us") if client else None,
+        server_rto_us=(server.tcp_info or {}).get("rto_us") if server else None,
+        tcp_connect_ns=client.tcp_connect_ns if client else None,
+    )
 
 
 def build_profile_verification(

@@ -131,6 +131,8 @@ def full_trial(run_id: int) -> Trial:
         run_id=run_id, profile_id=PROFILE_B, kex_group="pq_only", cert_profile="mldsa44",
         chain_depth=3, recovery_arm="rto_low", repetition_index=42, is_warmup=False, success=True,
         mtu=1500, pcap_path="runs/1/pcaps/trial-000042.pcap",
+        ch_recovery_mode="rto", sf_recovery_mode="fast",  # CHECK-constrained (schema v4)
+        ch_lost_segments="[1]", sf_lost_segments="[]",
     )
     return Trial(**values)
 
@@ -211,7 +213,7 @@ class TestSchema:
         assert repo.table_names() == ["packets", "profile_verifications", "runs", "trials"]
 
     def test_init_schema_stamps_schema_version(self, repo: ResultRepository, db_path: Path) -> None:
-        assert SCHEMA_VERSION == 3  # 2 added rtt_quantum_ms; 3 added the recovery arm (see the constant)
+        assert SCHEMA_VERSION == 4  # 2 rtt_quantum_ms; 3 the recovery arm; 4 first-flight attribution
         assert repo.schema_version() == SCHEMA_VERSION
         repo.init_schema()  # idempotent: the stamp stays
         assert repo.schema_version() == SCHEMA_VERSION

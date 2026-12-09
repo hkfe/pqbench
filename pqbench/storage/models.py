@@ -219,7 +219,8 @@ class Trial:
 
     _BOOL_FIELDS: ClassVar[frozenset[str]] = frozenset(
         {"is_warmup", "success", "capture_ok", "server_flight_aligned", "hello_retry_request",
-         "recovery_late_set"}
+         "recovery_late_set", "ch_head_lost", "ch_tail_lost", "sf_head_lost", "sf_tail_lost",
+         "syn_phase_loss"}
     )
     _JSON_FIELDS: ClassVar[frozenset[str]] = frozenset({"capture_issues", "offered_groups"})
     _STR_FIELDS: ClassVar[frozenset[str]] = frozenset(
@@ -327,6 +328,27 @@ class Trial:
     server_json: str | None = None
     success: bool
     error_message: str | None = None
+    # schema v4: first-flight loss attribution (DESIGN.md §13.36); see schema.sql for the semantics.
+    # *_lost_segments is the JSON text itself (not a tuple field) so that NULL ("not determined")
+    # stays distinct from "[]" ("determined: nothing lost").
+    ch_segments: int | None = None
+    ch_lost_segments: str | None = None
+    ch_lost_count: int | None = None
+    ch_head_lost: bool | None = None
+    ch_tail_lost: bool | None = None
+    ch_recovery_mode: str | None = None
+    ch_recovery_delay_us: int | None = None
+    sf_segments: int | None = None
+    sf_lost_segments: str | None = None
+    sf_lost_count: int | None = None
+    sf_head_lost: bool | None = None
+    sf_tail_lost: bool | None = None
+    sf_recovery_mode: str | None = None
+    sf_recovery_delay_us: int | None = None
+    syn_retransmits: int | None = None
+    synack_retransmits: int | None = None
+    syn_phase_loss: bool | None = None
+    syn_rtt_us: int | None = None
 
     def __post_init__(self) -> None:
         _coerce_fields(self, bool_fields=self._BOOL_FIELDS, json_fields=self._JSON_FIELDS,
