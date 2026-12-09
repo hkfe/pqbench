@@ -1,4 +1,4 @@
-trial,mode,rtt_ms,handshake_ms,client_retrans,client_rto,ch_seg2_first_ms,ch_seg2_rexmit_ms,partial_ack_seen_ms,rexmit_gap_ms
+trial,mode,rtt_ms,handshake_ms,client_retrans,client_rto,ch_seg2_rtx_ms,ch_seg2_rexmit_ms,partial_ack_seen_ms,rexmit_gap_ms
 1,hold,100,531.76,1,0,423.93,,,
 2,hold,100,316.49,1,0,209.18,,,
 3,hold,100,335.49,1,0,225.11,,,

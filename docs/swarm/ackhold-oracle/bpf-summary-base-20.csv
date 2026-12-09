@@ -1,4 +1,4 @@
-trial,mode,rtt_ms,handshake_ms,client_retrans,client_rto,ch_seg2_first_ms,ch_seg2_rexmit_ms,partial_ack_seen_ms,rexmit_gap_ms
+trial,mode,rtt_ms,handshake_ms,client_retrans,client_rto,ch_seg2_rtx_ms,ch_seg2_rexmit_ms,partial_ack_seen_ms,rexmit_gap_ms
 1,base,20,310.38,1,0,280.20,,12.59,
 2,base,20,280.38,1,0,252.39,,12.56,
 3,base,20,279.55,1,0,253.48,,10.42,

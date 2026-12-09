@@ -100,7 +100,11 @@ EOF
 
 CD="$CERTS/rsa2048/depth2"
 SUM="$OUT/summary-$MODE-$RTT.csv"
-printf 'trial,mode,rtt_ms,handshake_ms,client_retrans,client_rto,ch_seg2_first_ms,ch_seg2_rexmit_ms,partial_ack_seen_ms,rexmit_gap_ms\n' > "$SUM"
+# IMPL=nft drops the tail at the SERVER, so the client tap sees the original and its retransmission.
+# IMPL=bpf steals it on veth-c egress BEFORE the tap: the first copy the tap sees IS the
+# retransmission, so that column is named for what it holds (and ch_seg2_rexmit_ms stays empty).
+if [ "$IMPL" = bpf ]; then SEG2_COL=ch_seg2_rtx_ms; else SEG2_COL=ch_seg2_first_ms; fi
+printf 'trial,mode,rtt_ms,handshake_ms,client_retrans,client_rto,%s,ch_seg2_rexmit_ms,partial_ack_seen_ms,rexmit_gap_ms\n' "$SEG2_COL" > "$SUM"
 for i in $(seq 1 "$N"); do
   ip netns exec $NSC conntrack -F 2>/dev/null || true
   ip netns exec $NSS conntrack -F 2>/dev/null || true
