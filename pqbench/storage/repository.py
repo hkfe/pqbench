@@ -1093,6 +1093,14 @@ class ResultRepository:
                 seen.append(metric)
         return tuple(seen)
 
+    def _metric_select(self, selected: Sequence[str]) -> str:
+        """The ``, col ...`` tail of a metric SELECT.  On a database not yet migrated to v4 the
+        first-flight columns do not exist: they read as ``NULL`` (as every v4 column does on a v3
+        trial), so an old dataset stays analysable instead of failing with "no such column"."""
+        _ = self._connection
+        missing = self._absent.get("trials", frozenset())
+        return "".join(f", NULL AS {m}" if m in missing else f", {m}" for m in selected)
+
     def fetch_metric_rows(self, run_id: int, metrics: Sequence[str]) -> list[MetricRow]:
         """Per-trial rows for the analysis layer, **excluding warm-ups and failures**.
 
@@ -1101,7 +1109,7 @@ class ResultRepository:
         (``ValueError`` otherwise) — this is the single place a column list becomes SQL.
         """
         selected = self.validate_metrics(metrics)
-        extra = "".join(f", {m}" for m in selected)
+        extra = self._metric_select(selected)
         sql = (
             "SELECT latency_ms, loss_pct, jitter_ms, kex_group, cert_profile, chain_depth" + extra +
             " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1 ORDER BY trial_id"
@@ -1128,7 +1136,7 @@ class ResultRepository:
         ``metrics`` must be a subset of :data:`METRIC_COLUMNS` (``ValueError`` otherwise).
         """
         selected = self.validate_metrics(metrics)
-        extra = "".join(f", {m}" for m in selected)
+        extra = self._metric_select(selected)
         sql = (
             "SELECT recovery_arm, latency_ms, loss_pct, cert_profile" + extra +
             " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1 ORDER BY trial_id"
@@ -1153,7 +1161,7 @@ class ResultRepository:
         subset of :data:`METRIC_COLUMNS` (``ValueError`` otherwise).
         """
         selected = self.validate_metrics(metrics)
-        extra = "".join(f", {m}" for m in selected)
+        extra = self._metric_select(selected)
         sql = (
             "SELECT mtu, kex_group, latency_ms, loss_pct" + extra +
             " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1 ORDER BY trial_id"
@@ -1175,7 +1183,10 @@ class ResultRepository:
 
         Every schema-v4 attribution column is returned (``*_lost_segments`` as its JSON text,
         ``*_head_lost`` / ``*_tail_lost`` / ``syn_phase_loss`` as ``bool``).  A database that has not
-        been migrated to v4 has no attribution at all and returns ``[]`` rather than a row of NULLs.
+        been migrated to v4 has no attribution at all and returns ``[]`` rather than a row of NULLs;
+        a migrated one returns a row per trial, whose attribution is all ``None`` for trials recorded
+        before the migration (or without a capture).  Callers telling "no data" from "not migrated"
+        should check :attr:`needs_migration`.
         """
         if self.needs_migration:
             return []

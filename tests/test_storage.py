@@ -440,6 +440,14 @@ class TestMigration:
             assert trial.ch_segments is None and trial.syn_phase_loss is None  # absent columns read as NULL
             assert repo.fetch_first_flight_rows(1) == []
             assert len(repo.list_runs()) == 1
+            # metric reads of a v4 column on a v3 file give NULL, not "no such column"
+            metrics = ("ch_lost_count", "sf_recovery_delay_us", "handshake_ns")
+            for fetch in (repo.fetch_metric_rows, repo.fetch_arm_rows, repo.fetch_boundary_rows):
+                rows = fetch(1, metrics)
+                assert rows, fetch.__name__
+                assert all(r.values["ch_lost_count"] is None and r.values["sf_recovery_delay_us"] is None
+                           for r in rows)
+                assert all("handshake_ns" in r.values for r in rows)  # existing columns still selected
         assert path.read_bytes() == before  # reading never touched it
 
     def test_v3_database_refuses_writes_until_migrated(self, tmp_path: Path) -> None:
