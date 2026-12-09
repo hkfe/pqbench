@@ -108,6 +108,11 @@ class RecoveryArm(enum.StrEnum):
     #: the stock delayed-ACK baseline ``ack_hold`` must beat: the server socket in delayed-ACK
     #: mode (``TCP_QUICKACK = 0``, set on the listener before accept; DESIGN.md §13.40)
     DELACK_SRV = "delack_srv"
+    #: ``ACK_HOLD`` and ``TLP_FLOOR_CS`` together (DESIGN.md §13.44): the server withholds its partial
+    #: ClientHello ACK (tc) AND both peers install the late floor.  The two cover disjoint losses: the
+    #: hold repairs a lost multi-segment ClientHello tail, the floor a lost one-segment hello and a
+    #: lost server-flight tail.
+    ACK_HOLD_TLP_FLOOR_CS = "ack_hold_tlp_floor_cs"
     #: the client follows its ClientHello with a dummy TLS 1.3 change_cipher_spec record in its
     #: OWN TCP segment (DESIGN.md §13.42); every socket option is left as on ``BASE``
     TAIL_GUARD = "tail_guard"
@@ -118,6 +123,7 @@ class RecoveryArm(enum.StrEnum):
     TAIL_GUARD_TLP_FLOOR_CS = "tail_guard_tlp_floor_cs"
     TAIL_GUARD_ACK_HOLD = "tail_guard_ack_hold"
     TAIL_GUARD_DELACK_SRV = "tail_guard_delack_srv"
+    TAIL_GUARD_ACK_HOLD_TLP_FLOOR_CS = "tail_guard_ack_hold_tlp_floor_cs"
 
     @property
     def sends_tail_guard(self) -> bool:
@@ -153,17 +159,19 @@ class RecoveryArm(enum.StrEnum):
     @property
     def late_floor_client(self) -> bool:
         """Whether the client installs the late, flight-scoped floor (mirrors ``RecoveryArm::late_floor_client``)."""
-        return self.without_tail_guard in (RecoveryArm.TLP_FLOOR_C, RecoveryArm.TLP_FLOOR_CS)
+        return self.without_tail_guard in (
+            RecoveryArm.TLP_FLOOR_C, RecoveryArm.TLP_FLOOR_CS, RecoveryArm.ACK_HOLD_TLP_FLOOR_CS
+        )
 
     @property
     def late_floor_server(self) -> bool:
         """Whether the server installs the late floor too (mirrors ``RecoveryArm::late_floor_server``)."""
-        return self.without_tail_guard is RecoveryArm.TLP_FLOOR_CS
+        return self.without_tail_guard in (RecoveryArm.TLP_FLOOR_CS, RecoveryArm.ACK_HOLD_TLP_FLOOR_CS)
 
     @property
     def holds_server_acks(self) -> bool:
         """Whether the orchestrator switches the tc ACK-withholding program on (``ack_hold`` arms)."""
-        return self.without_tail_guard is RecoveryArm.ACK_HOLD
+        return self.without_tail_guard in (RecoveryArm.ACK_HOLD, RecoveryArm.ACK_HOLD_TLP_FLOOR_CS)
 
     @property
     def delays_server_acks(self) -> bool:
@@ -204,12 +212,14 @@ RECOVERY_ARM_DESCRIPTIONS: Final[Mapping[RecoveryArm, str]] = MappingProxyType(
         RecoveryArm.TLP_FLOOR_CS: "tlp_floor_c + server TCP_RTO_MIN_US lowered until the client's Finished",
         RecoveryArm.ACK_HOLD: "server withholds its partial ACK of the ClientHello (tc/BPF on veth-s)",
         RecoveryArm.DELACK_SRV: "server socket in delayed-ACK mode (TCP_QUICKACK=0 on the listener)",
+        RecoveryArm.ACK_HOLD_TLP_FLOOR_CS: "ack_hold + tlp_floor_cs (server withholds; both peers' late floor)",
         RecoveryArm.TAIL_GUARD: "dummy TLS 1.3 CCS sent as its own segment right after the ClientHello",
         RecoveryArm.TAIL_GUARD_RTO_LOW: "tail guard + rto_low",
         RecoveryArm.TAIL_GUARD_TLP_FLOOR_C: "tail guard + tlp_floor_c",
         RecoveryArm.TAIL_GUARD_TLP_FLOOR_CS: "tail guard + tlp_floor_cs",
         RecoveryArm.TAIL_GUARD_ACK_HOLD: "tail guard + ack_hold",
         RecoveryArm.TAIL_GUARD_DELACK_SRV: "tail guard + delack_srv",
+        RecoveryArm.TAIL_GUARD_ACK_HOLD_TLP_FLOOR_CS: "tail guard + ack_hold + tlp_floor_cs",
     }
 )
 

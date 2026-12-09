@@ -60,8 +60,8 @@ def user_version(path: Path) -> int:
 
 
 def test_v4_to_v5_is_registered() -> None:
-    assert SCHEMA_VERSION == 7  # v6 (ack_hold) and v7 (tail guard) sit on top; tests/test_storage.py
-    assert set(MIGRATIONS) == {3, 4, 5, 6}
+    assert SCHEMA_VERSION == 8  # v6 (ack_hold), v7 (tail guard), v8 (ack_hold_tlp_floor_cs) sit on top; tests/test_storage.py
+    assert set(MIGRATIONS) == {3, 4, 5, 6, 7}
     assert MIGRATIONS[4].added_columns["trials"] == frozenset(V5_TRIAL_COLUMNS)
     assert MIGRATIONS[4].check_rewrite == (V3_CHECK, V5_CHECK)
     assert len(V5_TRIAL_COLUMNS) == 17
@@ -101,7 +101,7 @@ def test_migrate_v4_to_v5_keeps_every_row_and_admits_the_tlp_floor_arms(tmp_path
     path = tmp_path / "v4-copy.db"
     run_id, packet_trial = make_v4_db(path)
     with ResultRepository(path) as repo:
-        assert repo.migrate() == [5, 6, 7]
+        assert repo.migrate() == [5, 6, 7, 8]
         assert repo.schema_version() == SCHEMA_VERSION and not repo.needs_migration
         trials = repo.fetch_trials(run_id, include_warmup=True)
         assert [t.recovery_arm for t in trials] == ["base", "rto_low"]
@@ -152,7 +152,7 @@ def test_never_stamped_v4_layout_is_migratable(tmp_path: Path) -> None:
     conn.close()
     with ResultRepository(path) as repo:
         assert repo.schema_version() == 0 and repo.needs_migration
-        assert repo.migrate() == [5, 6, 7]
+        assert repo.migrate() == [5, 6, 7, 8]
         assert repo.schema_version() == SCHEMA_VERSION
 
 
@@ -174,7 +174,7 @@ def test_a_failed_rebuild_leaves_the_v4_file_intact(tmp_path: Path, monkeypatch:
     run_id, _ = make_v4_db(path)
     before = path.read_bytes()
     broken = MIGRATIONS[4]._replace(check_rewrite=("CHECK (no such constraint)", V5_CHECK))
-    monkeypatch.setattr(repository_module, "MIGRATIONS", {3: MIGRATIONS[3], 4: broken, 5: MIGRATIONS[5], 6: MIGRATIONS[6]})
+    monkeypatch.setattr(repository_module, "MIGRATIONS", {3: MIGRATIONS[3], 4: broken, 5: MIGRATIONS[5], 6: MIGRATIONS[6], 7: MIGRATIONS[7]})
     with ResultRepository(path) as repo:
         with pytest.raises(StorageError, match="expected constraint"):
             repo.migrate()

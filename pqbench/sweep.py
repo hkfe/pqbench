@@ -101,7 +101,7 @@ _YAML_KEYS: frozenset[str] = frozenset(
         "chain_depths", "repetitions", "warmup", "capture_packets", "pcap", "rtt_tolerance", "trial_timeout_s",
         "loss_probe", "notes", "recovery_arms", "rto_min_us", "client_hello_extra_bytes",
         "client_fallback_x25519", "loss_burst_packets", "client_sysctls", "server_sysctls", "drop_targets",
-        "tail_guard_variant",
+        "tail_guard_variant", "waves",
     }
 )
 
@@ -220,6 +220,11 @@ class SweepConfig:
     drop_targets: tuple[DropTarget, ...] = (DropTarget.NONE,)
     repetitions: int = 100
     warmup: int = 10
+    #: time-balanced waves (DESIGN.md §13.44): the plan runs ``waves`` passes over every profile, each
+    #: pass holding ``repetitions // waves`` of every cell, arms interleaved inside each block.  A run
+    #: stopped after k waves (a time-based rule fixed in advance) holds a balanced k/waves of every
+    #: cell.  ``1`` (the default) is the original one-block-per-profile plan, RNG stream unchanged.
+    waves: int = 1
     capture_packets: bool = False  # store per-packet rows in `packets` (SPEC §4.4 opt-in); requires pcap
     pcap: bool = True  # run tcpdump + PcapAnalyzer per trial (packet-level trials columns + pcap emulation checks)
     rtt_tolerance: RttTolerance = RttTolerance()
@@ -261,6 +266,10 @@ class SweepConfig:
             raise ValueError("warmup must be an integer >= 0")
         if self.warmup >= self.repetitions:
             raise ValueError(f"warmup ({self.warmup}) must be smaller than repetitions ({self.repetitions})")
+        if isinstance(self.waves, bool) or not isinstance(self.waves, int) or self.waves < 1:
+            raise ValueError("waves must be an integer >= 1")
+        if self.repetitions % self.waves:
+            raise ValueError(f"repetitions ({self.repetitions}) must be a multiple of waves ({self.waves})")
         if any(d not in (1, 2, 3) for d in self.chain_depths):
             raise ValueError(f"chain_depths must be within {{1, 2, 3}}: {self.chain_depths}")
         if len(set(self.chain_depths)) != len(self.chain_depths):
@@ -427,6 +436,8 @@ class SweepConfig:
             **({"server_sysctls": dict(self.server_sysctls)} if self.server_sysctls else {}),
             **({"drop_targets": [d.value for d in self.drop_targets]}
                if self.drop_targets != (DropTarget.NONE,) else {}),
+            # Only when > 1: single-wave configs keep a byte-identical canonical JSON.
+            **({"waves": self.waves} if self.waves != 1 else {}),
         }
 
     @property
@@ -617,22 +628,29 @@ class SweepPlanner:
         cfg = self._config
         profiles = cfg.profiles()
 
+        # With ``waves`` > 1 every wave is a complete pass (one block per profile, each holding
+        # repetitions // waves of every cell), so stopping between waves leaves balanced data.  For
+        # waves == 1 the RNG calls below are exactly the original single-pass sequence.
+        per_wave = cfg.repetitions // cfg.waves
         blocks: list[list[tuple[NetworkProfile, KexConfig, CertProfile, int, RecoveryArm]]] = []
-        for profile in profiles:
-            # The arms are INTERLEAVED inside a profile block, not run one after the other: the
-            # block is shuffled as a whole, so machine drift over the block's wall-clock cannot
-            # land on one arm and not the other.  That interleaving is the point of the design.
-            block = [
-                (profile, kex, cert, depth, arm)
-                for kex in self._kex
-                for cert in self._certs
-                for depth in cfg.chain_depths
-                for arm in cfg.recovery_arms
-                for _ in range(cfg.repetitions)
-            ]
-            rng.shuffle(block)
-            blocks.append(block)
-        order = rng.sample(range(len(blocks)), len(blocks))
+        order: list[int] = []
+        for _wave in range(cfg.waves):
+            first = len(blocks)
+            for profile in profiles:
+                # The arms are INTERLEAVED inside a profile block, not run one after the other: the
+                # block is shuffled as a whole, so machine drift over the block's wall-clock cannot
+                # land on one arm and not the other.  That interleaving is the point of the design.
+                block = [
+                    (profile, kex, cert, depth, arm)
+                    for kex in self._kex
+                    for cert in self._certs
+                    for depth in cfg.chain_depths
+                    for arm in cfg.recovery_arms
+                    for _ in range(per_wave)
+                ]
+                rng.shuffle(block)
+                blocks.append(block)
+            order.extend(first + i for i in rng.sample(range(len(profiles)), len(profiles)))
 
         counters: dict[tuple[str, str, str, int, str], int] = {}
         plan: list[TrialConfig] = []
@@ -667,7 +685,7 @@ class SweepPlanner:
         if cell_profiles:
             cells.update(cell_profiles)
         fixed = network = loss = 0.0
-        seen_profiles: dict[str, NetworkProfile] = {}
+        block_profiles: list[NetworkProfile] = []  # one entry per netem block (consecutive profile run)
         for trial in plan:
             key = (trial.kex_config.value, trial.cert_profile.value, trial.chain_depth)
             cell = cells.get(key) or _default_cell(*key)
@@ -677,9 +695,10 @@ class SweepPlanner:
             fixed += parts["fixed"]
             network += parts["network"]
             loss += parts["loss"]
-            seen_profiles.setdefault(trial.profile.profile_id, trial.profile)
+            if not block_profiles or block_profiles[-1].profile_id != trial.profile.profile_id:
+                block_profiles.append(trial.profile)
         setup = 0.0
-        for profile in seen_profiles.values():
+        for profile in block_profiles:
             rtt_s = profile.latency_ms / 1000.0
             n_ping = RttVerifier.ping_count(profile.loss_pct)
             setup += NETEM_SETUP_S + n_ping * PING_INTERVAL_S + rtt_s + 0.2

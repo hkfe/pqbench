@@ -2732,3 +2732,22 @@ depend on it, so I7 writes it from the storage contract).
       results database. A run that is cited as evidence is snapshotted (gzipped rows, rendered
       tables, exact versions) under `docs/interop/run-<date>/`, and `docs/INTEROP.md` records the
       commands.
+
+44. **The combined arm `ack_hold_tlp_floor_cs` (and `tail_guard_ack_hold_tlp_floor_cs`), schema v8, and
+    time-balanced sweep waves** (overnight combined sweep, `docs/swarm/PREREG-OVERNIGHT.md`).
+    * The wave-2 pilot showed `ack_hold` and `tlp_floor_cs` repair disjoint losses: the hold the lost
+      multi-segment ClientHello tail (269 -> 66 ms at 20 ms RTT), the floor a lost one-segment hello
+      (230 -> 59) and a lost server-flight tail (259 -> 85). `ack_hold_tlp_floor_cs` is both, one enum
+      value, following §13.42's pattern: `holds_server_acks`, `late_floor_client` and
+      `late_floor_server` are all true; the tc program and the two late floors run exactly their
+      component code. `tail_guard_ack_hold_tlp_floor_cs` adds the guard (decomposed by
+      `without_tail_guard` like every guard arm). Mirrored in `pqbench-core` (`RecoveryArm::ALL` = 14).
+    * Schema v8 widens the `trials.recovery_arm` CHECK only; no column is added. The v7 -> v8 step is a
+      CHECK-only rebuild. Because the column comparison cannot see it, a STAMPED v7 file is flagged
+      stale (`needs_migration`, writes refused) until `pqbench migrate-db` runs; reads work unchanged.
+    * `waves: k` (YAML, default 1) splits each profile's block into k passes, each holding
+      `repetitions / k` of every cell, arms still shuffled within each block, profile order re-drawn per
+      wave. A run stopped after j complete waves is balanced across cells, so a time-based stopping
+      rule costs no alpha. `waves: 1` consumes the RNG exactly as before (plans and canonical JSON of
+      older configs unchanged). Warm-up repetitions fall in wave 1. The estimator now counts one netem
+      setup per executed block rather than per profile.

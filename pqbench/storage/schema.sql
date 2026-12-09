@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS trials (
   kex_group TEXT NOT NULL,                    -- CONFIG name: classical|hybrid|pq_only (spec column; see decisions)
   kex_group_name TEXT, kex_codepoint INTEGER, -- + negotiated IANA name / codepoint
   cert_profile TEXT NOT NULL, chain_depth INTEGER NOT NULL,
-  recovery_arm TEXT NOT NULL DEFAULT 'base' CHECK (recovery_arm IN ('base','rto_low','tlp_floor_c','tlp_floor_cs','ack_hold','delack_srv','tail_guard','tail_guard_rto_low','tail_guard_tlp_floor_c','tail_guard_tlp_floor_cs','tail_guard_ack_hold','tail_guard_delack_srv')),  -- + schema v3: comparative recovery arm; v5: the tlp_floor arms; v6: ack_hold, delack_srv; v7: tail_guard and the combined tail_guard_<arm> arms
+  recovery_arm TEXT NOT NULL DEFAULT 'base' CHECK (recovery_arm IN ('base','rto_low','tlp_floor_c','tlp_floor_cs','ack_hold','delack_srv','ack_hold_tlp_floor_cs','tail_guard','tail_guard_rto_low','tail_guard_tlp_floor_c','tail_guard_tlp_floor_cs','tail_guard_ack_hold','tail_guard_delack_srv','tail_guard_ack_hold_tlp_floor_cs')),  -- + schema v3: comparative recovery arm; v5: the tlp_floor arms; v6: ack_hold, delack_srv; v7: tail_guard and the combined tail_guard_<arm> arms; v8: ack_hold_tlp_floor_cs (+ guard)
   repetition_index INTEGER NOT NULL, is_warmup INTEGER NOT NULL CHECK (is_warmup IN (0,1)),
   tcp_connect_ns INTEGER, handshake_ns INTEGER, total_ns INTEGER,          -- client-side
   server_handshake_ns INTEGER, server_total_ns INTEGER,                     -- +

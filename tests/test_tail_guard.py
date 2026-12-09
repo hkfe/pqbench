@@ -39,9 +39,9 @@ GUARD_BLOCK = {
 
 def test_the_arms_mirror_the_rust_enum() -> None:
     assert [a.value for a in RecoveryArm] == [
-        "base", "rto_low", "tlp_floor_c", "tlp_floor_cs", "ack_hold", "delack_srv",
+        "base", "rto_low", "tlp_floor_c", "tlp_floor_cs", "ack_hold", "delack_srv", "ack_hold_tlp_floor_cs",
         "tail_guard", "tail_guard_rto_low", "tail_guard_tlp_floor_c", "tail_guard_tlp_floor_cs",
-        "tail_guard_ack_hold", "tail_guard_delack_srv",
+        "tail_guard_ack_hold", "tail_guard_delack_srv", "tail_guard_ack_hold_tlp_floor_cs",
     ]
 
     def parts(a: RecoveryArm) -> tuple[bool, ...]:
@@ -59,8 +59,14 @@ def test_the_arms_mirror_the_rust_enum() -> None:
     assert RecoveryArm.TAIL_GUARD.without_tail_guard is RecoveryArm.BASE
     assert RecoveryArm.combine("ack_hold", tail_guard=True) is RecoveryArm.TAIL_GUARD_ACK_HOLD
     assert RecoveryArm.combine("tlp_floor_c", tail_guard=True) is RecoveryArm.TAIL_GUARD_TLP_FLOOR_C
-    # the tc program is switched on for both ack_hold arms and nothing else
-    assert TC_RECOVERY_ARMS == {RecoveryArm.ACK_HOLD, RecoveryArm.TAIL_GUARD_ACK_HOLD}
+    # the tc program is switched on for the ack_hold arms (alone, guarded, with the late floor) and nothing else
+    assert TC_RECOVERY_ARMS == {RecoveryArm.ACK_HOLD, RecoveryArm.TAIL_GUARD_ACK_HOLD, RecoveryArm.ACK_HOLD_TLP_FLOOR_CS,
+                                RecoveryArm.TAIL_GUARD_ACK_HOLD_TLP_FLOOR_CS}
+    # ack_hold_tlp_floor_cs (DESIGN §13.44) is exactly ack_hold + tlp_floor_cs
+    both = RecoveryArm.ACK_HOLD_TLP_FLOOR_CS
+    assert parts(both) == tuple(x or y for x, y in zip(parts(RecoveryArm.ACK_HOLD), parts(RecoveryArm.TLP_FLOOR_CS),
+                                                       strict=True))
+    assert RecoveryArm.combine(both, tail_guard=True) is RecoveryArm.TAIL_GUARD_ACK_HOLD_TLP_FLOOR_CS
     assert set(RECOVERY_ARM_DESCRIPTIONS) == set(RecoveryArm)
     assert [v.value for v in TailGuardVariant] == ["guard_ccs", "guard_ccs_x2"]
     assert [v.records for v in TailGuardVariant] == [1, 2]
@@ -203,7 +209,7 @@ def test_sweep_guard_yaml_is_valid_and_preregistered() -> None:
 
 FACTORIAL_ARMS = ("base", "tail_guard", "ack_hold", "tail_guard_ack_hold", "delack_srv", "tail_guard_delack_srv",
                   "tlp_floor_c", "tail_guard_tlp_floor_c", "tlp_floor_cs", "tail_guard_tlp_floor_cs",
-                  "rto_low", "tail_guard_rto_low")
+                  "rto_low", "tail_guard_rto_low", "ack_hold_tlp_floor_cs", "tail_guard_ack_hold_tlp_floor_cs")
 
 
 def test_yaml_accepts_the_factorial_and_needs_tc_only_for_ack_hold(tmp_path: Path) -> None:
@@ -242,7 +248,8 @@ def test_combined_arms_get_both_interventions(tmp_path: Path) -> None:
         assert ("--tail-guard-variant" in client) == arm.sends_tail_guard
         # the tc program withholds on both ack_hold arms only; observe-only everywhere
         tc = TcConfig.for_trial(cfg)
-        assert tc.ack_hold == (arm.without_tail_guard is RecoveryArm.ACK_HOLD) and tc.observe
+        assert tc.ack_hold == (arm.without_tail_guard in (RecoveryArm.ACK_HOLD, RecoveryArm.ACK_HOLD_TLP_FLOOR_CS))
+        assert tc.observe
 
 
 def test_build_trial_records_guard_and_late_floor_together() -> None:

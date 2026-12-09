@@ -140,6 +140,13 @@ pub enum RecoveryArm {
     /// See [`crate::delack`]. The client runs the `base` code path.
     #[value(name = "delack_srv")]
     DelackSrv,
+    /// [`RecoveryArm::AckHold`] AND [`RecoveryArm::TlpFloorCS`] (DESIGN.md §13.44): the server-side
+    /// tc ACK withholding (a tag on this side) plus both peers' late floors. The hold repairs a lost
+    /// multi-segment ClientHello tail; the floor repairs a lost one-segment hello and a lost
+    /// server-flight tail.
+    #[value(name = "ack_hold_tlp_floor_cs")]
+    #[serde(rename = "ack_hold_tlp_floor_cs")]
+    AckHoldTlpFloorCS,
     /// Intervention (DESIGN.md §13.42): the client follows its ClientHello with a dummy TLS 1.3
     /// `change_cipher_spec` record in its OWN TCP segment (the "tail guard", [`crate::tail_guard`]);
     /// every socket option is left exactly as on [`RecoveryArm::Base`].
@@ -164,24 +171,30 @@ pub enum RecoveryArm {
     /// baseline, so the guard x ack_hold factorial has its own control).
     #[value(name = "tail_guard_delack_srv")]
     TailGuardDelackSrv,
+    /// The tail guard AND [`RecoveryArm::AckHoldTlpFloorCS`].
+    #[value(name = "tail_guard_ack_hold_tlp_floor_cs")]
+    #[serde(rename = "tail_guard_ack_hold_tlp_floor_cs")]
+    TailGuardAckHoldTlpFloorCS,
 }
 
 impl RecoveryArm {
     /// Every arm, in declaration order (the CLI / database spelling is [`RecoveryArm::as_str`]).
     #[cfg_attr(not(test), allow(dead_code))]
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::Base,
         Self::RtoLow,
         Self::TlpFloorC,
         Self::TlpFloorCS,
         Self::AckHold,
         Self::DelackSrv,
+        Self::AckHoldTlpFloorCS,
         Self::TailGuard,
         Self::TailGuardRtoLow,
         Self::TailGuardTlpFloorC,
         Self::TailGuardTlpFloorCS,
         Self::TailGuardAckHold,
         Self::TailGuardDelackSrv,
+        Self::TailGuardAckHoldTlpFloorCS,
     ];
 
     /// The arm name as it appears in JSON, the CLI and the database: `base` | `rto_low` |
@@ -195,12 +208,14 @@ impl RecoveryArm {
             Self::TlpFloorCS => "tlp_floor_cs",
             Self::AckHold => "ack_hold",
             Self::DelackSrv => "delack_srv",
+            Self::AckHoldTlpFloorCS => "ack_hold_tlp_floor_cs",
             Self::TailGuard => "tail_guard",
             Self::TailGuardRtoLow => "tail_guard_rto_low",
             Self::TailGuardTlpFloorC => "tail_guard_tlp_floor_c",
             Self::TailGuardTlpFloorCS => "tail_guard_tlp_floor_cs",
             Self::TailGuardAckHold => "tail_guard_ack_hold",
             Self::TailGuardDelackSrv => "tail_guard_delack_srv",
+            Self::TailGuardAckHoldTlpFloorCS => "tail_guard_ack_hold_tlp_floor_cs",
         }
     }
 
@@ -222,15 +237,23 @@ impl RecoveryArm {
             self,
             Self::TlpFloorC
                 | Self::TlpFloorCS
+                | Self::AckHoldTlpFloorCS
                 | Self::TailGuardTlpFloorC
                 | Self::TailGuardTlpFloorCS
+                | Self::TailGuardAckHoldTlpFloorCS
         )
     }
 
     /// Whether the SERVER installs the late floor on its accepted socket ([`crate::tlp_floor`]),
     /// restored when the client's next flight is read.
     pub fn late_floor_server(self) -> bool {
-        matches!(self, Self::TlpFloorCS | Self::TailGuardTlpFloorCS)
+        matches!(
+            self,
+            Self::TlpFloorCS
+                | Self::AckHoldTlpFloorCS
+                | Self::TailGuardTlpFloorCS
+                | Self::TailGuardAckHoldTlpFloorCS
+        )
     }
 
     /// True for the arms whose server puts its socket in delayed-ACK mode (`TCP_QUICKACK = 0`).
@@ -242,7 +265,13 @@ impl RecoveryArm {
     /// TAG on this side: the orchestrator installs the program, neither process acts on it.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn holds_server_acks(self) -> bool {
-        matches!(self, Self::AckHold | Self::TailGuardAckHold)
+        matches!(
+            self,
+            Self::AckHold
+                | Self::AckHoldTlpFloorCS
+                | Self::TailGuardAckHold
+                | Self::TailGuardAckHoldTlpFloorCS
+        )
     }
 
     /// Whether the client sends the tail guard ([`crate::tail_guard`]) after its ClientHello.
@@ -261,6 +290,7 @@ impl RecoveryArm {
             Self::TailGuardTlpFloorCS => Self::TlpFloorCS,
             Self::TailGuardAckHold => Self::AckHold,
             Self::TailGuardDelackSrv => Self::DelackSrv,
+            Self::TailGuardAckHoldTlpFloorCS => Self::AckHoldTlpFloorCS,
             other => other,
         }
     }
@@ -1084,6 +1114,14 @@ mod tests {
         assert_eq!(
             parts(RecoveryArm::DelackSrv),
             (false, false, false, true, false, false)
+        );
+        assert_eq!(
+            parts(RecoveryArm::AckHoldTlpFloorCS),
+            (false, true, true, false, true, false)
+        );
+        assert_eq!(
+            RecoveryArm::AckHoldTlpFloorCS.as_str(),
+            "ack_hold_tlp_floor_cs"
         );
         for arm in RecoveryArm::ALL {
             let inner = arm.without_tail_guard();
