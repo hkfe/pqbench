@@ -2229,8 +2229,10 @@ depend on it, so I7 writes it from the storage contract).
         8 ms and should be classified `tlp` by `ch_recovery_mode`.
     * **Scope of the floor.** Client (`tlp_floor_c`, `tlp_floor_cs`): `rto::apply_late` after
       `connect()` returns and before the first TLS byte (it reuses `set_rto_min_us` /
-      `read_rto_min_us`; `EINVAL` below 8 ms retries at 8 ms; any other failure, including
-      `ENOPROTOOPT`, fails the trial as `config`, exit 2, exactly like `rto_low`). `tlp_floor.rs::
+      `read_rto_min_us`; any refusal, `EINVAL` or `ENOPROTOOPT`, fails the trial as `config`, exit 2,
+      exactly like `rto_low`; there is no fallback value). A sweep whose grid contains an arm that
+      needs the option is refused before the run row exists on a kernel below v6.15
+      (`cli.check_rto_min_us_kernel`). `tlp_floor.rs::
       FloorStream`, a pass-through layer between rustls and the transport (installed on these arms
       only), restores the default on the first `read()` that returns server bytes. Server
       (`tlp_floor_cs` only): set on the accepted socket, restored on the first read after the server
@@ -2239,14 +2241,19 @@ depend on it, so I7 writes it from the storage contract).
       client bytes after the flight" can arrive with the flight half-unacknowledged; the client's
       Finished cannot. A floor still installed at handshake end (failure) is restored there
       (`restore_trigger = handshake_end`). `rto::restore` is idempotent, so the existing
-      handshake-end restore is a no-op on these arms.
+      handshake-end restore is a no-op on these arms. A HelloRetryRequest would be the server's
+      first write and CH2 the restoring read, before the real flight; pqbench never sends HRR,
+      `handshake::validate` fails such a handshake and the pcap `HRR` guard flags it.
     * **Evidence per trial (core JSON v3, `tlp_floor` block; database schema v5).** At set and at
       restore: `tcpi_rto`, `tcpi_rttvar`, `tcpi_rtt`, `tcpi_backoff`, `tcpi_unacked`; the floor read back
       at set (`client_/server_rto_min_us`), just before the restore and after it
       (`*_rto_min_restored_us`); restore time and trigger. Stored: `client_tcpi_rto_at_set_us`,
       `client_tcpi_rto_at_restore_us` (the H2 decoupling signature), `client_tcpi_rttvar_at_restore_us`,
-      `client_floor_window_ns` (restore minus first write), `server_tcpi_rto_at_restore_us`,
-      `server_tcpi_unacked_at_restore`, `*_floor_restore_trigger`. Caveat: `tcpi_rttvar` is
+      `client_floor_window_ns` (restore minus first write), `server_tcpi_rto_at_set_us`,
+      `server_tcpi_rto_at_restore_us`, `server_tcpi_unacked_at_restore`, `*_floor_restore_trigger`,
+      `*_floor_before_restore_us` (the floor read back just before the restore) and
+      `*_tcpi_backoff_at_restore` (non-zero = an RTO fired and doubled the timer; such trials are
+      excluded from H2). Caveat: `tcpi_rttvar` is
       `mdev_us >> 2` (`net/ipv4/tcp.c:tcp_get_info`), not the floored `rttvar_us`, so it does not show
       the floor; `tcpi_rto` does.
     * **Ablation and safety knobs: per-namespace sysctl overrides.** `client_sysctls` /
@@ -2258,7 +2265,7 @@ depend on it, so I7 writes it from the storage contract).
       older config hashes byte-identically. `tcp_early_retrans=0` disables TLP:
       `tcp_schedule_loss_probe` returns false unless it is 3 or 4 (default 3,
       `Documentation/networking/ip-sysctl.rst`).
-    * **Schema v5 and its migration.** The `recovery_arm` CHECK admits the two arms and 12 nullable
+    * **Schema v5 and its migration.** The `recovery_arm` CHECK admits the two arms and 17 nullable
       columns are appended after the v4 ones. SQLite cannot alter a CHECK, so `MIGRATIONS[4]` adds the
       columns and then rebuilds `trials` from its LIVE definition with the CHECK text substituted
       (`Migration.check_rewrite`): rows copied with their `trial_id`, indexes recreated from their
@@ -2267,7 +2274,9 @@ depend on it, so I7 writes it from the storage contract).
       (`pqbench migrate-db`), as for v4; a v4 file opens read-only (its first-flight rows are still
       served). `check_schema` now infers the from-version of a never-stamped file from exactly which
       columns it lacks. The tail-guard PR (#3) needs the same kind of step; whichever merges second
-      renumbers (v6, §13.40) and rewrites the CHECK from the first one's text.
+      renumbers (v6, §13.40) and rewrites the CHECK from the first one's text. Merge order agreed in
+      review: this PR merges first and keeps v5 / §13.39; #3 and #5 (which also claimed §13.39)
+      take the next numbers when they rebase.
     * **Smoke test (Lima VM, not data).** Throwaway DBs in `/tmp`, hybrid, RSA-2048 depth 2, +307 B,
       4 arms × 10 measured, 0 % loss. At **0 ms RTT** (no netem delay): client `tcpi_rto` at handshake
       end `base` 201 ms, `rto_low` 9 ms (= RTT + 8 ms + 1 jiffy), and `tlp_floor_c`'s `tcpi_rto` at
@@ -2276,11 +2285,35 @@ depend on it, so I7 writes it from the storage contract).
       `client_flight`, `server_tcpi_unacked_at_restore = 0` on all `tlp_floor_cs` trials, 0
       retransmits, 0 D-SACKs, identical `client_hello_bytes` (1,749) and `bytes_c2s` (1,813) in all
       four arms. One `tlp_floor_cs` trial ended with client RTO 153 ms (restore 201 ms): the
-      quarter-step leak above, (201 − 8)/4 ≈ 48 ms. At 20 and 100 ms the VM's netem was not usable
-      that day (`ping` across a bare veth pair with 10 ms netem each way: 37–219 ms; not caused by
-      this branch, reproduced with raw `ip`/`tc`), so `rto_low`'s RTO there was dominated by
-      `mdev` and the smoke only shows `tlp_floor_c` at restore ≈ at set (302/302 ms at 20 ms, 486/504
-      at 100 ms). Those cells must be re-checked once the emulation is healthy.
+      quarter-step below, (201 − 8)/4 ≈ 48 ms. At 20 and 100 ms the smoke RTTs were far off
+      (`ping` across a bare veth pair with 10 ms netem each way: 37–219 ms, reproduced with raw
+      `ip`/`tc`, so not this branch). The cause is NOT established: the original "VM netem broken"
+      reading is withdrawn, because PR #5 measures only +5..7 ms of idle-vCPU timer lateness, and
+      CPU contention from other agents' work on the shared VM is the likelier explanation. Under that
+      noise `rto_low`'s RTO was dominated by `mdev`, and the smoke only shows `tlp_floor_c` at restore
+      ≈ at set (302/302 ms at 20 ms, 486/504 at 100 ms). Those cells must be re-smoked on an idle VM
+      (with #5's timer keeper once merged) before the main grid is scheduled.
+    * **What the smoke does and does not show.** It shows the RTO half only: the late floor did NOT
+      lower `tcpi_rto` during the ClientHello window. It does NOT show the TLP half: at 0 % loss no
+      probe ever fires, so nothing here shows the probe moving to ~2·SRTT + 8 ms. The mechanism is
+      therefore "kernel-source argument + RTO half observed", not confirmed. Required before the
+      main grid: a dropped-tail mechanism trial with a pcap (hybrid hello, tail segment dropped,
+      expect the tail retransmitted ~2·SRTT + 8 ms after it was sent on `tlp_floor_c` vs ~RTO on
+      `base`); the deterministic seg2-drop cell is the natural vehicle once spec 1's drop rule exists,
+      otherwise the 5 % rung's `ch_recovery_delay_us` on `tail_only` trials gives it statistically.
+    * **The quarter-step happens on EVERY late-floor trial (review correction).** The client's first
+      RTT-window rollover is the ACK of the ClientHello, processed while the floor is still 8 ms (the
+      restore waits for userspace to read the server flight), so `tcp_rtt_estimator` sets
+      `mdev_max_us = 8 ms`; the next rollover (the ACK of the CCS/Finished) then always takes
+      `rttvar −= (rttvar − 8 ms)/4`: 200 → 152 ms, RTO 153 ms at 0 ms RTT, exactly the smoke value.
+      So `tlp_floor_c` = TLP floor on the ClientHello flight + a deterministic one-quarter RTO step on
+      the client's later flights (the Finished; outside client `handshake_ns`, which ends when the
+      Finished is written). Whether the end-of-handshake `client_tcpi_rto_us` shows the step depends
+      only on whether that ACK raced ahead of the final `tcp_info` read, so "end RTO < RTO at
+      restore" measures a race, not a leak rate; it is not used as a metric. H2 is stated on
+      `client_tcpi_rto_at_restore_us`, which precedes that ACK. The server on `tlp_floor_cs` can take
+      the same step BEFORE its restore (its flight-completing ACK is processed while the floor is
+      low); `server_tcpi_rto_at_set_us` vs `_at_restore_us` shows it per trial.
     * **Two corrections to the spec, carried into `sweep-tlpfloor.yaml`.** (1) `rto_low`'s RTO is
       `m + max(2m, 8 ms)`, measured 64 / 152 / 304 / 604 ms at 20 / 50 / 100 / 200 ms
       (`docs/RESULTS-ARMS.md` §1.4), not "RTT + 8-12 ms" (true at 0 ms only). At ≥ 100 ms it equals
@@ -2291,8 +2324,12 @@ depend on it, so I7 writes it from the storage contract).
       at 4 ms) and fails on this VM; it is unchanged here (pre-existing, not this arm's).
     * **Side effect, disclosed.** `net/ipv4/tcp_output.c:tcp_delack_max` is `min(icsk_delack_max,
       rto_min − 1 jiffy)` (upstream `bbf80d713fe7`), so while the floor is low the socket's own
-      delayed-ACK ceiling drops too (7 ms at HZ=1000, 4 ms at HZ=250). The client has received no data
-      in its window; the server's window ends when its flight is ACKed.
+      delayed-ACK ceiling drops too (7 ms at HZ=1000, 4 ms at HZ=250). The client's window is not
+      data-free: the server flight arrives and is ACKed by the kernel before the restoring `read()`,
+      so those ACKs fall under the cap (normally immediate anyway: quick-ACK at connection start).
+      Cross-peer, undisclosed before review: on `tlp_floor_cs` the SERVER's lower cap applies to its
+      ACKs of the client's flights, which can shorten what the client's timers wait for; that is part
+      of `tlp_floor_cs − tlp_floor_c`, not only the server's own probe.
     * **Not built (gaps named in `sweep-tlpfloor.yaml`).** The spec's server-pingpong cell (60 ms server
       think time) and the deterministic seg2-drop cell need harness features that do not exist; nstat
       `TCPLossProbes` and `tcpi_snd_ssthresh` are not recorded (`tcpi_total_retrans` includes TLP

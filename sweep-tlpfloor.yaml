@@ -34,10 +34,13 @@
 #   H1 PRIMARY. Pooled lossy hybrid: P(timer band) is LOWER under tlp_floor_c than base. One-sided
 #      bootstrap (10k resamples) on the difference in proportions, alpha 0.05. Predicted ~5.2-5.5 %
 #      (base, real.db) -> ~1.5-2 %.
-#   H2 CO-PRIMARY (the decoupling signature, the novelty claim). client_tcpi_rto_at_restore_us under
-#      tlp_floor_c is within +-15 % of base's tcpi_rto at the same point (base has no restore, so the
-#      comparator is base's client_tcpi_rto_us at handshake end; the client takes no new RTT sample
-#      between the first server bytes and handshake end). Model, with m = the SYN RTT sample
+#   H2 CO-PRIMARY (the decoupling signature, the novelty claim), scoped to the CLIENTHELLO WINDOW:
+#      client_tcpi_rto_at_restore_us under tlp_floor_c (read before the ACK of the client's CCS/
+#      Finished) is within +-15 % of base's tcpi_rto at the same point. Base has no restore, so the
+#      comparator is base's client_tcpi_rto_us at handshake end; base's floor never changes, so its
+#      RTO takes no floor-driven step there. ANALYSED ONLY ON 0 %-loss trials and on lossy trials with
+#      client_tcpi_backoff_at_restore = 0 (base: client_tcpi_total_rto = 0), so RTO doubling after a
+#      fired RTO never mixes into the comparison. Model, with m = the SYN RTT sample
 #      (syn_rtt_us) and the first-sample rule rttvar = max(2m, floor): base ~ m + max(2m, 200 ms),
 #      rto_low ~ m + max(2m, 8 ms), both rounded up to a jiffy. Values measured in data/ (HZ=250 host,
 #      RESULTS-ARMS §1.4): base 224 / 252 / 304 / 604 ms, rto_low 64 / 152 / 304 / 604 ms at
@@ -48,11 +51,19 @@
 #      at >= 100 ms 2m >= 200 ms, so the floor does not bind the first-sample RTO and both arms equal
 #      base by construction (RESULTS-ARMS §1.4). The spec's "rto_low reads ~RTT + 8-12 ms" holds at
 #      0 ms RTT only and is not used.
-#      Known leak, disclosed: tcp_rtt_estimator resets mdev_max_us to the LIVE floor at each RTT-window
-#      rollover, so if the client rolls a window over while the floor is low, rttvar can take ONE
-#      quarter-step toward 8 ms at the next rollover (seen once in the 0 ms smoke: end RTO 153 ms
-#      instead of 201 ms, tlp_floor_cs, 1/20 late-floor trials). Reported as the share of tlp_floor_*
-#      trials whose client_tcpi_rto_us < client_tcpi_rto_at_restore_us.
+#      Quarter-step, disclosed (DESIGN §13.39; a deterministic consequence, not a leak rate):
+#      tcp_rtt_estimator resets mdev_max_us to the LIVE floor at each RTT-window rollover. The client's
+#      first rollover (the ClientHello ACK) is processed while the floor is still 8 ms, so the NEXT
+#      rollover (the CCS/Finished ACK) ALWAYS takes rttvar -= (rttvar - 8 ms)/4: 200 -> 152 ms, RTO
+#      ~153 ms at 0 ms RTT. So tlp_floor_c = TLP floor on the ClientHello flight PLUS one RTO
+#      quarter-step on the client's later flights (the Finished, outside client handshake_ns). The
+#      share of trials with client_tcpi_rto_us < client_tcpi_rto_at_restore_us only says whether that
+#      ACK raced ahead of the final tcp_info read; it is reported descriptively, NOT as a leak metric,
+#      and no hypothesis depends on it. Size: at most (rttvar - 8 ms)/4 (~48 ms while rttvar is the
+#      200 ms floor, i.e. 0-100 ms RTT); smaller when mdev_us in that window still exceeds the floor
+#      (mdev_max_us = max(floor, mdev_us)), which at long RTTs also decays base. On tlp_floor_cs
+#      the server can take the same step BEFORE its restore (server_tcpi_rto_at_set_us vs
+#      server_tcpi_rto_at_restore_us).
 #   H3 SHAPE (corrected): the drop in conditional ClientHello-tail_only excess (base minus tlp_floor_c)
 #      is ~172 / ~142 / ~92 / ~192 ms at 20 / 50 / 100 / 200 ms -- U-shaped with its minimum at
 #      100 ms, because base's re-armed timer is min(2*SRTT + 200 ms, RTT + max(2*RTT, 200 ms)).
@@ -76,9 +87,20 @@
 #       (client_/server_tcpi_total_retrans > 0) or D-SACK (tcpi_dsack_dups > 0) above base (one-sided
 #       exact test), or a median handshake_ns shift > 1 ms vs base.
 #
+# PRE-FLIGHT BEFORE SCHEDULING (review of PR #6; not yet done):
+#   (i) the TLP half of the mechanism has NOT been observed: the 0 ms smoke ran at 0 % loss, so no
+#       probe fired. Run a dropped-tail mechanism check with a pcap first (hybrid hello whose tail
+#       segment is lost: expect the tail retransmitted ~2*SRTT + 8 ms after it was sent on tlp_floor_c,
+#       ~RTO on base). If it does not show, H1/H3/H4 are not worth the slot.
+#   (ii) the 20 / 100 ms smoke saw ping RTTs of 37-219 ms on a 10 ms-per-direction pair; the cause is
+#       not established (PR #5 measures only +5..7 ms of idle-vCPU timer lateness; contention on the
+#       shared VM is likelier). Re-smoke on an IDLE VM (no other sweep; #5's timer keeper once merged)
+#       and require measured RTT within rtt_tolerance before the main grid.
+#
 # KILL SWITCH (read FIRST, before any outcome): on every tlp_floor_* row client_rto_min_us = 8000,
 #   client_rto_min_restored_us = 200000, client_floor_restore_trigger = 'first_server_bytes' on
-#   successful trials, client_floor_window_ns > 0, recovery_error NULL; on tlp_floor_cs also
+#   successful trials, client_floor_window_ns > 0, client_floor_before_restore_us = 8000, recovery_error
+#   NULL; on tlp_floor_cs also server_floor_before_restore_us = 8000,
 #   server_rto_min_us = 8000, server_rto_min_restored_us = 200000, server_floor_restore_trigger =
 #   'client_flight' and server_tcpi_unacked_at_restore = 0; on tlp_floor_c the server's
 #   server_rto_min_us = 200000 and every server_* floor column NULL; on base every floor column NULL;
