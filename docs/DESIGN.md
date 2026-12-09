@@ -2192,3 +2192,73 @@ depend on it, so I7 writes it from the storage contract).
       available) upgrades it in one transaction. A migrated file is column-for-column identical to a
       fresh v4 schema (tested). Migrated rows read NULL: their pcaps cannot be re-analysed safely
       (HANDOFF §8, `pcap_path` lies across databases).
+39. **Timing fidelity in a VM: a 1 ms timer keeper against idle-vCPU timer lateness, and a guard
+    against wall-clock steps.** (Number 39 was free on `main` at the time of writing; rename on
+    merge if another branch lands a 39 first.)
+    * **The defect.** In the Lima VM (Apple Virtualization.framework, aarch64, 8 vCPUs, kernel
+      7.0.0-38, `CONFIG_HZ=1000`, no cpuidle driver: idle is WFI) a 50 ms netem RTT measured a median
+      of +5..7 ms high with a p90 near +10 ms, so `check-env`'s ±5 ms self-test failed and every
+      emulated RTT carried 0..10 ms of extra jitter.
+    * **The cause, measured** (`scripts/rtt_offset_probe.sh`, `scripts/timer_overshoot.py`; raw
+      rows in `docs/measurements/rtt-offset-2026-12-09.tsv`). A vCPU in WFI is woken by its
+      programmed timer 0 .. ~5.3 ms late, about 20 % of the timeout with a cap (no network involved:
+      a 25 ms `clock_nanosleep` at 1 ns slack overshoots by a median 2.2 ms, max 5.3 ms; a 1 ms sleep
+      by 0.08 ms). netem's delay is a kernel hrtimer, so each direction is late once; the ping offset
+      is about twice the per-timer lateness. What did **not** matter, at 50 ms unless noted:
+
+      | variable | median offset (ms) |
+      |---|---|
+      | delay 1 / 5 / 10 / 20 / 50 / 100 / 200 ms (split) | +0.3 / +1.2 / +2.0 / +3.4 / +6.5 / +6.0 / +4.0 |
+      | all delay on one veth end (c / s) | +2.7 / +4.2 (one late timer instead of two) |
+      | netem on `lo` inside one namespace (25 ms per pass) | +6.3 |
+      | netem `rate 1gbit` / `slot 0us` | +5.8 / +5.9 |
+      | ping `-i` 0.01 / 0.05 / 0.2 / 1 | +1.2 / +4.5 / +5.6 / +4.9 (busier CPUs idle less) |
+      | `/dev/cpu_dma_latency` = 0 held | +7.0 (no cpuidle driver: PM QoS has nothing to act on) |
+      | one busy sibling CPU | +4.9 |
+      | 1 vCPU online instead of 8 | +3.0 (10 ms: +1.6, 200 ms: +6.0) |
+      | **busy loop on every CPU** | **+0.1** |
+      | **SCHED_IDLE spinner on every CPU** | **+0.1..0.2** (100 % guest CPU) |
+      | **1 ms keeper on every CPU** (2 ms / 0.5 ms) | **+0.2** (+0.4 / +0.2), ~3 % guest CPU (1.2 % / 7 %) |
+      | idle, six repeats 10 s apart | +4.65 .. +6.8, p90 +8.2 .. +10.3 |
+
+      So the offset depends on the delay (proportional, then capped), on the number of late timers
+      in the path, and only on whether the CPU holding the netem timer is idle -- not on placement,
+      netem options, PM QoS or the vCPU count. The proportional-with-cap shape is that of host timer
+      coalescing applied to the VMM's wait for the guest's timer; that host-side mechanism is an
+      inference (`taskinfo` on the VMM needs root on the Mac and was not run).
+    * **Why fix it instead of tolerating a stable offset.** The offset is not stable enough to
+      cancel: it is a 0..10 ms *distribution* per round trip, so it inflates the kernel's `rttvar`
+      and therefore every RTO the arms are compared on, and its median drifted by 2 ms between
+      repeats. A constant would cancel between interleaved arms; this does not reliably.
+    * **The fix: the timer keeper.** One process per online CPU, pinned with `sched_setaffinity`,
+      timer slack 1 ns, sleeping 1 ms in a loop (`python -m pqbench.timing keep`). A CPU that wakes
+      runs every hrtimer that has already expired, so netem's timer is at most ~1 ms late instead of
+      ~5. Measured over 1..200 ms: offset +0.0..+0.3 ms, six repeats at 50 ms all +0.25..+0.4 ms. The keeper bounds the median, not host-side stalls: two of the six repeats still had
+      outliers (one p90 +17.8 ms, max 131 ms) that no guest setting addresses; the per-block RTT
+      verification keeps catching those.
+      Cost: ~3 % of guest CPU; pq_only handshake compute at 0 ms RTT unchanged (median 0.63 ms with
+      the keeper vs 0.99 ms idle, noisy). SCHED_IDLE spinners fix the offset equally but double the
+      handshake compute (median 1.97 ms) by competing for host cores, so they were rejected; so was
+      kernel `idle=poll` (same cost, and a permanent VM reconfiguration).
+    * **When it runs.** `sweep`/`smoke --timer-keeper auto` (the default) measures the median
+      overshoot of 20 idle 25 ms sleeps before the run and engages the keeper iff it exceeds 0.5 ms
+      (bare metal and WSL2 overshoot by tens of µs, so their behaviour is unchanged); `on`/`off`
+      force it. The keeper surrounds the whole executor (every block's RTT verification included)
+      and is reaped on exit. `runs.notes` records `timer_keeper=on|off mode=… idle_overshoot_median=…`
+      plus, when on, `period_us`, `cpus` and the overshoot re-measured with the keeper running.
+      `check-env` prints a `timer lateness` WARN when auto would engage, and its netns self-test runs
+      the 50 ms step under the same decision. The recovery arms are unaffected: the keeper is part of
+      the environment, identical for every arm and block. **Comparability:** VM runs made before
+      this decision carry the +5..7 ms offset and its jitter; do not pool them with keeper runs.
+    * **Clock-step guard.** Lima's guest agent steps `CLOCK_REALTIME` when the guest drifts from the
+      host (journal `SyncTime: system time synchronized with host (drift was …)`), at times every
+      ~70 s; ping and pcap timestamps are wall-clock, so a step corrupts them. Before any run row is
+      created the sweep reads `systemctl is-active lima-guestagent` and this boot's journal for
+      SyncTime and systemd's generic `Clock change detected` (fired on any `settimeofday`), and
+      **refuses to start (exit 2) if a step happened in the last 300 s**, unless
+      `--allow-clock-steps` is given. An unreadable journal (no systemd, WSL2) cannot refuse and says
+      so. `runs.notes` gets a `clock_guard start:` and a `clock_guard end:` line (guest-agent state,
+      totals, steps in the window, max drift), and a `clock_guard WARNING: N wall-clock step(s) during
+      the run` line when the totals differ. Nothing stops or reconfigures the guest agent; on
+      2026-12-09 this boot had a single SyncTime, at boot. The decision logic is pure and unit-tested
+      (`tests/test_timing.py`).
