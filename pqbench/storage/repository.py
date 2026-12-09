@@ -1263,20 +1263,29 @@ class ResultRepository:
             for r in rows
         ]
 
-    def fetch_boundary_rows(self, run_id: int, metrics: Sequence[str]) -> list[BoundaryMetricRow]:
+    def fetch_boundary_rows(
+        self, run_id: int, metrics: Sequence[str], *, recovery_arm: str | None = "base"
+    ) -> list[BoundaryMetricRow]:
         """Per-trial rows keyed by MTU and kex config, excluding warm-ups and failures.
 
         The packet-boundary split of :meth:`fetch_metric_rows`: each row is
         ``(mtu, kex_group, latency_ms, loss_pct, {metric: value | None})``.  ``metrics`` must be a
         subset of :data:`METRIC_COLUMNS` (``ValueError`` otherwise).
+
+        Only ``recovery_arm`` rows are returned (default ``base``; ``None`` = every arm): the row
+        carries no arm key, and the arms are NOT interchangeable for packet-boundary quantities --
+        a tail-guard arm adds one c2s data frame per trial, which would shift
+        ``data_packet_count_c2s`` if its rows were pooled with the control (DESIGN §13.39).
         """
         selected = self.validate_metrics(metrics)
         extra = self._metric_select(selected)
+        arm_filter = "" if recovery_arm is None else " AND recovery_arm = ?"
+        params: tuple[Any, ...] = (run_id,) if recovery_arm is None else (run_id, recovery_arm)
         sql = (
             "SELECT mtu, kex_group, latency_ms, loss_pct" + extra +
-            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1 ORDER BY trial_id"
+            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1" + arm_filter + " ORDER BY trial_id"
         )
-        rows = self._query(sql, (run_id,))
+        rows = self._query(sql, params)
         return [
             BoundaryMetricRow(
                 mtu=int(r["mtu"]),
