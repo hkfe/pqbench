@@ -2411,8 +2411,112 @@ depend on it, so I7 writes it from the storage contract).
       features this branch does not add (per-direction rate, double loss). Per-namespace sysctls now
       exist on main (§13.39) and can be combined with these arms in a later config.
 
-41. *(Reserved for PR #5, timing fidelity in a VM: the 1 ms timer keeper and the wall-clock step
-    guard. Its branch carries the text; the number is held so that cross-references stay stable.)*
+41. **Timing fidelity in a VM: a 1 ms timer keeper against idle-vCPU timer lateness, and a guard
+    against wall-clock steps.** (PR #5; no schema change: the keeper regime and the clock-guard
+    readings live in `runs.notes`, so schema stays at v7.)
+    * **The defect.** In the Lima VM (Apple Virtualization.framework, aarch64, 8 vCPUs, kernel
+      7.0.0-38, `CONFIG_HZ=1000`, no cpuidle driver: idle is WFI) a 50 ms netem RTT measured a median
+      of +5..7 ms high with a p90 near +10 ms, so `check-env`'s ±5 ms self-test failed and every
+      emulated RTT carried 0..10 ms of extra jitter.
+    * **The cause, measured** (`scripts/rtt_offset_probe.sh`, `scripts/timer_overshoot.py`; raw
+      rows in `docs/measurements/rtt-offset-2026-12-09.tsv`). A vCPU in WFI is woken by its
+      programmed timer 0 .. ~5.3 ms late, about 20 % of the timeout with a cap (no network involved:
+      a 25 ms `clock_nanosleep` at 1 ns slack overshoots by a median 2.2 ms, max 5.3 ms; a 1 ms sleep
+      by 0.08 ms). netem's delay is a kernel hrtimer, so each direction is late once; the ping offset
+      is about twice the per-timer lateness. What did **not** matter, at 50 ms unless noted:
+
+      | variable | median offset (ms) |
+      |---|---|
+      | delay 1 / 5 / 10 / 20 / 50 / 100 / 200 ms (split) | +0.3 / +1.2 / +2.0 / +3.4 / +6.5 / +6.0 / +4.0 |
+      | all delay on one veth end (c / s) | +2.7 / +4.2 (one late timer instead of two) |
+      | netem on `lo` inside one namespace (25 ms per pass) | +6.3 |
+      | netem `rate 1gbit` / `slot 0us` | +5.8 / +5.9 |
+      | ping `-i` 0.01 / 0.05 / 0.2 / 1 | +1.2 / +4.5 / +5.6 / +4.9 (busier CPUs idle less) |
+      | `/dev/cpu_dma_latency` = 0 held | +7.0 (no cpuidle driver: PM QoS has nothing to act on) |
+      | one busy sibling CPU | +4.9 |
+      | 1 vCPU online instead of 8 | +3.0 (10 ms: +1.6, 200 ms: +6.0) |
+      | **busy loop on every CPU** | **+0.1** |
+      | **SCHED_IDLE spinner on every CPU** | **+0.1..0.2** (100 % guest CPU) |
+      | **1 ms keeper on every CPU** (2 ms / 0.5 ms) | **+0.2** (+0.4 / +0.2), ~3 % guest CPU (1.2 % / 7 %) |
+      | idle, six repeats 10 s apart | +4.65 .. +6.8, p90 +8.2 .. +10.3 |
+
+      So the offset depends on the delay (proportional, then capped), on the number of late timers
+      in the path, and on whether the CPU holding the netem timer is idle -- not on placement,
+      netem options or PM QoS. The vCPU count is not ruled out: one vCPU measured +3.0 ms against
+      +4.65 .. +6.8 with eight, but with one vCPU the netem timer's CPU is also busier, so the two
+      effects are not separated. The proportional-with-cap shape is that of host timer
+      coalescing applied to the VMM's wait for the guest's timer; that host-side mechanism is an
+      inference (`taskinfo` on the VMM needs root on the Mac and was not run).
+    * **Why fix it instead of tolerating a stable offset.** The offset is not stable enough to
+      cancel: it is a 0..10 ms *distribution* per round trip, so it inflates the kernel's `rttvar`
+      and therefore every RTO the arms are compared on, and its median drifted by 2 ms between
+      repeats. A constant would cancel between interleaved arms; this does not reliably.
+    * **The fix: the timer keeper.** One process per online CPU, pinned with `sched_setaffinity`,
+      timer slack 1 ns, sleeping 1 ms in a loop (`python -m pqbench.timing keep`). A CPU that wakes
+      runs every hrtimer that has already expired, so netem's timer is at most ~1 ms late instead of
+      ~5. Measured over 1..200 ms: offset +0.0..+0.3 ms, six repeats at 50 ms all +0.25..+0.4 ms.
+      The keeper bounds the median, not host-side stalls: two of the six repeats still had a tail
+      (p90 52.1 and 67.8 ms at 50 ms, max 131 ms) that no guest setting addresses. That tail feeds
+      `rttvar` just as the offset did, and the per-block verification gates on the median only, so it
+      is recorded rather than gated: every block's `profile_verifications` row keeps `rtt_p95_ms`,
+      `rtt_max_ms` and `rtt_mdev_ms`, and the sweep's log line for each block now prints p95 and max
+      next to the median. Compare those across runs before pooling them.
+      Cost: ~3 % of guest CPU. **The keeper also changes handshake timing; it does not leave it
+      unchanged.** pq_only at 0 ms RTT, N=40 (TSV sections I and I7): on the quiet host a 0.5 ms
+      keeper took the median from 0.988 to 0.633 ms (-36 %) and p90 from 1.92 to 1.08 ms, because the
+      client and server no longer wait for an idle vCPU to wake; on the busy host the shipped 1 ms
+      keeper gave 0.927 ms against 0.850 idle (p90 1.445 vs 1.492), and 0.5 ms gave 0.962. The
+      shipped 1 ms keeper has not yet been measured against idle on a quiet host (PR #5 attempted it
+      twice on 2026-12-09 and the host was busy both times); until it is, take the quiet-host effect
+      to be the 0.5 ms one, a large drop in wake-up latency. So keeper and non-keeper runs differ in
+      handshake time as well as in RTT, and are **never pooled**. Within a run every arm and block
+      sees the same keeper, so arm comparisons are unaffected. SCHED_IDLE spinners fix the offset
+      equally but double or triple the handshake time (median 1.97 ms quiet, 3.04 ms busy) by
+      competing for host cores, so they were rejected; so was kernel `idle=poll` (same cost, and a
+      permanent VM reconfiguration).
+    * **When it runs.** `sweep`/`smoke --timer-keeper auto` (the default) measures the median
+      overshoot of 20 idle 25 ms sleeps before the run and engages the keeper if it exceeds 0.5 ms
+      **or** the host is a Lima guest (`systemctl is-active lima-guestagent` = `active`). The Lima
+      rule is there because `auto` decides once, at start: a guest kept busy by another workload
+      idles less, measures a low overshoot, and would otherwise run the whole sweep without the
+      keeper. Bare metal and WSL2 are *expected* to overshoot by tens of µs and so to stay
+      unchanged, but that is not yet measured: the first such run's `idle_overshoot_median` note
+      will confirm or refute it. `on`/`off` force it. The keeper surrounds the whole executor (every block's RTT verification included)
+      and is reaped on exit (children also get `PR_SET_PDEATHSIG`, so a SIGKILLed sweep leaves no
+      sleepers behind). A keeper that fails to start closes the new run as `aborted`. A **resumed run
+      keeps its regime**: `auto` follows the stored `timer_keeper=` note (a run with none predates the
+      keeper and is resumed without it), and an explicit contradicting mode is refused unless
+      `--allow-env-drift`, which records the change. `runs.notes` records `timer_keeper=on|off mode=… idle_overshoot_median=…`
+      plus, when on, `period_us`, `cpus` and the overshoot re-measured with the keeper running.
+      `check-env` prints a `timer lateness` WARN when auto would engage, and its netns self-test runs
+      the 50 ms step under the same decision. The recovery arms are unaffected: the keeper is part of
+      the environment, identical for every arm and block. **Comparability:** VM runs made before
+      this decision carry the +5..7 ms offset and its jitter; do not pool them with keeper runs.
+    * **A second regime: a busy host.** Later the same evening, with a CPU-heavy foreground
+      application on the Mac (about 100 % of a core) and the VMM process at about 5 %, the same probe
+      gave a 25 ms sleep a median 10.5 ms late (p90 65 ms, max 77 ms) and a 1 ms sleep 3.7 ms late.
+      The keeper cut this to 4.2 ms (p90 11 ms) but could not remove it. A 100 ms block measured
+      218.5 ms with the keeper off and 115 ms with it on, and the per-block RTT verification aborted
+      both runs, which is correct. That lateness is the host starving the VM, and nothing inside the
+      guest fixes it. When the overshoot re-measured with the keeper running is above 1 ms, the sweep
+      therefore prints a warning and appends `WARNING host too busy` to the keeper note. **Run
+      sweeps on a quiet host.**
+    * **Clock-step guard.** Lima's guest agent steps `CLOCK_REALTIME` when the guest drifts from the
+      host (journal `SyncTime: system time synchronized with host (drift was …)`), at times every
+      ~70 s; ping and pcap timestamps are wall-clock, so a step corrupts them. Before any run row is
+      created the sweep reads `systemctl is-active lima-guestagent` and this boot's journal for
+      SyncTime and systemd's generic `Clock change detected` (fired on any `settimeofday`), and
+      **refuses to start (exit 2) if a step happened in the last 300 s**, unless
+      `--allow-clock-steps` is given. An unreadable journal (no systemd, WSL2) cannot refuse and says
+      so. `runs.notes` gets a `clock_guard start:` and a `clock_guard end:` line (guest-agent state,
+      totals, steps in the window, max drift), and a `clock_guard WARNING: N wall-clock step(s) during
+      the run` line when steps are timestamped between the two snapshots (by timestamp, so journal
+      rotation cannot hide one). A `Clock change detected` within 2 s of a SyncTime is the same step
+      and is counted once. A journal the user may not read (journalctl's "not seeing messages" hint),
+      a journalctl built without PCRE2 (it rejects `--grep` with "pattern matching" in the error),
+      a timeout or a missing binary all count as unreadable. Nothing stops or reconfigures the guest agent; on
+      2026-12-09 this boot had a single SyncTime, at boot. The decision logic is pure and unit-tested
+      (`tests/test_timing.py`).
 
 42. **The tail guard: the recovery arm `tail_guard` and its combinations `tail_guard_<arm>` with every
     other arm (schema v7)** (speculative; built so it is ready if chosen; no sweep has run it). The
@@ -2571,7 +2675,7 @@ depend on it, so I7 writes it from the storage contract).
 
 43. **Deployability of a client- or server-side intervention is judged by an out-of-band interop
     matrix, not by the sweep (`scripts/interop/`, `docs/INTEROP.md`).** (Numbered 43:
-    §13.39 is the TLP-only floor (#6), §13.40 the ack_hold arm (#7), §13.41 is held for timing
+    §13.39 is the TLP-only floor (#6), §13.40 the ack_hold arm (#7), §13.41 is timing
     fidelity (#5) and §13.42 is the tail guard (#3, integrated as #11).) The sweep only ever pairs
     pqbench-core with itself, so it cannot say whether an extra record (tail_guard's early CCS) or
     a changed segmentation breaks *other* TLS stacks. Two instruments:

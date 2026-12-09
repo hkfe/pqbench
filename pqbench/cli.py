@@ -679,6 +679,7 @@ class EnvChecker:
         home: Path | None = None,
         python: str = sys.executable,
         loopback: bool = True,
+        timer_keeper: str = "auto",
         out: IO[str] | None = None,
     ) -> None:
         self.repo_root = repo_root
@@ -695,6 +696,7 @@ class EnvChecker:
         self.home = home or Path.home()
         self.python = python
         self.loopback = loopback
+        self.timer_keeper = timer_keeper
         self._out = out or sys.stdout
         self._results: list[CheckResult] = []
         self._listing: dict[str, Any] | None = None
@@ -742,6 +744,7 @@ class EnvChecker:
             self.check_loopback_handshakes()
         else:
             self._emit(CheckResult("loopback handshake", SKIP, "disabled"))
+        self.check_timing()
         if is_root:
             self.check_netem_gate()
             self.check_netns_selftest()
@@ -1180,6 +1183,51 @@ class EnvChecker:
             return
         self._emit(CheckResult("netem gate", PASS, "NETEM_OK — " + shlex.join(NETEM_GATE_ADD) + " && " + shlex.join(NETEM_GATE_DEL)))
 
+    def check_timing(self) -> None:
+        """Idle-vCPU timer lateness and wall-clock steps (DESIGN §13.41); neither needs root.
+
+        Both are WARN, never FAIL: the sweep handles each itself (the keeper engages under
+        ``--timer-keeper auto``; the clock guard refuses a start while steps occur).
+        """
+        try:
+            timing = importlib.import_module("pqbench.timing")
+        except Exception as exc:  # noqa: BLE001
+            self._emit(CheckResult("timing", SKIP, f"pqbench.timing not importable: {type(exc).__name__}: {exc}"))
+            return
+        try:
+            overshoot = timing.measure_timer_overshoot()
+        except Exception as exc:  # noqa: BLE001
+            self._emit(CheckResult("timer lateness", SKIP, f"not measurable: {type(exc).__name__}: {exc}"))
+        else:
+            runner = self.runner()
+            lima = runner is not None and timing.guest_agent_state(runner) == "active"
+            decision = timing.decide_keeper("auto", overshoot, lima_guest=lima)
+            self._emit(
+                CheckResult(
+                    "timer lateness",
+                    WARN if decision.enabled else PASS,
+                    f"idle {timing.OVERSHOOT_SLEEP_MS:g} ms sleep overshoots by {overshoot:.3f} ms (median of "
+                    f"{timing.OVERSHOOT_SAMPLES})"
+                    + (
+                        f": {decision.reason}; netem delays will run late unless the timer keeper runs, and "
+                        "sweep --timer-keeper auto (the default) engages it"
+                        if decision.enabled else ""
+                    ),
+                )
+            )
+        runner = self.runner()
+        if runner is None:
+            self._emit(CheckResult("clock steps", SKIP, f"pqbench.commands not importable: {self._runner_error}"))
+            return
+        try:
+            snap = timing.clock_snapshot(runner)
+        except Exception as exc:  # noqa: BLE001
+            self._emit(CheckResult("clock steps", SKIP, f"{type(exc).__name__}: {exc}"))
+            return
+        ok, reason = timing.clock_guard_verdict(snap)
+        status = SKIP if not snap.journal_readable else (PASS if ok else WARN)
+        self._emit(CheckResult("clock steps", status, reason, (timing.clock_note("now", snap),)))
+
     def check_netns_selftest(self) -> None:
         """netns-netem.md §11 through the real classes with throwaway names (root only)."""
         runner = self.runner()
@@ -1232,13 +1280,25 @@ class EnvChecker:
                 base = verifier.measure(count=10, interval_s=0.1)
                 step("baseline RTT", base.received > 0 and base.median_ms < 5.0, f"median {base.median_ms:.3f} ms over {base.received} replies")
 
-                with netns.NetemController(runner, ns, profiles.NetworkProfile(latency_ms=SELFTEST_RTT_MS)) as netem:
+                # The RTT step runs as a sweep would: with the timer keeper as `--timer-keeper` decides
+                # (DESIGN §13.41), so a pass here means what a sweep's per-block verification sees.
+                timing = importlib.import_module("pqbench.timing")
+                keeper_decision = timing.decide_keeper(
+                    self.timer_keeper,
+                    timing.measure_timer_overshoot() if self.timer_keeper == "auto" else None,
+                    lima_guest=timing.guest_agent_state(runner) == "active",
+                )
+                with (
+                    timing.TimerKeeper(runner, keeper_decision.enabled),
+                    netns.NetemController(runner, ns, profiles.NetworkProfile(latency_ms=SELFTEST_RTT_MS)) as netem,
+                ):
                     verdict = verifier.verify(netem.configured_rtt_ms)
                     step(
                         f"netem {SELFTEST_RTT_MS:g} ms RTT",
                         bool(verdict.ok),
                         f"{netem.per_direction_delay_ms:g} ms per direction -> measured median "
-                        f"{verdict.measured.median_ms:.2f} ms (tolerance ±{verdict.tolerance_ms:.2f} ms) {verdict.reason}",
+                        f"{verdict.measured.median_ms:.2f} ms (tolerance ±{verdict.tolerance_ms:.2f} ms) {verdict.reason}"
+                        f" [{keeper_decision.note()}]",
                     )
                 step("netem removed", True, "qdisc back to noqueue (assert_clean passed)")
 
@@ -1467,6 +1527,8 @@ class SweepInvocation:
     git_commit: str | None = None
     invoked_via_sudo: bool = False
     allow_env_drift: bool = False
+    timer_keeper: str = "auto"
+    allow_clock_steps: bool = False
 
     def to_argv(self, *, seed: int | None = None) -> list[str]:
         """Subcommand argv for the root re-exec (absolute paths, explicit seed)."""
@@ -1485,6 +1547,9 @@ class SweepInvocation:
             argv += ["--calibration", str(self.calibration)]
         if self.out_dir is not None:
             argv += ["--out", str(self.out_dir)]
+        argv += ["--timer-keeper", self.timer_keeper]
+        if self.allow_clock_steps:
+            argv.append("--allow-clock-steps")
         argv += ["--verbose"] * self.verbose
         return argv
 
@@ -1513,6 +1578,8 @@ class SweepInvocation:
             git_commit=getattr(args, "git_commit", None),
             invoked_via_sudo=bool(getattr(args, "invoked_via_sudo", False)),
             allow_env_drift=bool(getattr(args, "allow_env_drift", False)),
+            timer_keeper=str(getattr(args, "timer_keeper", None) or "auto"),
+            allow_clock_steps=bool(getattr(args, "allow_clock_steps", False)),
         )
 
 
@@ -2177,6 +2244,25 @@ def report_sweep(
     return exit_code
 
 
+def _record_clock_end(
+    timing_mod: ModuleType, repository: ResultRepository, runner: Any, run_id: int, clock_start: Any
+) -> None:
+    """Append the end-of-run clock-guard line, and a warning line if the clock was stepped meanwhile."""
+    try:
+        clock_end = timing_mod.clock_snapshot(runner)
+        append_run_note(repository, run_id, timing_mod.clock_note("end", clock_end))
+        steps = timing_mod.clock_steps_between(clock_start, clock_end)
+        if steps:
+            line = (
+                f"clock_guard WARNING: {steps} wall-clock step(s) during the run; ping and pcap timestamps "
+                "near them are suspect"
+            )
+            append_run_note(repository, run_id, line)
+            _err(line)
+    except Exception as exc:  # noqa: BLE001 - never lose the sweep's result over its epilogue
+        LOG.warning("clock guard end-of-run record failed: %s", exc)
+
+
 def execute_sweep(inv: SweepInvocation, args: argparse.Namespace) -> tuple[int, int | None]:
     """Plan, estimate, (re-exec,) run. Returns ``(exit_code, run_id)``; ``run_id`` is None on dry-run.
 
@@ -2235,7 +2321,35 @@ def execute_sweep(inv: SweepInvocation, args: argparse.Namespace) -> tuple[int, 
     storage_mod = _import("pqbench.storage.repository")
     netns_mod = _import("pqbench.netns")
     runner_mod = _import("pqbench.runner")
+    timing_mod = _import("pqbench.timing")
     ownership = OutputOwnership.from_args_or_env(args)
+
+    # Timing preflight (DESIGN §13.41), before any run row exists: a clock that is being stepped
+    # refuses the start; the keeper decision is measured on an idle machine.
+    clock_start = timing_mod.clock_snapshot(runner)
+    clock_ok, clock_reason = timing_mod.clock_guard_verdict(clock_start, allow=inv.allow_clock_steps)
+    overshoot = timing_mod.measure_timer_overshoot() if clock_ok and inv.timer_keeper == "auto" else None
+    keeper_decision = timing_mod.decide_keeper(
+        inv.timer_keeper, overshoot, lima_guest=clock_start.guest_agent == "active"
+    )
+    refusal: str | None = None if clock_ok else f"refusing to start: {clock_reason}"
+    if refusal is None and resume is not None and repository is not None:
+        # A resumed run keeps its keeper regime (DESIGN §13.41): mixing them under one run_id
+        # would pool the +5..7 ms offset with the corrected RTTs.
+        try:
+            keeper_decision = timing_mod.resume_keeper(
+                timing_mod.stored_keeper(repository.get_run(resume.run_id).notes),
+                keeper_decision,
+                allow_drift=inv.allow_env_drift,
+            )
+        except ValueError as exc:
+            refusal = f"refusing to resume: {exc}"
+    if refusal is not None:
+        if repository is not None:  # the resume pre-check's handle; nothing was written
+            repository.close()
+            ownership.adopt(inv.db)
+        raise CliError(refusal, EXIT_CONFIG)
+    _out(keeper_decision.note())
 
     inv.db.parent.mkdir(parents=True, exist_ok=True)
     if repository is None:  # as root the resume pre-check left its handle open; reuse it
@@ -2270,13 +2384,35 @@ def execute_sweep(inv: SweepInvocation, args: argparse.Namespace) -> tuple[int, 
         ownership.adopt(pcap_dir)
 
         executor = build_executor(sweep_mod, netns_mod, runner_mod, repository, runner, inv, config, env, pcap_dir, ownership)
+        append_run_note(repository, run_id, timing_mod.clock_note("start", clock_start) + f" ({clock_reason})")
         started = time.monotonic()
         result: SweepResult | None
+        keeper = timing_mod.TimerKeeper(runner, keeper_decision.enabled)
         try:
+            keeper.__enter__()
+        except Exception as exc:  # noqa: BLE001 - the run row exists: close it, never leave it 'running'
+            reason = f"timer keeper failed to start: {type(exc).__name__}: {exc}"
+            repository.finish_run(run_id, status="aborted", notes_append=f"aborted: {reason}")
+            raise CliError(f"{reason} (pass --timer-keeper off to run without it; DESIGN §13.41)", EXIT_FAILURE) from exc
+        try:
+            with_keeper = ""
+            if keeper_decision.enabled:
+                residual = timing_mod.measure_timer_overshoot()
+                with_keeper = f" idle_overshoot_with_keeper={residual:.3f}ms"
+                if residual > timing_mod.KEEPER_RESIDUAL_WARN_MS:
+                    # Host-side starvation, not idle lateness: the keeper cannot fix it, and the
+                    # per-block RTT verification is what will stop the run (DESIGN §13.41).
+                    with_keeper += " WARNING host too busy: timers still late with the keeper running"
+                    _err(f"warning: timers still wake {residual:.3f} ms late with the timer keeper running; "
+                         "the host is busy (DESIGN §13.41) and block RTT verification may abort the run")
+            append_run_note(repository, run_id, keeper_decision.note(len(keeper.cpus)) + with_keeper)
             result = executor.execute(planned.plan, run_id, resume=resume is not None)
         except sweep_mod.SweepAborted as exc:
             _err(f"sweep aborted: {exc}")
             result = None
+        finally:
+            keeper.stop()
+            _record_clock_end(timing_mod, repository, runner, run_id, clock_start)
         exit_code = report_sweep(repository, inv, run_id, result, time.monotonic() - started, config.profiles())
     finally:
         repository.close()
@@ -2331,6 +2467,7 @@ def cmd_check_env(args: argparse.Namespace) -> int:
         cert_root=_abs(args.cert_root, paths.cert_root),
         full=bool(args.full),
         loopback=not args.no_loopback,
+        timer_keeper=str(getattr(args, "timer_keeper", None) or "auto"),
     )
     return checker.run().exit_code
 
@@ -2704,6 +2841,15 @@ def _add_sweep_options(parser: argparse.ArgumentParser, *, smoke: bool) -> None:
     parser.add_argument("--notes", default="", metavar="TEXT", help="free text stored in runs.notes")
     parser.add_argument("--calibration", type=Path, default=None, metavar="PATH",
                         help="duration-model calibration JSON (default: <db>.calibration.json, then <repo>/calibration.json)")
+    parser.add_argument(
+        "--timer-keeper", choices=("auto", "on", "off"), default="auto",
+        help="pinned 1 ms sleeper per CPU so idle vCPUs do not wake netem's timers late (DESIGN §13.41); "
+             "auto = if a 25 ms sleep overshoots by > 0.5 ms or lima-guestagent is active (recorded in runs.notes)",
+    )
+    parser.add_argument(
+        "--allow-clock-steps", action="store_true",
+        help="start although the wall clock was stepped within the last 300 s (e.g. Lima SyncTime); recorded in runs.notes",
+    )
     if smoke:
         parser.add_argument("--out", type=Path, default=None, metavar="DIR", help="figure directory (default: figures/smoke)")
         parser.set_defaults(resume=None, dry_run=False, allow_env_drift=False)
@@ -2736,6 +2882,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cert-root", type=Path, default=None, metavar="PATH", help="certificate fixtures directory")
     p.add_argument("--full", action="store_true", help="run the root-only netem gate and netns self-test (requires sudo)")
     p.add_argument("--no-loopback", action="store_true", help="skip the loopback functional handshakes")
+    p.add_argument("--timer-keeper", choices=("auto", "on", "off"), default="auto",
+                   help="timer keeper for the --full netem RTT self-test, as for sweep (DESIGN §13.41)")
     p.set_defaults(func=cmd_check_env)
 
     p = sub.add_parser("init-db", parents=[common], help="create the SQLite schema")
