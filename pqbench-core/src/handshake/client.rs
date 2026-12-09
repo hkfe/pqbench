@@ -161,7 +161,7 @@ impl Handshaker for ClientHandshaker {
         let counters = counting.counters();
         counters.set_deadline(deadline);
         let mut io = self.transport.wrap(counting)?;
-        // The tail guard (DESIGN.md §13.38) sits between rustls and the transport: it follows the
+        // The tail guard (DESIGN.md §13.39) sits between rustls and the transport: it follows the
         // ClientHello with the guard record(s), each its own end-of-record write, and drops
         // rustls's own compatibility CCS. Every other arm talks to the transport directly, so the
         // control's byte stream and syscalls are untouched.

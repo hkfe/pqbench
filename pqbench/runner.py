@@ -525,7 +525,7 @@ class TrialRunner:
             *(["--client-hello-extra", str(self._client_hello_extra)] if self._client_hello_extra else []),
             # Chrome's key-share layout (DESIGN.md §13.37); omitted when off
             *(["--fallback-x25519"] if self._client_fallback_x25519 else []),
-            # The tail guard's variant (DESIGN.md §13.38): only on the arms that send a guard, so
+            # The tail guard's variant (DESIGN.md §13.39): only on the arms that send a guard, so
             # every other arm's argv is exactly what it always was.
             *(
                 ["--tail-guard-variant", self._tail_guard_variant.value]

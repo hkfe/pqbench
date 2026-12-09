@@ -230,7 +230,7 @@ pub struct HandshakeConfig {
     pub client_hello_extra: u16,
     /// Offer X25519 after the config's group, as Chrome does (DESIGN.md §13.37). Client only.
     pub fallback_x25519: bool,
-    /// Which tail guard the `tail_guard*` arms send (DESIGN.md §13.38). Client only; ignored by
+    /// Which tail guard the `tail_guard*` arms send (DESIGN.md §13.39). Client only; ignored by
     /// every arm for which [`RecoveryArm::sends_tail_guard`] is false.
     pub tail_guard_variant: GuardVariant,
 }

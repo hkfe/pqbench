@@ -1,4 +1,4 @@
-"""The ``tail_guard`` / ``tail_guard_rto_low`` arms through the Python layer (DESIGN.md §13.38).
+"""The ``tail_guard`` / ``tail_guard_rto_low`` arms through the Python layer (DESIGN.md §13.39).
 
 Config load and validation, the planner, the argv handed to ``pqbench-core``, the parse of the
 ``tail_guard`` block, and the ``Trial`` row ``build_trial`` makes of it.  The Rust side

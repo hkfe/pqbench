@@ -154,7 +154,7 @@ class HandshakeFixture:
     ch_cwnd_one: bool = False  # cwnd = 1 (after two SYN timeouts): each CH segment waits for the previous one's ACK
     server_compute_ms: float = 0.0  # extra server time between the ClientHello and its first flight (kex + signature)
     client_compute_ms: float = 0.0  # extra client time between connect() returning and the ClientHello write
-    #: the tail guard (DESIGN.md §13.38): this many 6-byte CCS records right after the ClientHello,
+    #: the tail guard (DESIGN.md §13.39): this many 6-byte CCS records right after the ClientHello,
     #: each its own frame (or, with ``guard_coalesced``, riding in the hello's last segment); the
     #: client's second flight then carries no CCS (pqbench-core suppresses rustls's own)
     tail_guards: int = 0

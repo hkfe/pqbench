@@ -92,7 +92,7 @@ class RecoveryArm(enum.StrEnum):
     BASE = "base"
     RTO_LOW = "rto_low"
     #: the client follows its ClientHello with a dummy TLS 1.3 change_cipher_spec record in its
-    #: OWN TCP segment (DESIGN.md §13.38); the RTO floor is left as on ``BASE``
+    #: OWN TCP segment (DESIGN.md §13.39); the RTO floor is left as on ``BASE``
     TAIL_GUARD = "tail_guard"
     #: both: the tail guard AND the lowered RTO floor
     TAIL_GUARD_RTO_LOW = "tail_guard_rto_low"

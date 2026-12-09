@@ -121,7 +121,7 @@ struct ClientArgs {
     #[arg(long, default_value_t = false)]
     fallback_x25519: bool,
     /// The guard the `tail_guard*` arms send after the ClientHello: `guard_ccs` (one 6-byte CCS
-    /// segment) or `guard_ccs_x2` (two). Ignored by `base` / `rto_low` (DESIGN.md §13.38).
+    /// segment) or `guard_ccs_x2` (two). Ignored by `base` / `rto_low` (DESIGN.md §13.39).
     #[arg(long, value_enum, default_value_t = GuardVariant::GuardCcs)]
     tail_guard_variant: GuardVariant,
 }

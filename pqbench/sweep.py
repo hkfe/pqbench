@@ -170,7 +170,7 @@ class SweepConfig:
     recovery_arms: tuple[RecoveryArm, ...] = (RecoveryArm.BASE,)
     #: ``--rto-min-us`` handed to both ``pqbench-core`` processes (the ``rto_low`` arm's floor)
     rto_min_us: int = DEFAULT_RTO_MIN_US
-    #: ``--tail-guard-variant`` handed to the client on the ``tail_guard*`` arms (DESIGN.md §13.38);
+    #: ``--tail-guard-variant`` handed to the client on the ``tail_guard*`` arms (DESIGN.md §13.39);
     #: a run-level constant like ``rto_min_us``, recorded per trial in ``trials.tail_guard_variant``
     tail_guard_variant: TailGuardVariant = TailGuardVariant.GUARD_CCS
     #: bytes added to every ClientHello to reach browser size (``--client-hello-extra``,
@@ -1240,7 +1240,7 @@ def build_trial(
         "server_rto_min_us": server.rto_min_us if server else None,
         "recovery_error": _first_recovery_error(client, server),
         "recovery_late_set": _recovery_late_set(client, server),
-        # The tail guard's evidence (schema v4, DESIGN.md §13.38): what the CLIENT wrote, read off
+        # The tail guard's evidence (schema v5, DESIGN.md §13.39): what the CLIENT wrote, read off
         # its own result -- NULL on every arm without a guard -- and, from the capture, how many CCS
         # records left before the server's first data frame and how many of them rode ALONE in a
         # frame (the on-the-wire proof that the guard was its own segment; 0 / 0 on `base`).

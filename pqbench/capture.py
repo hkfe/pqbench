@@ -1651,7 +1651,7 @@ def attribute_first_flights(
 def pre_reply_ccs(flow: FlowSummary, client_records: Sequence[TlsRecord]) -> tuple[int, int]:
     """``(records, frames)``: client CCS records that left BEFORE the server's first data frame.
 
-    The on-the-wire proof of the tail guard (DESIGN.md §13.38).  ``records`` counts the distinct
+    The on-the-wire proof of the tail guard (DESIGN.md §13.39).  ``records`` counts the distinct
     client ``change_cipher_spec`` records whose bytes are covered by c2s data frames captured
     before the first s2c payload frame; ``frames`` counts those that rode ALONE in such a frame
     (frame range == record range, i.e. its own TCP segment).  rustls sends its own compatibility
@@ -1697,7 +1697,7 @@ def hello_timing(flow: FlowSummary, client_hello_bytes: int | None) -> tuple[int
     Both are measured from the first captured SYN-ACK (the client writes the hello as soon as the
     handshake completes) to the first captured c2s frame whose byte range covers relative sequence 1
     (the hello's first byte) and relative sequence ``client_hello_bytes`` (its last byte).  This is the
-    ARM-AGNOSTIC tail-loss classifier of DESIGN §13.38 / sweep-guard.yaml S1: the tap is post-qdisc
+    ARM-AGNOSTIC tail-loss classifier of DESIGN §13.39 / sweep-guard.yaml S1: the tap is post-qdisc
     on the client (§13.4), so a frame netem dropped never appears and its retransmission is NOT
     flagged ``is_retransmit`` (nothing overlapping it was captured first).  What the capture does see
     on every arm alike is WHEN the byte first got out: one client-egress netem delay after the SYN-ACK

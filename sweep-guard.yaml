@@ -1,4 +1,4 @@
-# sweep-guard.yaml — PRE-REGISTERED: the TAIL GUARD arm (DESIGN §13.38).
+# sweep-guard.yaml — PRE-REGISTERED: the TAIL GUARD arm (DESIGN §13.39).
 #
 # DO NOT RUN THIS BY HAND. The orchestrator schedules sweeps; this file only fixes the design, the
 # hypotheses and the failure criteria BEFORE any trial of it exists.
@@ -144,7 +144,7 @@
 #   Re-run the dry-run on the measurement host (calibrated) before scheduling. If the slot is short,
 #   cut repetitions, never the zero-loss cells or an arm: 400 repetitions = 38,400 trials, ~6.9 h.
 #
-# A NEW DATABASE IS REQUIRED: schema v4 (the tail-guard columns; a v3 file must be migrated, on a COPY,
+# A NEW DATABASE IS REQUIRED: schema v5 (the tail-guard columns; a v3 or v4 file must be migrated, on a COPY,
 # with `pqbench migrate-db`). Use e.g. --db guard.db.
 #
 # Host caveats (as sweep-real.yaml): Lima VM on Apple M4; lima-guestagent stopped (it steps the wall

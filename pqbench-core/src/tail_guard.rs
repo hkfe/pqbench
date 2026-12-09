@@ -1,4 +1,4 @@
-//! The **tail guard** (the `tail_guard` / `tail_guard_rto_low` recovery arms, DESIGN.md §13.38).
+//! The **tail guard** (the `tail_guard` / `tail_guard_rto_low` recovery arms, DESIGN.md §13.39).
 //!
 //! # The mechanism under test
 //!
@@ -45,7 +45,7 @@
 //!
 //! Without suppression `guard_ccs_x2` would put three CCS records on the wire and every rustls server
 //! would abort the handshake (`a_third_ccs_is_fatal_to_a_rustls_server` below proves it). BoringSSL
-//! allows 32; other stacks were not tested — see DESIGN §13.38 for the deployability caveat.
+//! allows 32; other stacks were not tested — see DESIGN §13.39 for the deployability caveat.
 //!
 //! # Making it its own segment
 //!

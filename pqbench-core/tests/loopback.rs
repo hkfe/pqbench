@@ -1230,7 +1230,7 @@ fn rsa2048_chain_handshakes() {
     );
 }
 
-/// DESIGN.md §13.38: the tail-guard arms handshake over loopback; the client records the guard it
+/// DESIGN.md §13.39: the tail-guard arms handshake over loopback; the client records the guard it
 /// sent, rustls's own compatibility CCS is suppressed (so a rustls server, which accepts at most two
 /// CCS records, survives `guard_ccs_x2`), `client_hello_bytes` still means the ClientHello, and the
 /// stream grows by exactly 0 (`guard_ccs`: the CCS only moves) or 6 bytes (`guard_ccs_x2`).
