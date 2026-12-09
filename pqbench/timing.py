@@ -272,20 +272,21 @@ class TimerKeeper:
     def __enter__(self) -> TimerKeeper:
         if not self.enabled:
             return self
+        # __exit__ never runs if __enter__ raises, so any exit from here -- a failed spawn, a dead
+        # child, or a Ctrl-C during the settle sleep -- must reap the children itself.
         try:
             for cpu in self.cpus:
                 self._procs.append(
                     self.runner.popen(keeper_argv(cpu, self.period_us), stdout=False, stderr=False)
                 )
-        except Exception:
+            if self.settle_s > 0:
+                time.sleep(self.settle_s)
+            dead = [p for p in self._procs if p.poll() is not None]
+            if dead:
+                raise RuntimeError(f"{len(dead)} of {len(self.cpus)} timer keeper process(es) exited at start")
+        except BaseException:
             self.stop()
             raise
-        if self.settle_s > 0:
-            time.sleep(self.settle_s)
-        dead = [p for p in self._procs if p.poll() is not None]
-        if dead:
-            self.stop()
-            raise RuntimeError(f"{len(dead)} of {len(self.cpus)} timer keeper process(es) exited at start")
         log.info("timer keeper running on %d CPU(s), period %d us", len(self._procs), self.period_us)
         return self
 

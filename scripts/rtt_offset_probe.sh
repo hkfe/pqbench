@@ -26,7 +26,6 @@ cleanup() {
   for c in "${OFFLINED[@]:-}"; do [ -n "$c" ] && echo 1 >"/sys/devices/system/cpu/cpu$c/online" 2>/dev/null || true; done
   ip netns del "$C" 2>/dev/null || true
   ip netns del "$S" 2>/dev/null || true
-  tc qdisc del dev lo root 2>/dev/null || true
 }
 trap cleanup EXIT
 

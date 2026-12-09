@@ -253,3 +253,18 @@ def test_a_resumed_run_keeps_its_keeper_regime() -> None:
         timing.resume_keeper(False, timing.decide_keeper("on", None))
     drift = timing.resume_keeper(False, timing.decide_keeper("on", None), allow_drift=True)
     assert drift.enabled and "ENV DRIFT on resume: timer_keeper off -> on" in drift.reason
+
+
+def test_timer_keeper_reaps_children_when_interrupted_during_settle(monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = FakeRunner()
+    runner.expect(lambda argv: "keep" in argv, FakeResponse(exit_after_s=None))
+    keeper = timing.TimerKeeper(runner, True, cpus=[0, 1], settle_s=0.01)
+
+    def interrupt(_s: float) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(timing.time, "sleep", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        with keeper:
+            pass
+    assert keeper.running == 0
