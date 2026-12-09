@@ -362,3 +362,22 @@ __all__ = [
     "SYNTHETIC_REPS",
     "SYNTHETIC_WARMUP",
 ]
+
+
+@pytest.fixture(autouse=True)
+def _no_real_timer_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the host's real timers and journal out of every test (DESIGN §13.39).
+
+    ``check-env`` and ``sweep`` measure the idle-timer overshoot (20 x 25 ms sleeps) and read the
+    journal for wall-clock steps; a test gets a quiet machine -- 0.01 ms overshoot, a readable
+    journal with no step -- unless it patches ``pqbench.timing`` itself.  test_timing.py tests the
+    real functions through imports taken before this fixture runs.
+    """
+    try:
+        timing = importlib.import_module("pqbench.timing")
+    except Exception:  # noqa: BLE001 - modules that do not need it still run
+        return
+    monkeypatch.setattr(timing, "measure_timer_overshoot", lambda *a, **k: 0.01)
+    monkeypatch.setattr(
+        timing, "clock_snapshot", lambda *a, **k: timing.ClockSnapshot(1.0e9, "inactive", True, 0, 0, ())
+    )
