@@ -2334,3 +2334,63 @@ depend on it, so I7 writes it from the storage contract).
       think time) and the deterministic seg2-drop cell need harness features that do not exist; nstat
       `TCPLossProbes` and `tcpi_snd_ssthresh` are not recorded (`tcpi_total_retrans` includes TLP
       retransmissions, so a spurious probe still shows).
+
+40. **The `ack_hold` arm, the `delack_srv` baseline and deterministic forced-drop cells are tc/BPF
+    and socket-option interventions, switched per trial inside one netem block (schema v6).**
+    Spec 1 of `docs/swarm/WAVE1-IDEATION.md`. PR #6 (§13.39, the TLP-only floor) merged first with
+    schema v5, so this is v6; an arm PR merging after this one takes v7 with `check_rewrite` old text
+    equal to `_RECOVERY_ARM_CHECK_V6`.
+    * **Oracle first, result kept.** `scripts/ackhold_oracle.sh` (own namespaces `ah_c`/`ah_s`) forces
+      a ClientHello-tail drop and drops the server's partial ACK. Tail repair after the ClientHello
+      head, p50: RTT 20 ms 248 → 54 ms, RTT 100 ms 436 → 224 ms (nft, 30 trials/mode); 254 → 50 ms
+      and 405 → 223 ms with the production BPF programs (`IMPL=bpf`, 8 trials/mode). In base the
+      repair is the client's TLP with `packets_out == 1` (2·SRTT + `rto_min`), `tcpi_total_rto == 0`
+      in every trial, not an RTO. Evidence: `docs/swarm/ackhold-oracle/`.
+    * **A forced drop must sit after the sender's stack.** An nft drop in the client's OUTPUT hook
+      returns -EPERM to `ip_local_out`, TCP never marks the segment sent and re-sends it on the next
+      ACK: local back-pressure, not loss. `TC_ACT_SHOT` on clsact egress is the same (NET_XMIT_DROP →
+      CWR, segment not counted as sent). Every drop in `bpf/pqtc.bpf.c` therefore returns
+      `TC_ACT_STOLEN` (NET_XMIT_SUCCESS: the stack believes it left). clsact egress runs before the
+      root netem qdisc and before the capture tap, so a stolen packet is neither netem loss nor in the
+      pcap — exactly the visibility of a netem drop.
+    * **Forced drops are a property of the path**, so `NetworkProfile.drop_target`
+      (`none|ch_seg1|ch_seg2|srv_tail`) joins `profile_id` only when not `none` (every existing id is
+      unchanged), each target is its own profile block, and the arms interleave inside it. Non-`none`
+      targets combine with 0 % loss only (`SweepConfig.profiles`). `ch_seg2` is the ClientHello
+      TAIL (the segment completing the record), so a one-segment classical hello has none and
+      records `drop_done = 0`. `srv_tail` is the server's first PSH data segment (the end of its
+      flight's single write; verified on a pcap: the 3rd of 3 segments). Forced-drop trials are
+      excluded from every condition-keyed reader (`fetch_metric_rows`, `fetch_arm_rows`,
+      `fetch_boundary_rows`), because their condition key equals the clean 0 % cell's.
+    * **One object, attached once.** `pqbench/tcbpf.py` loads the object with `bpftool prog loadall
+      … pinmaps` (maps shared by the three programs), attaches `c_egress` (veth-c egress), `s_ingress`
+      and `s_egress` (veth-s) via `nsenter --net` (`ip netns exec` remounts /sys and hides bpffs), and
+      between trials only rewrites the one-entry config map and zeroes the counters. The programs are
+      attached only when the sweep has an `ack_hold` arm or a forced-drop target; otherwise the qdisc
+      path is exactly as before. With the config all-zero (the `base` arm of such a sweep) every
+      program parses and returns `TC_ACT_OK`. A failure to arm or read the programs aborts the sweep:
+      a trial whose drop silently did not happen must never be stored as if it had.
+    * **The withholding rule** (`s_egress`): drop a segment only if it is a pure ACK (no payload,
+      flags == ACK exactly), its options are NOP/EOL/timestamps only (no SACK, MPTCP, MD5, AO), its
+      flow's record head was parsed at ISN+1 (`s_ingress`: first byte 0x16, end = ISN+1+5+len),
+      ISN+1 < ack < record end, fewer than `hold_max = 1` ACKs were already withheld, and less than
+      200 ms have passed since the head arrived. The flow is finished once an ACK covers the record.
+      A lost head means the tail arrives first and is never parsed as a record, so nothing is held
+      (H4's ch_seg1 cell). Counters per trial: `server_acks_withheld`, `server_partial_acks_passed`,
+      `ack_hold_expired`, `tc_ch_record_len`, `drop_done`. Python mirror for the tests:
+      `tcbpf.AckHoldModel` (constants and struct layouts cross-checked against the C source).
+    * **`delack_srv`** sets `TCP_QUICKACK = 0` on the LISTENER before `accept` and again on the accepted
+      socket. The first ClientHello segment usually arrives with the handshake-completing ACK and is
+      processed before `accept` returns, so setting it only after accept is too late; on this kernel
+      the listener's pingpong state is inherited (`server_delack_inherited = 1` in every smoke trial).
+      On the wire (smoke pcaps): with no loss the server sends no partial ACK at all, because the tail
+      arrives before the delayed-ACK timer, so `delack_srv` and `ack_hold` differ only when the tail
+      is lost. pqbench-core treats `ack_hold` as a tag (both peers take the control's socket path)
+      and `delack_srv` as a server-only socket option.
+    * **Schema v5** widens the `recovery_arm` CHECK and appends the columns above. SQLite cannot alter
+      a CHECK, so `MIGRATIONS[4]` rebuilds `trials` from its live definition (rows copied with their
+      ids, indexes recreated, `foreign_key_check` before the stamp), in the same transaction as the
+      `ALTER TABLE`s. The mechanism mirrors PR #3's so the merge is mechanical.
+    * **Not done:** the client-mirror program (Spec 1's 2x2 cell) and the safety cells that need
+      features this branch does not add (per-direction rate, double loss). Per-namespace sysctls now
+      exist on main (§13.39) and can be combined with these arms in a later config.

@@ -516,7 +516,7 @@ compares them to `PRAGMA table_info` on open:
 - `pqbench/storage/schema.sql`: the new columns, with a comment saying what each one *proves*; add
   the arm column to the `trials` `UNIQUE (…)` key and to `idx_trials_condition`;
 - `pqbench/storage/models.py`: the same fields on the `Trial` dataclass, same names;
-- `pqbench/storage/repository.py`: bump `SCHEMA_VERSION` (currently **5**), and add every new
+- `pqbench/storage/repository.py`: bump `SCHEMA_VERSION` (currently **6**), and add every new
   *numeric* column to `METRIC_COLUMNS` — that frozenset is the whitelist `fetch_metric_rows()` may
   select from, and `tests/test_storage.py` checks it against `PRAGMA table_info(trials)`.
 
@@ -528,7 +528,7 @@ user_version` is neither 0 nor the current version, naming both. If it only *app
 the end of the table): the old file then stays readable with the new columns as NULL, refuses
 writes, and is upgraded only by an explicit `pqbench migrate-db --db PATH`. A new arm widens the
 `recovery_arm` CHECK, which SQLite cannot alter: give the step a `check_rewrite=(old, new)` (as v5
-did for the `tlp_floor_*` arms, DESIGN §13.39) and `migrate()` rebuilds `trials` from its live
+did for the `tlp_floor_*` arms, DESIGN §13.39, and v6 for `ack_hold`/`delack_srv`, §13.40) and `migrate()` rebuilds `trials` from its live
 definition with that text substituted, ids and packets preserved, in the same transaction. Write
 this in your config header the way `sweep-arms.yaml` does ("A NEW DATABASE IS REQUIRED… Use
 `--db results-arms.db`"), and leave the old databases frozen as baselines.
