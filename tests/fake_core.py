@@ -22,6 +22,9 @@ Behaviour is steered by ``FAKE_CORE_MODE`` (both roles) or the per-role
 ``slow_server``  server finishes the handshake, then sleeps 30 s before printing JSON
 ``wrong_group``  reports secp256r1 (0x0017) as the negotiated group
 
+``FAKE_CORE_CLIENT_TAIL_GUARD`` (a JSON object) is copied into the client's ``tail_guard`` block, so the
+runner's guard plumbing can be exercised without the Rust binary.
+
 Only ``subprocess``-free stdlib modules are used; the file has no dependency
 on the ``pqbench`` package so it can be exec'd by any Python 3 interpreter.
 """
@@ -182,6 +185,9 @@ def _emit(result: dict, mode: str) -> int:
     if mode == "crash":
         result["success"] = False
         result["error"] = {"kind": "io", "message": "simulated crash after handshake"}
+    guard = os.environ.get("FAKE_CORE_CLIENT_TAIL_GUARD")
+    if guard and result["role"] == "client":
+        result["tail_guard"] = json.loads(guard)
     code = 0
     if not result["success"]:
         kind = (result.get("error") or {}).get("kind")
