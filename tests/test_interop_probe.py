@@ -117,9 +117,15 @@ def server_hello_msg(version_ext: int | None = 0x0304, group: int | None = 0x11E
     if version_ext is not None:
         exts += b"\x00\x2b\x00\x02" + version_ext.to_bytes(2, "big")
     if group is not None:
-        exts += b"\x00\x33\x00\x04" + group.to_bytes(2, "big") + b"\x00\x00"
+        if hrr:  # an HRR's key_share carries only the selected group (RFC 8446 4.2.8)
+            ks = group.to_bytes(2, "big")
+        else:  # a ServerHello's carries one KeyShareEntry with a non-empty key_exchange
+            ks = group.to_bytes(2, "big") + b"\x00\x20" + b"\x55" * 32
+        exts += b"\x00\x33" + len(ks).to_bytes(2, "big") + ks
     random = probe.HRR_RANDOM if hrr else b"\x42" * 32
-    body = b"\x03\x03" + random + b"\x00" + b"\x13\x01" + b"\x00"
+    # TLS 1.3 suite with supported_versions, a TLS 1.2 ECDHE suite without it.
+    cipher = b"\x13\x01" if version_ext is not None else b"\xc0\x2f"
+    body = b"\x03\x03" + random + b"\x00" + cipher + b"\x00"
     body += len(exts).to_bytes(2, "big") + exts
     return b"\x02" + len(body).to_bytes(3, "big") + body
 
@@ -356,3 +362,50 @@ def test_render_e2e_counts():
                 "client_error": err, "server_verdict": verdict, "post_handshake_bytes_read": 24}
     md = matrix.render_e2e([r(True, "ok"), r(False, "error", "tls: alert")], ["go"])
     assert "| `classical` | `guard_ccs` | 1/2 (tls) srv:ok×1,error×1 ph:24 |" in md
+
+
+def test_cut_short_stimulus_never_matches_its_control():
+    def row(case, outcome, send_error=None):
+        return {"hello": "h", "server": "s", "case": case, "outcome": outcome, "rep": 0,
+                "send_error": send_error}
+    dead = "ServerHello; alert unexpected_message(10,fatal); close"
+    cells = matrix.summarise([
+        row("plain", "ServerHello; open"),
+        row("junk_after_flight", dead),
+        # the early CCS killed it, so the junk was never sent: same string, different cause
+        row("ccs_then_junk_after_flight", dead, "skipped: connection already ended"),
+    ])
+    cell = cells[("h", "s", "ccs_then_junk_after_flight")]
+    assert cell["verdict"] == "differs" and cell["modal"].endswith(matrix.CUT_SHORT)
+    md = matrix.render_markdown(cells, ["s"], ["h"], ["junk_after_flight",
+                                                     "ccs_then_junk_after_flight"])
+    assert "(cut short)" in md
+
+
+def test_report_server_order_lists_every_server():
+    import re
+    src = Path(matrix.__file__).read_text()
+    assert re.findall(r'Server\("([a-z0-9-]+)"', src) == matrix.SERVER_ORDER
+
+
+def test_run_case_against_a_closing_server_skips_later_writes():
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    def serve():
+        c, _ = srv.accept()
+        c.recv(65536)
+        c.sendall(bytes.fromhex("15030300020246"))  # protocol_version alert
+        c.close()
+
+    th = threading.Thread(target=serve)
+    th.start()
+    case = probe.Case("t", "t", (("send", ("H",)), ("sleep", 0.3), ("send", ("CCS",))))
+    res = probe.run_case("127.0.0.1", port, HELLO, case, probe.Timing(observe=0.3))
+    th.join()
+    srv.close()
+    assert res["writes"] == [len(HELLO)] and res["planned_writes"] == [len(HELLO), 6]
+    assert res["complete"] is False and res["send_error"].startswith("skipped")
+    assert res["alerts"] == ["protocol_version(70,fatal)"]

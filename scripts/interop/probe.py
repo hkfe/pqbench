@@ -538,12 +538,13 @@ class Timing:
 
 def _collect(sock: socket.socket, stream: ServerStream, t0: float, until: float, state: dict,
              idle: float | None = None, need_sh: bool = False) -> None:
-    """Read server bytes until ``until`` (monotonic), EOF/RST, or (with ``idle``) a quiet gap."""
+    """Read server bytes until ``until`` (monotonic), EOF/RST, or (with ``idle``) a quiet gap.
+
+    The socket is always polled at least once, so ``until = now`` is a genuine non-blocking poll
+    (used after every write to notice a close before the next write)."""
     last = time.monotonic()
     while state["end"] is None:
         now = time.monotonic()
-        if now >= until:
-            return
         if idle is not None and (not need_sh or stream.server_hello is not None):
             if now - last >= idle:
                 return
@@ -552,6 +553,8 @@ def _collect(sock: socket.socket, stream: ServerStream, t0: float, until: float,
             wait = until - now
         r, _, _ = select.select([sock], [], [], max(wait, 0.0))
         if not r:
+            if time.monotonic() >= until:
+                return
             continue
         try:
             data = sock.recv(65536)
@@ -601,8 +604,13 @@ def run_case(host: str, port: int, hello: bytes, case: Case, timing: Timing | No
             if kind == "send":
                 data = b"".join(resolve_part(p, hello) for p in step[1])
                 try:
-                    sock.sendall(data, eor_flag)
-                    writes.append(len(data))
+                    # ONE send() per planned write (not sendall, which may loop): a short send
+                    # would split the write, so it is recorded as an error, not retried.
+                    n = sock.send(data, eor_flag)
+                    writes.append(n)
+                    if n != len(data):
+                        send_error = send_error or f"short send: {n} of {len(data)} bytes"
+                        state["end"] = state["end"] or ("short-send", time.monotonic() - t0)
                 except (BrokenPipeError, ConnectionResetError) as e:
                     send_error = type(e).__name__
                     state["end"] = state["end"] or ("reset", time.monotonic() - t0)
@@ -620,6 +628,8 @@ def run_case(host: str, port: int, hello: bytes, case: Case, timing: Timing | No
     finally:
         sock.close()
     res = summarise(case, stream, state["end"], writes, send_error, mark_t, local_port)
+    res["planned_writes"] = [len(w) for w in plan_writes(case, hello)]
+    res["complete"] = res["planned_writes"] == writes
     res["eor"] = bool(eor_flag)
     res["nodelay"] = nodelay
     return res
@@ -719,7 +729,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.json:
                 print(json.dumps(res), flush=True)
             else:
-                print(f"{c.name:32} {res['outcome']}  writes={res['writes']}", flush=True)
+                cut = "" if res["complete"] else f"  STIMULUS CUT SHORT ({res['send_error']})"
+                print(f"{c.name:32} {res['outcome']}  writes={res['writes']}{cut}", flush=True)
     return 0
 
 

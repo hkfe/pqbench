@@ -151,6 +151,12 @@ class Server:
     log: Path | None = None
 
 
+#: Column order of the reports (fixed, so `report` needs no environment and has no side effects).
+SERVER_ORDER = ["openssl-tls13", "openssl-tls12", "openssl-default", "openssl-x25519", "go",
+                "go-tls12", "gnutls", "gnutls-tls12", "nginx", "nginx-stream", "rustls", "oneread",
+                "onerecord"]
+
+
 def server_defs(work: Path, enabled: set[str] | None) -> list[Server]:
     cert = work / "certs/ecdsa_p256/depth1/chain.pem"
     key = work / "certs/ecdsa_p256/depth1/leaf.key"
@@ -454,13 +460,25 @@ CONTROL = {
 }
 
 
+CUT_SHORT = "; stimulus cut short"
+
+
+def row_outcome(r: dict) -> str:
+    """The outcome string a cell compares. A probe whose later writes were never sent (the
+    server had already closed, or a send failed) did not apply the whole case, so its outcome is
+    marked and can never equal a control's: otherwise a case killed by its FIRST stimulus could
+    match a control killed by a different one (e.g. an early CCS vs junk at a TLS 1.2 server)."""
+    cut = bool(r.get("send_error")) or ("complete" in r and not r["complete"])
+    return r["outcome"] + CUT_SHORT if cut else r["outcome"]
+
+
 def summarise(rows: list[dict]) -> dict:
     groups: dict[tuple, list[dict]] = collections.defaultdict(list)
     for r in rows:
         groups[(r["hello"], r["server"], r["case"])].append(r)
     cells = {}
     for key, rs in groups.items():
-        c = collections.Counter(r["outcome"] for r in rs)
+        c = collections.Counter(row_outcome(r) for r in rs)
         cells[key] = {
             "outcomes": dict(c),
             "n": len(rs),
@@ -495,7 +513,8 @@ def summarise(rows: list[dict]) -> dict:
 
 
 def short(outcome: str) -> str:
-    return (outcome.replace("ServerHello", "SH").replace("; ", " · ")
+    return (outcome.replace(CUT_SHORT, " (cut short)").replace("ServerHello", "SH")
+            .replace("; ", " · ")
             .replace(",fatal)", ")").replace("records ", ""))
 
 
@@ -530,7 +549,8 @@ def render_markdown(cells: dict, servers: list[str], hellos: list[str], cases: l
             if present:
                 lines.append("| " + " | ".join(row) + " |")
     lines.append("\n≠ differs from the control on the same (server, hello); ‡ the control itself "
-                 "failed, so the cell is not a verdict; (k/n) repetitions split.")
+                 "failed, so the cell is not a verdict; (k/n) repetitions split; (cut short) the "
+                 "server ended the connection before the case's later writes were sent.")
     return "\n".join(lines) + "\n"
 
 
@@ -552,6 +572,10 @@ def cmd_run(args) -> int:
         return 2
     cases = [probe.CASE_BY_NAME[c] for c in args.case] if args.case else list(probe.CASES)
     servers = server_defs(work, set(args.server) if args.server else None)
+    if not servers:
+        print(f"no runnable server among {args.server or 'all'} (known: {SERVER_ORDER})",
+              file=sys.stderr)
+        return 2
     out = Path(args.out).expanduser() if args.out else work / time.strftime("run-%Y%m%dT%H%M%S")
     out.mkdir(parents=True, exist_ok=True)
     logdir = out / "logs"
@@ -613,9 +637,7 @@ def cmd_report(args) -> int:
         seen = list(dict.fromkeys(r[key] for r in rows))
         return [x for x in ref if x in seen] + [x for x in seen if x not in ref]
 
-    work = Path(args.work).expanduser()
-    server_order = [s.name for s in server_defs(work, None)]
-    write_reports(out, rows, order("server", server_order), sorted({r["hello"] for r in rows}),
+    write_reports(out, rows, order("server", SERVER_ORDER), sorted({r["hello"] for r in rows}),
                   order("case", [c.name for c in probe.CASES]))
     return 0
 
@@ -633,7 +655,9 @@ E2E_HELLOS = {
 #: The pqbench-core server offers exactly one group: the one each client config leads with.
 E2E_RUSTLS_KEX = {"hybrid_chrome_filler": "hybrid", "hybrid_chrome": "hybrid",
                   "classical": "classical"}
-#: name -> client argv selecting the arm. Arms the binary does not know fail as `config`.
+#: name -> client argv selecting the arm. The client binary must know every arm listed here (a
+#: build without the tail_guard arms fails them as `config` errors, not as handshakes); a new
+#: intervention arm must be ADDED here before e2e says anything about it.
 E2E_ARMS = {
     "base": ["--recovery-arm", "base"],
     "guard_ccs": ["--recovery-arm", "tail_guard", "--tail-guard-variant", "guard_ccs"],
@@ -761,6 +785,10 @@ def cmd_e2e(args) -> int:
     server_bin = Path(args.server_bin).expanduser() if args.server_bin else client
     servers = [s for s in server_defs(work, set(args.server) if args.server else None)
                if s.name not in ("oneread", "onerecord")]  # models answer a fake ServerHello
+    if not servers:
+        print(f"no runnable server among {args.server or 'all'} (known: {SERVER_ORDER})",
+              file=sys.stderr)
+        return 2
     out = Path(args.out).expanduser() if args.out else work / time.strftime("e2e-%Y%m%dT%H%M%S")
     out.mkdir(parents=True, exist_ok=True)
     logdir = out / "logs"
