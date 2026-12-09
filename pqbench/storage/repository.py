@@ -171,7 +171,7 @@ _FINAL_STATUSES: Final[frozenset[str]] = frozenset({"finished", "aborted"})
 """The statuses :meth:`ResultRepository.finish_run` may set; only :meth:`ResultRepository.reopen_run`
 returns a run to ``running`` (otherwise a row could carry ``finished_at`` while still ``running``)."""
 
-SCHEMA_VERSION: Final[int] = 7
+SCHEMA_VERSION: Final[int] = 8
 """Stamped into ``PRAGMA user_version`` by :meth:`ResultRepository.init_schema`.
 
 History: 1 = initial schema; 2 = ``profile_verifications.rtt_quantum_ms`` (the print resolution of
@@ -207,6 +207,10 @@ the combined ``tail_guard_<arm>`` arms (``rto_low``, ``tlp_floor_c``, ``tlp_floo
 what the client's guard wrote, what the capture saw, and the arm-agnostic tail-loss timestamps.  Like
 v5 -> v6, the v6 -> v7 step REBUILDS ``trials`` from its live definition with the widened CHECK.  (The
 tail-guard branch drafted this as v5 / §13.39; it was renumbered when #6 and #7 took v5 and v6 first.)
+8 = the ack_hold x tlp_floor_cs combination (DESIGN §13.44): the ``trials.recovery_arm`` CHECK also
+admits ``ack_hold_tlp_floor_cs`` and ``tail_guard_ack_hold_tlp_floor_cs``.  No column is added, so the
+v7 -> v8 step is a CHECK-only REBUILD; a v7 file is readable as is and refuses writes until migrated
+(it could not store the new arms).
 
 The column comparison in :meth:`ResultRepository.check_schema` is the primary compatibility
 guard: databases created before this stamp existed carry ``user_version`` 0, which is
@@ -368,6 +372,12 @@ _RECOVERY_ARM_CHECK_V7: Final[str] = (
     "'tail_guard_ack_hold','tail_guard_delack_srv'))"
 )
 
+_RECOVERY_ARM_CHECK_V8: Final[str] = (
+    "CHECK (recovery_arm IN ('base','rto_low','tlp_floor_c','tlp_floor_cs','ack_hold','delack_srv',"
+    "'ack_hold_tlp_floor_cs','tail_guard','tail_guard_rto_low','tail_guard_tlp_floor_c','tail_guard_tlp_floor_cs',"
+    "'tail_guard_ack_hold','tail_guard_delack_srv','tail_guard_ack_hold_tlp_floor_cs'))"
+)
+
 MIGRATIONS: Final[Mapping[int, Migration]] = MappingProxyType({
     3: Migration(
         from_version=3,
@@ -391,6 +401,12 @@ MIGRATIONS: Final[Mapping[int, Migration]] = MappingProxyType({
         added_columns=MappingProxyType({"trials": frozenset(V7_TRIAL_COLUMNS)}),
         statements=tuple(f"ALTER TABLE trials ADD COLUMN {name} {decl}" for name, decl in _V7_TRIAL_DECLS),
         check_rewrite=(_RECOVERY_ARM_CHECK_V6, _RECOVERY_ARM_CHECK_V7),
+    ),
+    7: Migration(
+        from_version=7,
+        added_columns=MappingProxyType({}),
+        statements=(),
+        check_rewrite=(_RECOVERY_ARM_CHECK_V7, _RECOVERY_ARM_CHECK_V8),
     ),
 })
 """Registered schema migrations keyed by the version they upgrade FROM.  Only additive, nullable
@@ -505,6 +521,9 @@ class ResultRepository:
         """Model columns an older, migratable database lacks (set by :meth:`check_schema`)."""
         self._absent_from_version: int | None = None
         """The schema version that older layout corresponds to (inferred when ``user_version`` is 0)."""
+        self._stale_from: int | None = None
+        """A STAMPED older version whose pending steps add no column (CHECK-only, e.g. v7 -> v8): the
+        layout reads as current, but the file must still be migrated before any write."""
 
     @classmethod
     def open_read_only(cls, path: Path | str, *, timeout_s: float = 2.0,
@@ -622,7 +641,7 @@ class ResultRepository:
     def needs_migration(self) -> bool:
         """Whether the open database is an older, migratable schema (readable; writes refused)."""
         _ = self._connection
-        return bool(self._absent)
+        return bool(self._absent) or self._stale_from is not None
 
     def migrate(self) -> list[int]:
         """Upgrade an older database IN PLACE to :data:`SCHEMA_VERSION`; returns the versions reached.
@@ -634,7 +653,7 @@ class ResultRepository:
         """
         self._require_writable("migrate")
         conn = self._connection
-        if not self._absent:
+        if not self._absent and self._stale_from is None:
             return []
         version = self.schema_version()
         from_version = self._absent_from_version if self._absent_from_version is not None else version
@@ -666,6 +685,7 @@ class ResultRepository:
         _LOG.info("migrated %s from schema v%d to v%d", self._path, from_version, SCHEMA_VERSION)
         self._absent = {}
         self._absent_from_version = None
+        self._stale_from = None
         self.check_schema()
         return [step.from_version + 1 for step in chain]
 
@@ -700,6 +720,11 @@ class ResultRepository:
 
     def _require_current(self, what: str) -> None:
         """``StorageError`` when the database is an older schema that must be migrated before any write."""
+        if self._stale_from is not None:
+            raise StorageError(
+                f"{what}: database {self._path} has schema version {self._stale_from}, this pqbench writes "
+                f"{SCHEMA_VERSION}; it can be read but not written -- run `pqbench migrate-db --db {self._path}` first"
+            )
         if self._absent:
             missing = sorted(c for cols in self._absent.values() for c in cols)
             raise StorageError(
@@ -906,9 +931,11 @@ class ResultRepository:
         if missing_by_table and from_version is not None:
             self._absent = missing_by_table  # an older, migratable layout: readable, not writable
             self._absent_from_version = from_version
+            self._stale_from = None
             return
         self._absent = {}
         self._absent_from_version = None
+        self._stale_from = version if (version and version < SCHEMA_VERSION and not missing_by_table) else None
         problems = [
             f"table {table!r} is missing columns {', '.join(c for c in _TABLE_COLUMNS[table] if c in missing)}"
             for table, missing in missing_by_table.items()
