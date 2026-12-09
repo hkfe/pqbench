@@ -2236,6 +2236,26 @@ depend on it, so I7 writes it from the storage contract).
       `base` by construction; equal to the guard count when every guard was its own segment. The tap is
       post-qdisc (§13.4), so under loss they are lower bounds; at 0 % loss they are exact, which is why
       a guard sweep must keep zero-loss cells.
+    * **Tail loss is classified by TIMING, the same way on every arm (`hello_head_ns`,
+      `hello_tail_ns`).** The tap is post-qdisc on the client (§13.4) and c2s loss happens at that
+      egress, so a dropped hello frame never reaches the capture and its resend is not flagged
+      `is_retransmit` (on `tail_guard` it is out-of-order, on `base` merely a late in-order frame); and
+      `client_tcpi_total_retrans > 0` is neither tail-specific nor arm-neutral (a lost guard counts, and
+      only guard arms have one). `capture.hello_timing` therefore records, per trial, the ns from the
+      first SYN-ACK to the first c2s frame covering the hello's first and last byte. A lost frame shows
+      only as lateness against the zero-loss baseline of its cell (≥ ~1 RTT; a clean hello leaves
+      within ~1 ms of it), and a lost guard -- which lies after the hello's last byte -- moves neither
+      number. `sweep-guard.yaml` defines its tail-loss subset this way (late = baseline + 0.5 RTT,
+      baseline pooled over all arms) and excludes guard-only loss explicitly.
+    * **The guard's cost is server-side.** When only the guard is lost the client still completes on
+      writing its Finished, but the server's TCP holds that Finished (and in real use the first
+      request) behind the 6-byte hole for ~1 RTT or more. Client `handshake_ns` cannot see this, so the
+      pre-registration adds harm criteria on `server_handshake_ns` (pooled over lossy cells, and on the
+      hello-on-time subset where the guard can only cost); a client-side population gain does not count
+      if the server side shows harm.
+    * **Packet-boundary analysis reads the control arm only.** A guard arm adds one c2s data frame per
+      trial; `fetch_boundary_rows` filters `recovery_arm = 'base'` by default so `data_packet_count_c2s`
+      is never pooled across arms.
     * **`client_hello_bytes`.** The client's value is corrected by the guard bytes (they are written
       before the first read), so it still means the hello in every arm. The SERVER's
       `server_client_hello_bytes` is "bytes read before the first write" and may include the guard
