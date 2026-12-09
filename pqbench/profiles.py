@@ -116,6 +116,25 @@ class RecoveryArm(enum.StrEnum):
         return self.lowers_rto_floor or self.late_floor_client
 
 
+#: The first upstream kernel with the ``TCP_RTO_MIN_US`` socket option (upstream f38805c5d26f, v6.15).
+RTO_MIN_US_MIN_KERNEL: Final[tuple[int, int]] = (6, 15)
+
+
+def kernel_supports_rto_min_us(release: str) -> bool | None:
+    """Whether a kernel ``release`` string (``platform.release()``) is >= v6.15.
+
+    ``None`` when the release cannot be parsed (the per-trial read-back still fails such a run loudly).
+    Distribution backports are not detected; a backported kernel below 6.15 is refused here.
+    """
+    parts = release.split(".", 2)
+    try:
+        major = int(parts[0])
+        minor = int("".join(ch for ch in parts[1].split("-", 1)[0] if ch.isdigit()) or "x")
+    except (IndexError, ValueError):
+        return None
+    return (major, minor) >= RTO_MIN_US_MIN_KERNEL
+
+
 #: What each arm does, for ``pqbench sweep`` output and the analysis legends.
 RECOVERY_ARM_DESCRIPTIONS: Final[Mapping[RecoveryArm, str]] = MappingProxyType(
     {

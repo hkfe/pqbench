@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from pqbench.cli import CliError, check_rto_min_us_kernel
 from pqbench.commands import FakeResponse, FakeRunner, SubprocessRunner
 from pqbench.netns import NetnsCommands, NetnsError, SYSCTL_OVERRIDE_KEYS
 from pqbench.profiles import (
@@ -23,6 +24,7 @@ from pqbench.profiles import (
     NetworkProfile,
     RecoveryArm,
     TrialConfig,
+    kernel_supports_rto_min_us,
 )
 from pqbench.runner import CoreResult, TrialRunner
 from pqbench.storage import ResultRepository
@@ -278,3 +280,30 @@ def test_nodsack_file_disables_dsack_on_the_server() -> None:
     cfg = SweepConfig.load(ROOT / "sweep-tlpfloor-safety-nodsack.yaml")
     assert cfg.server_sysctls == (("net.ipv4.tcp_dsack", "0"),)
     assert len(cfg.recovery_arms) == 4
+
+
+@pytest.mark.parametrize(
+    ("release", "expected"),
+    [("7.0.0-38-generic", True), ("6.15.0", True), ("6.14.11-300.fc42.aarch64", False),
+     ("5.15.167.4-microsoft-standard-WSL2", False), ("6.6", False), ("weird", None), ("", None)],
+)
+def test_kernel_supports_rto_min_us(release: str, expected: bool | None) -> None:
+    assert kernel_supports_rto_min_us(release) is expected
+
+
+def test_sweep_refuses_tcp_rto_min_us_arms_on_an_old_kernel() -> None:
+    old = "6.14.0-generic"
+    with pytest.raises(CliError, match="TCP_RTO_MIN_US"):
+        check_rto_min_us_kernel(SweepConfig(latencies_ms=(20,), recovery_arms=("base", "tlp_floor_c")), old)
+    with pytest.raises(CliError, match="rto_low"):
+        check_rto_min_us_kernel(SweepConfig(latencies_ms=(20,), recovery_arms=("rto_low",)), old)
+    check_rto_min_us_kernel(SweepConfig(latencies_ms=(20,), recovery_arms=("base",)), old)  # base needs nothing
+    check_rto_min_us_kernel(SweepConfig(latencies_ms=(20,), recovery_arms=("base", "tlp_floor_cs")), "7.0.0-38-generic")
+    check_rto_min_us_kernel(SweepConfig(latencies_ms=(20,), recovery_arms=("tlp_floor_cs",)), "unparseable")
+
+
+def test_every_recovery_arm_has_its_own_plot_style() -> None:
+    from pqbench.analysis.plots import ARM_STYLE
+
+    assert set(ARM_STYLE) == {arm.value for arm in RecoveryArm}
+    assert len(set(ARM_STYLE.values())) == len(ARM_STYLE), "two arms share a style"

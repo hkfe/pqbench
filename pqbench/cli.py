@@ -1894,6 +1894,26 @@ def plan_sweep(
     return PlannedSweep(planner, plan, seed_used, calib_path, estimate)
 
 
+def check_rto_min_us_kernel(config: SweepConfig, kernel_release: str) -> None:
+    """Refuse, before any namespace or trial, a grid whose arms need ``TCP_RTO_MIN_US`` on an older kernel.
+
+    Without this the first ``rto_low`` / ``tlp_floor_*`` trial fails as ``config`` (``ENOPROTOOPT``)
+    and the sweep aborts after three -- correct, but only after the run row and the first blocks exist.
+    An unparseable release is let through: the per-trial read-back still fails such a run loudly.
+    """
+    needing = [a.value for a in config.recovery_arms if a.needs_rto_min_us]
+    if not needing:
+        return
+    profiles_mod = _import("pqbench.profiles")
+    if profiles_mod.kernel_supports_rto_min_us(kernel_release) is False:
+        need = ".".join(map(str, profiles_mod.RTO_MIN_US_MIN_KERNEL))
+        raise CliError(
+            f"recovery arm(s) {', '.join(needing)} need the TCP_RTO_MIN_US socket option (Linux >= {need}); "
+            f"this kernel is {kernel_release}",
+            EXIT_CONFIG,
+        )
+
+
 def print_plan_summary(inv: SweepInvocation, config: SweepConfig, availability: Availability, planned: PlannedSweep) -> None:
     profiles = config.profiles()
     arms = [a.value for a in config.recovery_arms]
@@ -2161,6 +2181,8 @@ def execute_sweep(inv: SweepInvocation, args: argparse.Namespace) -> tuple[int, 
         _err("note: " + note)
     if not availability.kex or not availability.certs:
         raise CliError("nothing to run: no available kex config or cert profile in the grid", EXIT_CONFIG)
+    if not inv.dry_run:
+        check_rto_min_us_kernel(config, env.kernel_version)
 
     is_root = os.geteuid() == 0
     seed = inv.seed
