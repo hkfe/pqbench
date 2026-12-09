@@ -15,3 +15,5 @@ warmup: 1
 pcap: true
 loss_probe: false
 notes: "ack_hold smoke (not a measurement)"
+# the shared VM is noisy; the smoke checks plumbing, not the emulation's RTT accuracy
+rtt_tolerance: {abs_ms: 50.0, rel: 2.0}
