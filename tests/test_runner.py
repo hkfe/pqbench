@@ -512,7 +512,7 @@ class _StubAnalyzer:
     def analyze(self, pcap_path: Path, server_port: int, *, client_port: int | None = None,
                 rtt_hint_ns: int | None = None) -> CaptureSummary:
         self.calls.append((pcap_path, server_port, client_port))
-        self.rtt_hints.append(rtt_hint_ns)  # the first-flight attribution's RTT fallback (DESIGN §13.36)
+        self.rtt_hints.append(rtt_hint_ns)  # the first-flight attribution's RTT fallback (DESIGN §13.38)
         return self.summary
 
 

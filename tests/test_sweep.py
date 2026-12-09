@@ -587,7 +587,7 @@ def test_build_trial_maps_a_successful_captured_outcome() -> None:
 
 
 def test_build_trial_maps_the_first_flight_attribution_with_each_senders_rto() -> None:
-    """Schema v4 (DESIGN §13.36): the pcap says WHICH segments were lost; each sender's tcpi_rto says HOW."""
+    """Schema v4 (DESIGN §13.38): the pcap says WHICH segments were lost; each sender's tcpi_rto says HOW."""
     config = _config()
     outcome = _outcome(config, with_capture=True)
     assert outcome.capture is not None

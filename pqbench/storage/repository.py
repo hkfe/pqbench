@@ -121,7 +121,7 @@ class ArmMetricRow(NamedTuple):
     values: dict[str, float | int | None]
 
 class FirstFlightRow(NamedTuple):
-    """One measured trial's first-flight loss attribution (schema v4, DESIGN §13.36) with its condition.
+    """One measured trial's first-flight loss attribution (schema v4, DESIGN §13.38) with its condition.
 
     ``attribution`` maps every attribution column (``ch_*``, ``sf_*``, ``syn_*``) to its raw value:
     ``None`` when the trial had no capture.  ``handshake_ns`` / ``tcp_connect_ns`` are carried so a
@@ -179,7 +179,7 @@ each socket; ``*_tcpi_dsack_dups``: the spurious-retransmission safety signal; `
 EFFECTIVE timeout each socket ended the handshake with, which is what proves the arm changed TCP's
 behaviour; ``*_tcpi_total_rto`` and ``*_tcpi_total_rto_time_ms``: the mechanism outcome).  There is no migration: a v1/v2 database
 must be regenerated, which is expected -- the arms experiment writes a new database.
-4 = per-trial first-flight loss attribution (DESIGN §13.36: ``ch_*`` / ``sf_*`` / ``syn_*``), all
+4 = per-trial first-flight loss attribution (DESIGN §13.38: ``ch_*`` / ``sf_*`` / ``syn_*``), all
 nullable columns APPENDED to ``trials``, so -- unlike v3 -- this bump has a migration
 (:data:`MIGRATIONS`): ``ALTER TABLE trials ADD COLUMN`` for each, run only by an explicit
 :meth:`ResultRepository.migrate`.  Migrated rows carry NULL in the new columns (their pcaps were

@@ -328,7 +328,7 @@ class Trial:
     server_json: str | None = None
     success: bool
     error_message: str | None = None
-    # schema v4: first-flight loss attribution (DESIGN.md §13.36); see schema.sql for the semantics.
+    # schema v4: first-flight loss attribution (DESIGN.md §13.38); see schema.sql for the semantics.
     # *_lost_segments is the JSON text itself (not a tuple field) so that NULL ("not determined")
     # stays distinct from "[]" ("determined: nothing lost").
     ch_segments: int | None = None

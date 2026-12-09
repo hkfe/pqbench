@@ -415,7 +415,7 @@ class TestSchema:
 # --- runs ---------------------------------------------------------------------------------------
 
 class TestMigration:
-    """Schema v4 (DESIGN §13.36) is the first bump with a migration: additive, explicit, atomic."""
+    """Schema v4 (DESIGN §13.38) is the first bump with a migration: additive, explicit, atomic."""
 
     V4 = frozenset({
         "ch_segments", "ch_lost_segments", "ch_lost_count", "ch_head_lost", "ch_tail_lost", "ch_recovery_mode",

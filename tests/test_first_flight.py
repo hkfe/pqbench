@@ -1,4 +1,4 @@
-"""Per-trial first-flight loss attribution (DESIGN.md §13.36) over synthetic post-qdisc captures.
+"""Per-trial first-flight loss attribution (DESIGN.md §13.38) over synthetic post-qdisc captures.
 
 The tap sits after the client's netem qdisc, so a netem-dropped original never appears in the pcap
 and only its repair is captured.  ``HandshakeFixture``'s ``ch_drop`` / ``server_drop`` /

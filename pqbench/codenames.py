@@ -43,7 +43,7 @@ PALETTE_SLOTS: Final[tuple[tuple[str, str], ...]] = (
     ("#eb6834", "#d95926"),  # slot 2, orange
     ("#1baf7a", "#199e70"),  # slot 3, aqua
     ("#eda100", "#c98500"),  # slot 4, amber
-    # slots 5-6 were added with the two §13.36 configs; unlike 1-4 they were NOT run through the
+    # slots 5-6 were added with the two §13.38 configs; unlike 1-4 they were NOT run through the
     # all-pairs contrast validation of the data-viz reference palette -- check before publishing.
     ("#8a5cd8", "#9b6ee6"),  # slot 5, violet
     ("#d6337f", "#e04a8f"),  # slot 6, magenta

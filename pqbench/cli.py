@@ -1,6 +1,6 @@
 """Command-line entry point for pqbench (``pqbench`` / ``python -m pqbench``).
 
-Subcommands (DESIGN.md §11): ``check-env``, ``init-db``, ``migrate-db`` (DESIGN.md §13.36),
+Subcommands (DESIGN.md §11): ``check-env``, ``init-db``, ``migrate-db`` (DESIGN.md §13.38),
 ``generate-certs``, ``build-core``, ``sweep``, ``analyse`` (alias ``analyze``), ``smoke``,
 ``list-runs`` and ``watch`` (the live read-only dashboard of DESIGN.md §13.28).
 

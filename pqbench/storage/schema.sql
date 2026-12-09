@@ -77,7 +77,7 @@ CREATE TABLE IF NOT EXISTS trials (
   client_json TEXT, server_json TEXT,                                                                -- + raw TrialResult lines
   success INTEGER NOT NULL CHECK (success IN (0,1)),
   error_message TEXT,
-  -- + schema v4: per-trial FIRST-FLIGHT LOSS ATTRIBUTION (DESIGN.md §13.36), derived from the pcap at
+  -- + schema v4: per-trial FIRST-FLIGHT LOSS ATTRIBUTION (DESIGN.md §13.38), derived from the pcap at
   -- capture time (NULL when no capture).  ch_* = the client's first flight (ClientHello), sf_* = the
   -- server's first flight.  *_segments: data segments in the flight; *_lost_segments: JSON list of the
   -- 0-based indices whose ORIGINAL never reached the tap (netem dropped it; '[]' = none); *_tail_lost:

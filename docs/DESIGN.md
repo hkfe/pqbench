@@ -2124,3 +2124,45 @@ depend on it, so I7 writes it from the storage contract).
       `runs.loss_model` becomes `gilbert_elliott_burst<b>_per_direction`. The burst length is an
       assumption, not a measurement of any real path; the model is a sensitivity test of the
       independent-loss results, not a faithful internet model.
+38. **First-flight loss attribution is a per-trial measurement, derived from the pcap at capture time
+    (schema v4, the first bump with a migration).** Until now "the first ClientHello segment was lost
+    (fast, SACK→RACK, ~1.25 RTT)" versus "the tail was lost (a full RTO)" was *inferred* from the
+    handshake-time distribution. `capture.attribute_first_flights` now records it for every captured
+    trial, for the client's first flight (`ch_*`) and the server's first flight (`sf_*`):
+    `*_segments`, `*_lost_segments` (JSON list of 0-based indices; `'[]'` = none, NULL = not
+    determined), `*_lost_count`, `*_head_lost`, `*_tail_lost`, `*_recovery_mode`
+    (`fast`/`tlp`/`rto`/`unknown`; NULL = nothing lost) and `*_recovery_delay_us`; plus
+    `syn_retransmits`, `synack_retransmits`, `syn_phase_loss` and `syn_rtt_us`.
+    * **Why timing and not the retransmit flag.** The tap is after the client's egress netem, so a
+      netem-dropped original never appears — in *either* direction — and its repair appears exactly
+      once. A lost head therefore shows up as an *out-of-order original* (`out_of_order_count`), a lost
+      tail as an in-order segment that is simply *late*; neither is ever `is_retransmit`. A segment is
+      a first-pass hole when (a) a higher segment of the same flight reached the tap more than RTT/2
+      before it (a repair needs the SACK's round trip; less than that is netem-jitter reordering), or
+      (b) it arrived in order more than max(2 ms, RTT/2) after the previous on-time segment — unless it
+      is beyond `initcwnd` and a peer ACK seen up to RTT/2 + that gap earlier clocked it out (a new
+      cwnd burst, not a repair) — or (c), for the first on-time candidate, it is later than the anchor
+      (client: SYN-ACK + RTT/2 + 5 ms; server: ClientHello completion + RTT/2 + 25 ms for the key
+      exchange and signature). Segment boundaries are the start sequence numbers seen on the wire.
+    * **Recovery mode** is the first repair's delay behind the time its original would have been seen
+      (nearest on-time neighbour, else the anchor): `fast` ≤ 1.6·RTT + 2 ms; `rto` ≥ 0.75 × the
+      *sending* socket's `tcpi_rto` (client for `ch_*`, server for `sf_*`; RTT + 200 ms when unknown);
+      `tlp` in between (Linux's PTO is 2·SRTT + ≥ 2 jiffies). The RTT is the SYN RTT, 2 × (SYN-ACK −
+      SYN) at the tap, when neither was repeated, else the configured RTT. The thresholds are a
+      classification, not a kernel readout: a TLP at a large RTT can approach 0.75·RTO.
+    * **SYN phase.** A client SYN netem dropped is invisible at the tap (only its repair, 1 s later, is
+      captured), so `syn_phase_loss` is 1 on any visible SYN/SYN-ACK repeat *or* when the client's
+      `tcp_connect_ns` exceeds the RTT by more than half the 1 s SYN timer, 0 otherwise, NULL when
+      neither the pcap nor the connect time can decide.
+    * **Known limits.** netem jitter large enough to reorder by more than RTT/2 reads as loss; a lost
+      segment in a later cwnd burst has its delay over-stated by up to an RTT; re-segmented repairs
+      (a retransmission that collapses two segments) can lower `*_segments` by one. The columns are
+      NULL without a capture, and every database written before v4 has no attribution at all.
+    * **Migration.** v4 only appends nullable columns, so unlike v3 it has one:
+      `repository.MIGRATIONS[3]` (one `ALTER TABLE trials ADD COLUMN` per column). It never runs
+      implicitly: a v3 file (or a never-stamped one laid out like v3) opens for **reading** with the
+      new columns as NULL — the frozen `data/` databases stay analysable — and refuses every write,
+      including `init_schema`, until `pqbench migrate-db --db PATH` (`--db` required, `--dry-run`
+      available) upgrades it in one transaction. A migrated file is column-for-column identical to a
+      fresh v4 schema (tested). Migrated rows read NULL: their pcaps cannot be re-analysed safely
+      (HANDOFF §8, `pcap_path` lies across databases).

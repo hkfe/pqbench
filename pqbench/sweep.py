@@ -1245,7 +1245,7 @@ def build_trial(
 
 
 def _first_flight_columns(capture: Any, client: Any, server: Any) -> dict[str, Any]:
-    """The schema-v4 first-flight attribution columns (DESIGN.md §13.36); all NULL without a capture.
+    """The schema-v4 first-flight attribution columns (DESIGN.md §13.38); all NULL without a capture.
 
     The pcap fixes WHICH segments were lost; classifying HOW the first repair came needs each
     sender's own retransmission timeout (the client repairs the ClientHello, the server its flight),

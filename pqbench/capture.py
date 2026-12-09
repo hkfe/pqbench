@@ -1249,7 +1249,7 @@ class TlsRecordScanner:
 
 # --------------------------------------------------------------------------- first-flight loss attribution
 #
-# DESIGN.md §13.36.  The tap is post-qdisc on the client veth, so a frame netem dropped NEVER appears
+# DESIGN.md §13.38.  The tap is post-qdisc on the client veth, so a frame netem dropped NEVER appears
 # in the pcap -- in either direction -- and its repair appears exactly once.  A first-pass hole is
 # therefore not visible as "a frame sent twice"; it is visible as a segment that turns up LATE:
 #
@@ -1394,7 +1394,7 @@ class FirstFlightSummary:
 
     def row_dict(self, *, client_rto_us: int | None = None, server_rto_us: int | None = None,
                  tcp_connect_ns: int | None = None) -> dict[str, Any]:
-        """The schema-v4 ``trials`` columns (DESIGN.md §13.36), keyed by column name.
+        """The schema-v4 ``trials`` columns (DESIGN.md §13.38), keyed by column name.
 
         ``client_rto_us`` / ``server_rto_us`` are each socket's ``tcpi_rto`` (the client repairs the
         ClientHello, the server its own flight); ``tcp_connect_ns`` is the client's connect() time,
@@ -1529,7 +1529,7 @@ def attribute_first_flights(
     rtt_hint_ns: int | None = None,
     initcwnd: int = DEFAULT_INITCWND,
 ) -> FirstFlightSummary:
-    """Per-trial first-flight loss attribution from one flow's classified frames (DESIGN.md §13.36).
+    """Per-trial first-flight loss attribution from one flow's classified frames (DESIGN.md §13.38).
 
     ``client_hello_bytes`` is the ClientHello record's wire length (the client flight is relative bytes
     ``[1, 1 + client_hello_bytes)``); without it the client flight ends at the c2s high-water mark when
@@ -1656,7 +1656,7 @@ class CaptureSummary:
     anomalies: tuple[str, ...]
     packets: tuple[CapturedPacket, ...] = field(repr=False)
     first_flights: FirstFlightSummary | None = None
-    """Per-trial first-flight loss attribution (schema v4; DESIGN.md §13.36)."""
+    """Per-trial first-flight loss attribution (schema v4; DESIGN.md §13.38)."""
 
     @property
     def capture_ok(self) -> bool:
