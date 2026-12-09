@@ -621,7 +621,9 @@ class TrialRunner:
                 try:
                     assert pcap_path is not None
                     client_port = client_result.local_port if client_result else None
-                    summary = self._analyzer.analyze(pcap_path, server_port, client_port=client_port)
+                    rtt_hint_ns = int(configured_rtt_ms * 1_000_000) if configured_rtt_ms is not None else None
+                    summary = self._analyzer.analyze(
+                        pcap_path, server_port, client_port=client_port, rtt_hint_ns=rtt_hint_ns)
                     anomalies.update(summary.anomalies)
                 except Exception as exc:  # noqa: BLE001
                     _LOG.warning("trial %d: pcap analysis failed: %s", trial_index, exc)

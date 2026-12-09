@@ -103,6 +103,18 @@ class HandshakeFixture:
     standalone FIN frames are sent), ``tap="sender_mirror"`` (frames stamped at
     logical send time).
 
+    Loss knobs (netem drops, so the dropped original NEVER reaches the post-qdisc tap and only its
+    repair is captured): ``ch_drop`` / ``server_drop`` are 0-based segment indices of the ClientHello
+    / server first flight dropped on the first pass.  A dropped segment with a delivered segment
+    after it is repaired by SACK/RACK ~1.25 RTT after its original; a dropped tail (no delivered
+    segment after it) waits for the timer: ``tail_recovery="rto"`` (RTT + 220 ms, the RTO re-armed
+    at the first ACK) or ``"tlp"`` (2 RTT + 8 ms).  ``client_syn_lost`` drops the client's first SYN:
+    the tap sees only its repair, one second later (TCP_TIMEOUT_INIT), and nothing else differs.
+    ``ch_cwnd_one`` sends each ClientHello segment only after the previous one's ACK (Linux sets
+    cwnd = 1 after more than one SYN retransmission): a late segment that is NOT a loss.
+    ``server_compute_ms`` / ``client_compute_ms`` delay the whole server flight / ClientHello (a slow
+    key exchange or signature, a busy host): late first sends, never losses.
+
     Client ACKs during the server flight are cumulative: each acknowledges the
     contiguous prefix received so far, so in the ``reorder`` scenario the ACK
     sent after the early segment repeats the previous ACK number (the duplicate
@@ -135,6 +147,13 @@ class HandshakeFixture:
     arp_frames: int = 0
     icmp_frames: int = 0
     extra_packets: tuple[Any, ...] = field(default_factory=tuple)
+    ch_drop: tuple[int, ...] = ()
+    server_drop: tuple[int, ...] = ()
+    tail_recovery: str = "rto"  # 'rto' | 'tlp': how a dropped tail segment is repaired
+    client_syn_lost: bool = False
+    ch_cwnd_one: bool = False  # cwnd = 1 (after two SYN timeouts): each CH segment waits for the previous one's ACK
+    server_compute_ms: float = 0.0  # extra server time between the ClientHello and its first flight (kex + signature)
+    client_compute_ms: float = 0.0  # extra client time between connect() returning and the ClientHello write
 
     # -- derived sizes (so tests can assert against the same numbers) ------
 
@@ -164,6 +183,15 @@ class HandshakeFixture:
         return tls_record(TLS_CCS, b"\x01") + tls_record(TLS_APPDATA, b"\xbb" * self.client_finished_len)
 
     # -- packet construction -------------------------------------------------
+
+    def repair_delay_ms(self, index: int, dropped: Sequence[int], count: int) -> float:
+        """Logical delay between a dropped segment's original send and its repair."""
+        delivered = [i for i in range(count) if i not in dropped]
+        if delivered and index < max(delivered):
+            return 1.25 * self.rtt_ms + 0.3  # SACK -> RACK
+        tail_run = sorted(i for i in dropped if not delivered or i > max(delivered))
+        base = (self.rtt_ms + 220.0) if self.tail_recovery == "rto" else (2 * self.rtt_ms + 8.0)
+        return base + tail_run.index(index) * (self.rtt_ms + 0.1)  # one repair per ACK after the first
 
     def _t(self, ms: float) -> Decimal:
         return self.t0 + (Decimal(repr(ms)) / 1000)
@@ -219,6 +247,8 @@ class HandshakeFixture:
         if self.scenario == "syn_retx":  # first SYN's SYN/ACK was lost: SYN seen twice, 1 s apart (TCP_TIMEOUT_INIT)
             c2s("S", cisn, 0, ms=t_syn + cdelay, options=syn_opts)
             t_syn = 1000.0
+        if self.client_syn_lost:  # netem dropped the first SYN: the tap only ever sees the repair
+            t_syn = 1000.0
         if not self.drop_syn:
             c2s("S", cisn, 0, ms=t_syn + cdelay, options=syn_opts)
         t_synack = t_syn + half + eps  # server sends; seen at tap after server netem
@@ -229,13 +259,29 @@ class HandshakeFixture:
         cseq = cisn + 1
         t = t_client_has_synack + eps
         ch_segs = segments(ch)
+        ch_offsets = [sum(len(x) for x in ch_segs[:i]) for i in range(len(ch_segs) + 1)]
+        ch_sent: list[float] = []  # logical send time of the copy that reaches the server
         for i, seg in enumerate(ch_segs):
             flags = "PA" if i == len(ch_segs) - 1 else "A"
-            c2s(flags, cseq, sisn + 1, seg, ms=t + cdelay + i * 0.01)
+            sent = t + self.client_compute_ms + i * 0.01
+            if self.ch_cwnd_one and i > 0:  # ACK-clocked: the previous segment's ACK made a round trip
+                sent = ch_sent[i - 1] + self.rtt_ms + 2 * eps
+            if i in self.ch_drop:
+                sent += self.repair_delay_ms(i, self.ch_drop, len(ch_segs))
+            c2s(flags, cseq, sisn + 1, seg, ms=sent + cdelay)
+            ch_sent.append(sent)
             if self.scenario == "ch_seg_dup" and i == 1:  # ACK for the 2nd segment lost -> RTO retransmit
                 c2s(flags, cseq, sisn + 1, seg, ms=t + cdelay + 210.0)
             cseq += len(seg)
-        t_server_has_ch = t + half + eps
+        if self.ch_drop or self.ch_cwnd_one:  # the server ACKs every arriving segment (cumulative: stops at the first hole)
+            got: set[int] = set()
+            for i in sorted(range(len(ch_segs)), key=lambda k: ch_sent[k]):
+                got.add(i)
+                n_ok = 0
+                while n_ok in got:
+                    n_ok += 1
+                s2c("A", sisn + 1, cisn + 1 + ch_offsets[n_ok], ms=ch_sent[i] + half + eps + half)
+        t_server_has_ch = max(ch_sent) + half + eps
         # --- Server first flight: SH (plaintext) [+ CCS] + encrypted records.
         flight = self.server_flight()
         sseq = sisn + 1
@@ -245,17 +291,22 @@ class HandshakeFixture:
         if self.scenario == "reorder" and len(segs) >= 3:
             order[1], order[2] = order[2], order[1]  # jitter reorders two segments at the tap
         seg_offsets = [sum(len(x) for x in segs[:i]) for i in range(len(segs) + 1)]
-        for k, i in enumerate(order):
+        t_flight = t_server_has_ch + self.server_compute_ms
+        tap_at = {i: t_flight + half + k * 0.02 for k, i in enumerate(order)}
+        for i in self.server_drop:  # dropped by the server's netem: only the repair reaches the tap
+            tap_at[i] = t_flight + half + i * 0.02 + self.repair_delay_ms(i, self.server_drop, len(segs))
+        received: set[int] = set()
+        for i in sorted(tap_at, key=lambda k: tap_at[k]):
             seg = segs[i]
             seg_seq = sseq + seg_offsets[i]
             flags = "PA" if i == len(segs) - 1 else "A"
-            ts = t_server_has_ch + half + k * 0.02
+            ts = tap_at[i]
             s2c(flags, seg_seq, cseq, seg, ms=ts)
             arrival.append(ts)
             # quickack: one cumulative ACK per segment, acknowledging the contiguous prefix received so
             # far (a real receiver's ACK stops at the first hole, so in the reorder scenario the ACK
             # after the early segment repeats the previous ACK number: that is the duplicate ACK)
-            received = set(order[: k + 1])
+            received.add(i)
             n = 0
             while n in received:
                 n += 1
@@ -264,7 +315,7 @@ class HandshakeFixture:
         if self.scenario == "server_seg_dup" and len(segs) >= 2:
             s2c("A", sseq + len(segs[0]), cseq, segs[1], ms=arrival[-1] + 220.0)  # spurious RTO retransmit of segment 2
         sseq_end = sseq + len(flight)
-        t_client_has_flight = arrival[-1]
+        t_client_has_flight = max(arrival)
         if self.hrr:
             # Client answers the HRR with a second ClientHello; the real flight is not modelled further.
             ch2 = tls_record(

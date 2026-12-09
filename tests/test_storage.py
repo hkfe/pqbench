@@ -29,6 +29,7 @@ import pqbench.storage.repository as repository_module
 from pqbench import PqbenchError
 from pqbench.storage import (
     METRIC_COLUMNS,
+    MIGRATIONS,
     SCHEMA_VERSION,
     DatabaseBusyError,
     DatabaseMissingError,
@@ -131,6 +132,8 @@ def full_trial(run_id: int) -> Trial:
         run_id=run_id, profile_id=PROFILE_B, kex_group="pq_only", cert_profile="mldsa44",
         chain_depth=3, recovery_arm="rto_low", repetition_index=42, is_warmup=False, success=True,
         mtu=1500, pcap_path="runs/1/pcaps/trial-000042.pcap",
+        ch_recovery_mode="rto", sf_recovery_mode="fast",  # CHECK-constrained (schema v4)
+        ch_lost_segments="[1]", sf_lost_segments="[]",
     )
     return Trial(**values)
 
@@ -164,6 +167,36 @@ def make_verification(run_id: int, **overrides: Any) -> ProfileVerification:
 
 
 # --- fixtures -----------------------------------------------------------------------------------
+
+def v3_schema_sql() -> str:
+    """The packaged schema as it was at version 3: the schema-v4 attribution block removed."""
+    current = ResultRepository.schema_sql()
+    start = current.index("  -- + schema v4: per-trial FIRST-FLIGHT")
+    end = current.index("syn_rtt_us INTEGER,\n", start) + len("syn_rtt_us INTEGER,\n")
+    older = current[:start] + current[end:]
+    assert "ch_segments" not in older and "UNIQUE (run_id" in older
+    return older
+
+
+def write_v3_database(path: Path, *, stamp: int = 3, with_trial: bool = True) -> Path:
+    """A database exactly as pqbench schema v3 wrote it (one run and, optionally, one trial)."""
+    conn = sqlite3.connect(path)
+    try:
+        conn.executescript(v3_schema_sql())
+        if with_trial:
+            run = make_run().to_row()
+            run.pop("run_id")
+            conn.execute(f"INSERT INTO runs ({', '.join(run)}) VALUES ({', '.join('?' * len(run))})", list(run.values()))
+            trial = {k: v for k, v in make_trial(1).to_row().items()
+                     if k != "trial_id" and not k.startswith(("ch_", "sf_", "syn_ret", "synack_", "syn_phase", "syn_rtt"))}
+            conn.execute(f"INSERT INTO trials ({', '.join(trial)}) VALUES ({', '.join('?' * len(trial))})",
+                         list(trial.values()))
+        conn.execute(f"PRAGMA user_version = {stamp:d}")
+        conn.commit()
+    finally:
+        conn.close()
+    return path
+
 
 @pytest.fixture
 def db_path(tmp_path: Path) -> Path:
@@ -211,7 +244,7 @@ class TestSchema:
         assert repo.table_names() == ["packets", "profile_verifications", "runs", "trials"]
 
     def test_init_schema_stamps_schema_version(self, repo: ResultRepository, db_path: Path) -> None:
-        assert SCHEMA_VERSION == 3  # 2 added rtt_quantum_ms; 3 added the recovery arm (see the constant)
+        assert SCHEMA_VERSION == 4  # 2 rtt_quantum_ms; 3 the recovery arm; 4 first-flight attribution
         assert repo.schema_version() == SCHEMA_VERSION
         repo.init_schema()  # idempotent: the stamp stays
         assert repo.schema_version() == SCHEMA_VERSION
@@ -380,6 +413,122 @@ class TestSchema:
 
 
 # --- runs ---------------------------------------------------------------------------------------
+
+class TestMigration:
+    """Schema v4 (DESIGN §13.38) is the first bump with a migration: additive, explicit, atomic."""
+
+    V4 = frozenset({
+        "ch_segments", "ch_lost_segments", "ch_lost_count", "ch_head_lost", "ch_tail_lost", "ch_recovery_mode",
+        "ch_recovery_delay_us", "sf_segments", "sf_lost_segments", "sf_lost_count", "sf_head_lost",
+        "sf_tail_lost", "sf_recovery_mode", "sf_recovery_delay_us", "syn_retransmits", "synack_retransmits",
+        "syn_phase_loss", "syn_rtt_us",
+    })
+
+    def test_registered_migration_adds_exactly_the_v4_columns(self) -> None:
+        assert set(MIGRATIONS) == {3}
+        assert MIGRATIONS[3].added_columns["trials"] == self.V4
+        assert self.V4 <= set(column_names(Trial))
+        from pqbench.capture import FIRST_FLIGHT_COLUMNS
+        assert set(FIRST_FLIGHT_COLUMNS) == self.V4  # the capture emits exactly the migrated columns
+
+    def test_v3_database_is_readable_without_migrating(self, tmp_path: Path) -> None:
+        path = write_v3_database(tmp_path / "v3.db")
+        before = path.read_bytes()
+        with ResultRepository.open_read_only(path) as repo:
+            assert repo.schema_version() == 3 and repo.needs_migration
+            [trial] = repo.fetch_trials(1)
+            assert trial.ch_segments is None and trial.syn_phase_loss is None  # absent columns read as NULL
+            assert repo.fetch_first_flight_rows(1) == []
+            assert len(repo.list_runs()) == 1
+            # metric reads of a v4 column on a v3 file give NULL, not "no such column"
+            metrics = ("ch_lost_count", "sf_recovery_delay_us", "handshake_ns")
+            for fetch in (repo.fetch_metric_rows, repo.fetch_arm_rows, repo.fetch_boundary_rows):
+                rows = fetch(1, metrics)
+                assert rows, fetch.__name__
+                assert all(r.values["ch_lost_count"] is None and r.values["sf_recovery_delay_us"] is None
+                           for r in rows)
+                assert all("handshake_ns" in r.values for r in rows)  # existing columns still selected
+        assert path.read_bytes() == before  # reading never touched it
+
+    def test_v3_database_refuses_writes_until_migrated(self, tmp_path: Path) -> None:
+        path = write_v3_database(tmp_path / "v3.db")
+        before = path.read_bytes()
+        with ResultRepository(path) as repo:
+            assert repo.needs_migration
+            assert [t.run_id for t in repo.fetch_trials(1)] == [1]  # writable handle still reads
+            with pytest.raises(StorageError, match="migrate-db"):
+                repo.insert_trial(make_trial(1, repetition_index=7))
+            with pytest.raises(StorageError, match="migrate-db"):
+                repo.create_run(make_run())
+            with pytest.raises(StorageError, match="migrate-db"):
+                repo.init_schema()  # a sweep against an old file stops here, before touching it
+        assert path.read_bytes() == before
+
+    def test_migrate_upgrades_in_place_and_matches_a_fresh_v4_schema(self, tmp_path: Path) -> None:
+        path = write_v3_database(tmp_path / "v3.db")
+        with ResultRepository(path) as repo:
+            assert repo.migrate() == [4]
+            assert repo.schema_version() == SCHEMA_VERSION == 4 and not repo.needs_migration
+            migrated_types = repo.table_column_types("trials")
+            migrated_order = repo.table_columns("trials")
+            [old] = repo.fetch_trials(1)
+            assert old.ch_segments is None  # pre-existing rows: NULL, never a fabricated value
+            tid = repo.insert_trial(make_trial(1, repetition_index=7, ch_segments=2, ch_lost_segments="[1]",
+                                               ch_tail_lost=True, ch_recovery_mode="rto"))
+            assert repo.fetch_trial(tid).ch_tail_lost is True
+            [row] = [r for r in repo.fetch_first_flight_rows(1) if r.trial_id == tid]
+            assert row.attribution["ch_lost_segments"] == "[1]" and row.attribution["ch_tail_lost"] is True
+            assert repo.migrate() == []  # idempotent
+        with ResultRepository(tmp_path / "fresh.db") as fresh:
+            fresh.init_schema()
+            assert fresh.table_column_types("trials") == migrated_types
+            assert fresh.table_columns("trials") == migrated_order  # appended columns: same order too
+            assert fresh.index_columns("idx_trials_condition") == ResultRepository(path).index_columns("idx_trials_condition")
+
+    def test_migrated_database_enforces_the_recovery_mode_check(self, tmp_path: Path) -> None:
+        path = write_v3_database(tmp_path / "v3.db")
+        with ResultRepository(path) as repo:
+            repo.migrate()
+            with pytest.raises(StorageError, match="CHECK"):
+                repo.insert_trial(make_trial(1, repetition_index=8, sf_recovery_mode="sometimes"))
+
+    def test_never_stamped_v3_layout_is_migratable(self, tmp_path: Path) -> None:
+        path = write_v3_database(tmp_path / "v0.db", stamp=0)
+        with ResultRepository(path) as repo:
+            assert repo.schema_version() == 0 and repo.needs_migration
+            assert repo.migrate() == [4]
+            assert repo.schema_version() == 4
+
+    def test_failed_migration_leaves_the_file_unchanged(self, tmp_path: Path,
+                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+        path = write_v3_database(tmp_path / "v3.db")
+        broken = MIGRATIONS[3]._replace(statements=(*MIGRATIONS[3].statements[:3], "ALTER TABLE nope ADD COLUMN x"))
+        monkeypatch.setattr(repository_module, "MIGRATIONS", {3: broken})
+        with ResultRepository(path) as repo:
+            with pytest.raises(StorageError):
+                repo.migrate()
+        monkeypatch.undo()
+        with ResultRepository.open_read_only(path) as repo:
+            assert repo.schema_version() == 3 and "ch_segments" not in repo.table_columns("trials")
+
+    def test_a_partial_v4_layout_is_refused_not_tolerated(self, tmp_path: Path) -> None:
+        current = ResultRepository.schema_sql()
+        partial = current.replace("syn_rtt_us INTEGER,", "")
+        assert partial != current
+        path = tmp_path / "partial.db"
+        conn = sqlite3.connect(path)
+        conn.executescript(partial)
+        conn.close()
+        with ResultRepository(path) as repo:
+            with pytest.raises(StorageError, match="syn_rtt_us"):
+                repo.list_runs()
+
+    def test_read_only_repository_cannot_migrate(self, tmp_path: Path) -> None:
+        path = write_v3_database(tmp_path / "v3.db")
+        with ResultRepository.open_read_only(path) as repo:
+            with pytest.raises(StorageError, match="read-only"):
+                repo.migrate()
+
 
 class TestRuns:
     def test_round_trip_every_column(self, repo: ResultRepository) -> None:

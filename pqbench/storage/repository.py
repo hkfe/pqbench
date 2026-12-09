@@ -21,7 +21,10 @@ Design (DESIGN.md §9.4):
 * Schema compatibility is checked up front (:meth:`ResultRepository.check_schema`):
   on first open every table that already exists must have every column its model
   has, and ``PRAGMA user_version`` must be 0 (never stamped) or exactly :data:`SCHEMA_VERSION`;
-  ``init_schema`` re-checks after creating the tables and stamps the version.
+  ``init_schema`` re-checks after creating the tables and stamps the version.  The one exception
+  is a database one registered migration behind (:data:`MIGRATIONS`): it opens for READING, with
+  the columns it lacks reading as NULL, and refuses every write until :meth:`ResultRepository.migrate`
+  (``pqbench migrate-db``) has upgraded it explicitly -- a migration is never run implicitly.
   The raw ``sqlite3.Connection`` is private — nothing outside this module can run SQL.
 """
 
@@ -117,6 +120,27 @@ class ArmMetricRow(NamedTuple):
     cert_profile: str
     values: dict[str, float | int | None]
 
+class FirstFlightRow(NamedTuple):
+    """One measured trial's first-flight loss attribution (schema v4, DESIGN §13.38) with its condition.
+
+    ``attribution`` maps every attribution column (``ch_*``, ``sf_*``, ``syn_*``) to its raw value:
+    ``None`` when the trial had no capture.  ``handshake_ns`` / ``tcp_connect_ns`` are carried so a
+    caller can split the outcome by mechanism without a second query.
+    """
+
+    trial_id: int
+    profile_id: str
+    latency_ms: float
+    loss_pct: float
+    mtu: int
+    kex_group: str
+    cert_profile: str
+    recovery_arm: str
+    tcp_connect_ns: int | None
+    handshake_ns: int | None
+    attribution: dict[str, Any]
+
+
 class BoundaryMetricRow(NamedTuple):
     """One measured trial reduced to (MTU, kex config, network) plus the requested metrics.
 
@@ -141,7 +165,7 @@ _FINAL_STATUSES: Final[frozenset[str]] = frozenset({"finished", "aborted"})
 """The statuses :meth:`ResultRepository.finish_run` may set; only :meth:`ResultRepository.reopen_run`
 returns a run to ``running`` (otherwise a row could carry ``finished_at`` while still ``running``)."""
 
-SCHEMA_VERSION: Final[int] = 3
+SCHEMA_VERSION: Final[int] = 4
 """Stamped into ``PRAGMA user_version`` by :meth:`ResultRepository.init_schema`.
 
 History: 1 = initial schema; 2 = ``profile_verifications.rtt_quantum_ms`` (the print resolution of
@@ -155,6 +179,11 @@ each socket; ``*_tcpi_dsack_dups``: the spurious-retransmission safety signal; `
 EFFECTIVE timeout each socket ended the handshake with, which is what proves the arm changed TCP's
 behaviour; ``*_tcpi_total_rto`` and ``*_tcpi_total_rto_time_ms``: the mechanism outcome).  There is no migration: a v1/v2 database
 must be regenerated, which is expected -- the arms experiment writes a new database.
+4 = per-trial first-flight loss attribution (DESIGN §13.38: ``ch_*`` / ``sf_*`` / ``syn_*``), all
+nullable columns APPENDED to ``trials``, so -- unlike v3 -- this bump has a migration
+(:data:`MIGRATIONS`): ``ALTER TABLE trials ADD COLUMN`` for each, run only by an explicit
+:meth:`ResultRepository.migrate`.  Migrated rows carry NULL in the new columns (their pcaps were
+analysed before the attribution existed); a v3 file opens read-only-compatible without migrating.
 
 The column comparison in :meth:`ResultRepository.check_schema` is the primary compatibility
 guard: databases created before this stamp existed carry ``user_version`` 0, which is
@@ -193,6 +222,10 @@ METRIC_COLUMNS: Final[frozenset[str]] = frozenset({
     "client_tcpi_total_rto", "server_tcpi_total_rto",
     "client_tcpi_total_rto_time_ms", "server_tcpi_total_rto_time_ms",
     "netem_pkts_c2s", "netem_drops_c2s", "netem_pkts_s2c", "netem_drops_s2c",
+    # first-flight loss attribution (schema v4, pcap-derived)
+    "ch_segments", "ch_lost_count", "ch_head_lost", "ch_tail_lost", "ch_recovery_delay_us",
+    "sf_segments", "sf_lost_count", "sf_head_lost", "sf_tail_lost", "sf_recovery_delay_us",
+    "syn_retransmits", "synack_retransmits", "syn_phase_loss", "syn_rtt_us",
     # bookkeeping
     "server_port", "client_port", "wall_clock_ns", "client_exit_code", "server_exit_code",
 })
@@ -202,6 +235,54 @@ Identifiers (``trial_id``, ``run_id``) and the two filter flags (``is_warmup``,
 ``success``) are excluded on purpose; ``tests/test_storage.py`` checks this set
 against ``PRAGMA table_info(trials)``.
 """
+
+_V4_TRIAL_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
+    ("ch_segments", "INTEGER"), ("ch_lost_segments", "TEXT"), ("ch_lost_count", "INTEGER"),
+    ("ch_head_lost", "INTEGER"), ("ch_tail_lost", "INTEGER"),
+    ("ch_recovery_mode", "TEXT CHECK (ch_recovery_mode IN ('fast','tlp','rto','unknown'))"),
+    ("ch_recovery_delay_us", "INTEGER"),
+    ("sf_segments", "INTEGER"), ("sf_lost_segments", "TEXT"), ("sf_lost_count", "INTEGER"),
+    ("sf_head_lost", "INTEGER"), ("sf_tail_lost", "INTEGER"),
+    ("sf_recovery_mode", "TEXT CHECK (sf_recovery_mode IN ('fast','tlp','rto','unknown'))"),
+    ("sf_recovery_delay_us", "INTEGER"),
+    ("syn_retransmits", "INTEGER"), ("synack_retransmits", "INTEGER"), ("syn_phase_loss", "INTEGER"),
+    ("syn_rtt_us", "INTEGER"),
+)
+"""The schema-v4 ``trials`` columns exactly as ``schema.sql`` declares them (a test compares a fresh
+v4 database with a migrated v3 one column by column)."""
+
+
+class Migration(NamedTuple):
+    """One registered upgrade step: from ``from_version`` to ``from_version + 1``."""
+
+    from_version: int
+    added_columns: Mapping[str, frozenset[str]]
+    """Table -> columns the step adds (what a database at ``from_version`` legitimately lacks)."""
+    statements: tuple[str, ...]
+
+
+MIGRATIONS: Final[Mapping[int, Migration]] = MappingProxyType({
+    3: Migration(
+        from_version=3,
+        added_columns=MappingProxyType({"trials": frozenset(name for name, _ in _V4_TRIAL_COLUMNS)}),
+        statements=tuple(f"ALTER TABLE trials ADD COLUMN {name} {decl}" for name, decl in _V4_TRIAL_COLUMNS),
+    ),
+})
+"""Registered schema migrations keyed by the version they upgrade FROM.  Only additive, nullable
+columns qualify; v1 -> v2 -> v3 changed a UNIQUE key and have none (regenerate those databases)."""
+
+
+def _migration_chain(version: int) -> list[Migration] | None:
+    """The steps that take ``version`` to :data:`SCHEMA_VERSION`, or ``None`` when there is no path."""
+    chain: list[Migration] = []
+    while version < SCHEMA_VERSION:
+        step = MIGRATIONS.get(version)
+        if step is None:
+            return None
+        chain.append(step)
+        version += 1
+    return chain
+
 
 # --- prepared statement text, generated once from the models -----------------------------------
 
@@ -241,6 +322,11 @@ _SELECT_TRIALS: Final[str] = _select_sql("trials", _TRIAL_COLUMNS)
 _SELECT_PACKETS: Final[str] = _select_sql("packets", _PACKET_COLUMNS)
 _SELECT_VERIFICATIONS: Final[str] = _select_sql("profile_verifications", _VERIFICATION_COLUMNS)
 
+_STATIC_SELECTS: Final[Mapping[str, str]] = MappingProxyType({
+    "runs": _SELECT_RUNS, "trials": _SELECT_TRIALS, "packets": _SELECT_PACKETS,
+    "profile_verifications": _SELECT_VERIFICATIONS,
+})
+
 _TRIAL_KEY_WHERE: Final[str] = (
     "run_id = ? AND profile_id = ? AND kex_group = ? AND cert_profile = ? "
     "AND chain_depth = ? AND recovery_arm = ? AND repetition_index = ?"
@@ -278,6 +364,8 @@ class ResultRepository:
         self._backoff_s = float(backoff_s)
         self._conn: sqlite3.Connection | None = None
         self._snapshot_depth = 0
+        self._absent: dict[str, frozenset[str]] = {}
+        """Model columns an older, migratable database lacks (set by :meth:`check_schema`)."""
 
     @classmethod
     def open_read_only(cls, path: Path | str, *, timeout_s: float = 2.0,
@@ -380,14 +468,66 @@ class ResultRepository:
         ``StorageError`` before anything is opened when the repository is read-only.
         """
         self._require_writable("init_schema")
+        conn = self._connection  # opened and schema-checked
+        self._require_current("init_schema")
         try:
-            self._connection.executescript(self.schema_sql())
+            conn.executescript(self.schema_sql())
         except sqlite3.Error as exc:
             raise StorageError(f"init_schema failed: {exc}") from exc
         self.check_schema()
         if self.schema_version() == 0:
             with self._transaction("init_schema") as conn:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION:d}")
+
+    @property
+    def needs_migration(self) -> bool:
+        """Whether the open database is an older, migratable schema (readable; writes refused)."""
+        _ = self._connection
+        return bool(self._absent)
+
+    def migrate(self) -> list[int]:
+        """Upgrade an older database IN PLACE to :data:`SCHEMA_VERSION`; returns the versions reached.
+
+        Never called implicitly: ``pqbench migrate-db`` is the one caller, so a frozen dataset is
+        only ever changed on purpose.  Every step and the new ``user_version`` stamp run in ONE
+        transaction (SQLite DDL is transactional), so a failure leaves the file as it was.  A
+        current database returns ``[]``; a database with no migration path raises on open.
+        """
+        self._require_writable("migrate")
+        conn = self._connection
+        if not self._absent:
+            return []
+        version = self.schema_version()
+        chain = _migration_chain(version if version else min(MIGRATIONS))
+        if chain is None:  # pragma: no cover - check_schema only admits a migratable file
+            raise StorageError(f"database {self._path}: no migration from schema version {version}")
+        with self._transaction("migrate") as tx:
+            tx.execute("BEGIN IMMEDIATE")
+            for step in chain:
+                for statement in step.statements:
+                    tx.execute(statement)
+            tx.execute(f"PRAGMA user_version = {SCHEMA_VERSION:d}")
+        self._absent = {}
+        self.check_schema()
+        return [step.from_version + 1 for step in chain]
+
+    def _require_current(self, what: str) -> None:
+        """``StorageError`` when the database is an older schema that must be migrated before any write."""
+        if self._absent:
+            missing = sorted(c for cols in self._absent.values() for c in cols)
+            raise StorageError(
+                f"{what}: database {self._path} has schema version {self.schema_version()} and lacks "
+                f"{len(missing)} column(s) of version {SCHEMA_VERSION} ({', '.join(missing[:3])}, ...); "
+                f"it can be read but not written -- run `pqbench migrate-db --db {self._path}` first"
+            )
+
+    def _select(self, table: str) -> str:
+        """``SELECT <model columns present> FROM table``: an un-migrated database's absent columns read as NULL."""
+        _ = self._connection
+        absent = self._absent.get(table)
+        if not absent:
+            return _STATIC_SELECTS[table]
+        return _select_sql(table, [c for c in _TABLE_COLUMNS[table] if c not in absent])
 
     def close(self) -> None:
         """Close the connection (safe to call twice)."""
@@ -418,6 +558,8 @@ class ResultRepository:
         """
         self._require_writable(what)
         conn = self._connection
+        if what != "migrate":
+            self._require_current(what)
         try:
             yield conn
         except sqlite3.IntegrityError as exc:
@@ -532,13 +674,16 @@ class ResultRepository:
         Two guards, run on first open and again at the end of :meth:`init_schema`:
 
         * ``PRAGMA user_version`` must be 0 (never stamped) or :data:`SCHEMA_VERSION`: above it a
-          newer pqbench wrote the file, any other non-zero value an older one (no migration exists);
+          newer pqbench wrote the file, any other non-zero value an older one, refused unless a
+          chain of :data:`MIGRATIONS` leads from it to :data:`SCHEMA_VERSION`;
         * every table that exists must have every column its model has. Tables that do not
           exist are skipped (:meth:`init_schema` creates them; a read on one still fails as
           ``no such table``). Missing columns mean an older or foreign schema whose generated
           INSERT/SELECT would otherwise fail later with an opaque ``no such column``.
 
-        Extra columns are tolerated (``from_row`` ignores columns the model does not know).
+        Extra columns are tolerated (``from_row`` ignores columns the model does not know).  So are
+        the columns a migratable older version legitimately lacks (exactly those its migrations add):
+        they are recorded, read as NULL, and every write is refused until :meth:`migrate`.
         """
         version = self.schema_version()
         if version > SCHEMA_VERSION:
@@ -546,20 +691,31 @@ class ResultRepository:
                 f"database {self._path} has schema version {version}, newer than this pqbench supports "
                 f"({SCHEMA_VERSION}); upgrade pqbench or use a different database file"
             )
-        if version != 0 and version != SCHEMA_VERSION:
+        chain = _migration_chain(version) if version else None
+        if version != 0 and version != SCHEMA_VERSION and chain is None:
             raise StorageError(
                 f"database {self._path} has schema version {version}, this pqbench expects {SCHEMA_VERSION}; "
                 "there is no automatic migration, use a fresh database file"
             )
+        if version == 0:  # never stamped: it may still be laid out like a migratable older version
+            chain = _migration_chain(min(MIGRATIONS)) if MIGRATIONS else None
+        tolerated: dict[str, set[str]] = {}
+        for step in chain or ():
+            for table, columns in step.added_columns.items():
+                tolerated.setdefault(table, set()).update(columns)
         existing = set(self.table_names())
         problems: list[str] = []
+        absent: dict[str, frozenset[str]] = {}
         for table, expected in _TABLE_COLUMNS.items():
             if table not in existing:
                 continue
             present = set(self.table_columns(table))
             missing = [column for column in expected if column not in present]
-            if missing:
+            if missing and set(missing) == tolerated.get(table):
+                absent[table] = frozenset(missing)  # an older, migratable layout: readable, not writable
+            elif missing:
                 problems.append(f"table {table!r} is missing columns {', '.join(missing)}")
+        self._absent = absent
         if problems:
             raise StorageError(
                 f"database {self._path} has an incompatible schema ({'; '.join(problems)}); "
@@ -707,7 +863,7 @@ class ResultRepository:
 
     def fetch_trial(self, trial_id: int) -> Trial:
         """Fetch one trial by id; ``StorageError`` if missing."""
-        row = self._query_one(f"{_SELECT_TRIALS} WHERE trial_id = ?", (trial_id,))
+        row = self._query_one(f"{self._select('trials')} WHERE trial_id = ?", (trial_id,))
         if row is None:
             raise StorageError(f"trial {trial_id} does not exist")
         return Trial.from_row(row)
@@ -750,7 +906,7 @@ class ResultRepository:
         if cert_profile is not None:
             clauses.append("cert_profile = :cert_profile")
             params["cert_profile"] = str(cert_profile)
-        sql = f"{_SELECT_TRIALS} WHERE {' AND '.join(clauses)} ORDER BY trial_id"
+        sql = f"{self._select('trials')} WHERE {' AND '.join(clauses)} ORDER BY trial_id"
         return [Trial.from_row(r) for r in self._query(sql, params)]
 
     def count_trials(self, run_id: int) -> int:
@@ -866,12 +1022,12 @@ class ResultRepository:
             raise ValueError(f"recent_trials: limit must be >= 1, got {limit!r}")
         if after_trial_id is None:
             rows = self._query(
-                f"{_SELECT_TRIALS} WHERE run_id = ? ORDER BY trial_id DESC LIMIT ?", (run_id, limit)
+                f"{self._select('trials')} WHERE run_id = ? ORDER BY trial_id DESC LIMIT ?", (run_id, limit)
             )
             rows.reverse()
         else:
             rows = self._query(
-                f"{_SELECT_TRIALS} WHERE run_id = ? AND trial_id > ? ORDER BY trial_id LIMIT ?",
+                f"{self._select('trials')} WHERE run_id = ? AND trial_id > ? ORDER BY trial_id LIMIT ?",
                 (run_id, after_trial_id, limit),
             )
         return tuple(Trial.from_row(r) for r in rows)
@@ -937,6 +1093,14 @@ class ResultRepository:
                 seen.append(metric)
         return tuple(seen)
 
+    def _metric_select(self, selected: Sequence[str]) -> str:
+        """The ``, col ...`` tail of a metric SELECT.  On a database not yet migrated to v4 the
+        first-flight columns do not exist: they read as ``NULL`` (as every v4 column does on a v3
+        trial), so an old dataset stays analysable instead of failing with "no such column"."""
+        _ = self._connection
+        missing = self._absent.get("trials", frozenset())
+        return "".join(f", NULL AS {m}" if m in missing else f", {m}" for m in selected)
+
     def fetch_metric_rows(self, run_id: int, metrics: Sequence[str]) -> list[MetricRow]:
         """Per-trial rows for the analysis layer, **excluding warm-ups and failures**.
 
@@ -945,7 +1109,7 @@ class ResultRepository:
         (``ValueError`` otherwise) — this is the single place a column list becomes SQL.
         """
         selected = self.validate_metrics(metrics)
-        extra = "".join(f", {m}" for m in selected)
+        extra = self._metric_select(selected)
         sql = (
             "SELECT latency_ms, loss_pct, jitter_ms, kex_group, cert_profile, chain_depth" + extra +
             " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1 ORDER BY trial_id"
@@ -972,7 +1136,7 @@ class ResultRepository:
         ``metrics`` must be a subset of :data:`METRIC_COLUMNS` (``ValueError`` otherwise).
         """
         selected = self.validate_metrics(metrics)
-        extra = "".join(f", {m}" for m in selected)
+        extra = self._metric_select(selected)
         sql = (
             "SELECT recovery_arm, latency_ms, loss_pct, cert_profile" + extra +
             " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1 ORDER BY trial_id"
@@ -997,7 +1161,7 @@ class ResultRepository:
         subset of :data:`METRIC_COLUMNS` (``ValueError`` otherwise).
         """
         selected = self.validate_metrics(metrics)
-        extra = "".join(f", {m}" for m in selected)
+        extra = self._metric_select(selected)
         sql = (
             "SELECT mtu, kex_group, latency_ms, loss_pct" + extra +
             " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1 ORDER BY trial_id"
@@ -1013,6 +1177,38 @@ class ResultRepository:
             )
             for r in rows
         ]
+
+    def fetch_first_flight_rows(self, run_id: int) -> list[FirstFlightRow]:
+        """Per-trial first-flight loss attribution, **excluding warm-ups and failures**, in trial order.
+
+        Every schema-v4 attribution column is returned (``*_lost_segments`` as its JSON text,
+        ``*_head_lost`` / ``*_tail_lost`` / ``syn_phase_loss`` as ``bool``).  A database that has not
+        been migrated to v4 has no attribution at all and returns ``[]`` rather than a row of NULLs;
+        a migrated one returns a row per trial, whose attribution is all ``None`` for trials recorded
+        before the migration (or without a capture).  Callers telling "no data" from "not migrated"
+        should check :attr:`needs_migration`.
+        """
+        if self.needs_migration:
+            return []
+        columns = [name for name, _ in _V4_TRIAL_COLUMNS]
+        sql = (
+            "SELECT trial_id, profile_id, latency_ms, loss_pct, mtu, kex_group, cert_profile, recovery_arm, "
+            "tcp_connect_ns, handshake_ns, " + ", ".join(columns) +
+            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1 ORDER BY trial_id"
+        )
+        bools = Trial._BOOL_FIELDS  # noqa: SLF001 - the model owns which columns are 0/1 flags
+        out: list[FirstFlightRow] = []
+        for r in self._query(sql, (run_id,)):
+            attribution = {c: (None if r[c] is None else bool(r[c])) if c in bools else r[c] for c in columns}
+            out.append(FirstFlightRow(
+                trial_id=int(r["trial_id"]), profile_id=str(r["profile_id"]),
+                latency_ms=float(r["latency_ms"]), loss_pct=float(r["loss_pct"]), mtu=int(r["mtu"]),
+                kex_group=str(r["kex_group"]), cert_profile=str(r["cert_profile"]),
+                recovery_arm=str(r["recovery_arm"]),
+                tcp_connect_ns=r["tcp_connect_ns"], handshake_ns=r["handshake_ns"],
+                attribution=attribution,
+            ))
+        return out
 
     def mtus(self, run_id: int) -> list[int]:
         """Distinct ``trials.mtu`` values of a run, ascending (the MTU axis actually executed)."""
@@ -1055,6 +1251,9 @@ __all__ = [
     "Condition",
     "DatabaseBusyError",
     "DatabaseMissingError",
+    "MIGRATIONS",
+    "Migration",
+    "FirstFlightRow",
     "MetricRow",
     "ResultRepository",
     "StorageError",

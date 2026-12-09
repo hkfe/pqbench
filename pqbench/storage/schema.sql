@@ -77,6 +77,22 @@ CREATE TABLE IF NOT EXISTS trials (
   client_json TEXT, server_json TEXT,                                                                -- + raw TrialResult lines
   success INTEGER NOT NULL CHECK (success IN (0,1)),
   error_message TEXT,
+  -- + schema v4: per-trial FIRST-FLIGHT LOSS ATTRIBUTION (DESIGN.md §13.38), derived from the pcap at
+  -- capture time (NULL when no capture).  ch_* = the client's first flight (ClientHello), sf_* = the
+  -- server's first flight.  *_segments: data segments in the flight; *_lost_segments: JSON list of the
+  -- 0-based indices whose ORIGINAL never reached the tap (netem dropped it; '[]' = none); *_tail_lost:
+  -- the last segment was among them (no later segment to trigger SACK, so a timer repairs it);
+  -- *_recovery_mode: how the FIRST repair came, by its delay vs the SYN RTT and the sender's tcpi_rto
+  -- (fast <= 1.6 RTT, tlp, rto, unknown; NULL = nothing lost); *_recovery_delay_us: that delay.
+  -- syn_retransmits / synack_retransmits: extra SYNs / SYN-ACKs seen at the tap; syn_phase_loss: any
+  -- repeat, or connect() longer than RTT + 0.5 s (a client SYN dropped before the tap is invisible);
+  -- syn_rtt_us: 2 x (SYN-ACK - SYN) at the tap, NULL when either was repeated.  These columns are
+  -- APPENDED (not interleaved) so a v3 database migrated with ALTER TABLE has the same column order.
+  ch_segments INTEGER, ch_lost_segments TEXT, ch_lost_count INTEGER, ch_head_lost INTEGER, ch_tail_lost INTEGER,
+  ch_recovery_mode TEXT CHECK (ch_recovery_mode IN ('fast','tlp','rto','unknown')), ch_recovery_delay_us INTEGER,
+  sf_segments INTEGER, sf_lost_segments TEXT, sf_lost_count INTEGER, sf_head_lost INTEGER, sf_tail_lost INTEGER,
+  sf_recovery_mode TEXT CHECK (sf_recovery_mode IN ('fast','tlp','rto','unknown')), sf_recovery_delay_us INTEGER,
+  syn_retransmits INTEGER, synack_retransmits INTEGER, syn_phase_loss INTEGER, syn_rtt_us INTEGER,
   UNIQUE (run_id, profile_id, kex_group, cert_profile, chain_depth, recovery_arm, repetition_index)  -- recovery_arm since schema v3
 );
 CREATE INDEX IF NOT EXISTS idx_trials_condition ON trials (run_id, profile_id, kex_group, cert_profile, recovery_arm);

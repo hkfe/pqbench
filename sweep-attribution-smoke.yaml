@@ -1,0 +1,23 @@
+# Tiny end-to-end check of the per-trial first-flight loss attribution (DESIGN §13.38, schema v4).
+# NOT an experiment: no pre-registration, no comparison, too few trials for any statistic.  It exists
+# to show the ch_* / sf_* / syn_* columns populated on real captures, with enough loss that several
+# trials lose a ClientHello or server segment.  Write it to a fresh database:
+#   pqbench sweep --config sweep-attribution-smoke.yaml --db attribution-smoke.db
+mtu: 1500
+latencies_ms: [20]            # the RTT of the known facts (tail RTO p50 ~264 ms, head RACK ~1.25 RTT)
+jitter_ms: [0]                # no jitter: netem then preserves order, which the attribution relies on
+losses_pct: [5]               # per direction; ~10 % of 2-segment hellos lose a segment
+bandwidth_mbit: null
+kex_configs: [hybrid]
+cert_profiles: [ecdsa_p256]
+chain_depths: [1]
+client_hello_extra_bytes: 307 # with client_fallback_x25519: Chrome's derived 1,749 B hybrid hello (DESIGN 13.37)
+client_fallback_x25519: true
+repetitions: 80
+warmup: 2
+pcap: true
+capture_packets: false
+rtt_tolerance: {abs_ms: 15.0, rel: 0.10}   # the Lima VM's netem runs ~+7 ms high
+trial_timeout_s: 20
+loss_probe: false
+notes: "attribution-smoke: per-trial first-flight loss attribution check (schema v4), hybrid 1749 B hello, 20 ms, 5 % loss; Lima VM; not an experiment"
