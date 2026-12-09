@@ -112,8 +112,8 @@ SELFTEST_MIN_GAPS = 3
 #: the MSS; anything else is reported as ragged rather than silently rounded.
 GAP_MSS_TOLERANCE = 0.02
 
-KEX_CONFIG_NAMES: tuple[str, ...] = ("classical", "hybrid", "pq_only", "pq_only_1024")
-CERT_PROFILE_NAMES: tuple[str, ...] = ("ecdsa_p256", "mldsa44")
+KEX_CONFIG_NAMES: tuple[str, ...] = ("classical", "hybrid", "pq_only", "pq_only_1024", "pq_only_512", "hybrid_p256")
+CERT_PROFILE_NAMES: tuple[str, ...] = ("ecdsa_p256", "mldsa44", "rsa2048")
 
 #: SPEC §3.1: the linked provider MUST offer X25519 (``classical``) and X25519MLKEM768 (``hybrid``);
 #: "fail loudly if the required ones are missing". Only the pure post-quantum configs -- ``pq_only``
@@ -261,8 +261,16 @@ class RepoPaths:
 
     @property
     def pcap_root(self) -> Path:
-        """``runs/`` — pcaps land in ``runs/<run_id>/pcaps/trial-<n>.pcap``."""
+        """``runs/`` — the parent of every database's pcap root (see :meth:`pcap_root_for`)."""
         return self.repo_root / "runs"
+
+    def pcap_root_for(self, db: Path) -> Path:
+        """``runs/<db stem>/`` — pcaps land in ``runs/<db stem>/<run_id>/pcaps/trial-<n>.pcap``.
+
+        Per database, because ``run_id`` restarts at 1 in every database: a shared ``runs/<run_id>``
+        let one experiment overwrite another's captures (RESULTS-CLIFF §5.1, HANDOFF §3.2).
+        """
+        return self.pcap_root / Path(db).stem
 
     @property
     def smoke_config(self) -> Path:
@@ -1481,11 +1489,12 @@ class SweepInvocation:
         default_config = paths.smoke_config if command == "smoke" else paths.default_config
         default_db = Path("smoke.db") if command == "smoke" else Path("results.db")
         out_dir = _abs(args.out, Path("figures") / "smoke") if command == "smoke" else None
+        db = _abs(args.db, default_db)
         return cls(
             command=command,
             config_path=_abs(getattr(args, "config", None), default_config),
-            db=_abs(args.db, default_db),
-            pcap_root=_abs(args.pcap_dir, paths.pcap_root),
+            db=db,
+            pcap_root=_abs(args.pcap_dir, paths.pcap_root_for(db)),
             cert_root=_abs(args.cert_root, paths.cert_root),
             core_binary=_abs(args.core, paths.core_binary),
             repo_root=paths.repo_root,
@@ -1897,6 +1906,12 @@ def print_plan_summary(inv: SweepInvocation, config: SweepConfig, availability: 
     )
     _out(f"kex: {', '.join(availability.kex)}; certs: {', '.join(availability.certs)}; config {inv.config_path}")
     _out(f"recovery arms: {', '.join(arms)} (rto_low floor: --rto-min-us {config.rto_min_us})")
+    if config.client_hello_extra_bytes:
+        _out(f"client hello: browser-size, +{config.client_hello_extra_bytes} B ALPN filler on every kex (DESIGN §13.33)")
+    if config.client_fallback_x25519:
+        _out("client key shares: Chrome layout, X25519 offered after the config's group (DESIGN §13.37)")
+    if config.loss_burst_packets:
+        _out(f"loss model: Gilbert-Elliott bursts, mean {config.loss_burst_packets:g} packets (DESIGN §13.37)")
     _out(f"estimated duration: {planned.estimate.format()}")
     _out(f"calibration: {planned.calibration_path if planned.calibration_path else 'defaults (uncalibrated)'}")
 
@@ -1967,7 +1982,7 @@ def create_run(
         initcwnd=env.initcwnd,
         capture_point=CAPTURE_POINT_VETH_C if config.pcap else CAPTURE_POINT_NONE,
         timestamp_precision="nano",
-        loss_model=profiles_mod.LOSS_MODEL,
+        loss_model=profiles_mod.loss_model_name(config.loss_burst_packets),
         delay_model=profiles_mod.DELAY_MODEL,
         plan_seed=seed_used,
         warmup_count=config.warmup,
@@ -1999,7 +2014,7 @@ def build_executor(
         return netns_mod.NamespaceManager(runner, mtu=int(config.mtu))
 
     def netem_factory(ns: NamespaceManager, profile: NetworkProfile) -> NetemController:
-        return netns_mod.NetemController(runner, ns, profile)
+        return netns_mod.NetemController(runner, ns, profile, float(config.loss_burst_packets))
 
     def rtt_verifier_factory(ns: NamespaceManager) -> RttVerifier:
         return netns_mod.RttVerifier(runner, ns)
@@ -2013,6 +2028,8 @@ def build_executor(
             pcap_dir,
             timeout_s=float(config.trial_timeout_s),
             rto_min_us=int(config.rto_min_us),
+            client_hello_extra=int(config.client_hello_extra_bytes),
+            client_fallback_x25519=bool(config.client_fallback_x25519),
             # the block's CURRENT MTU (set_mtu ran before this factory): the pcap guards need it
             mtu=int(getattr(ns, "mtu", config.mtu)),
         )
@@ -2187,6 +2204,12 @@ def execute_sweep(inv: SweepInvocation, args: argparse.Namespace) -> tuple[int, 
             _out(f"run {run_id} created in {inv.db}")
 
         pcap_dir = inv.pcap_root / str(run_id) / "pcaps"
+        if resume is None and pcap_dir.is_dir() and any(pcap_dir.iterdir()):
+            # A NEW run must never write into another run's captures (HANDOFF §3.2): refuse before
+            # any trial, and close the just-created run row so it is not left 'running'.
+            reason = f"capture directory {pcap_dir} is not empty; pass a fresh --pcap-dir"
+            repository.finish_run(run_id, status="aborted", notes_append=f"aborted: {reason}")
+            raise CliError(reason, EXIT_CONFIG)
         pcap_dir.mkdir(parents=True, exist_ok=True)
         ownership.adopt(inv.pcap_root)
         ownership.adopt(inv.pcap_root / str(run_id))
@@ -2593,7 +2616,7 @@ def _add_sweep_options(parser: argparse.ArgumentParser, *, smoke: bool) -> None:
                         help=f"SQLite database (default: {'smoke.db' if smoke else 'results.db'})")
     parser.add_argument("--seed", type=int, default=None, metavar="N", help="plan shuffle seed (default: random, recorded)")
     parser.add_argument("--pcap-dir", type=Path, default=None, metavar="PATH",
-                        help="pcap root; pcaps land in <PATH>/<run_id>/pcaps/ (default: <repo>/runs)")
+                        help="pcap root; pcaps land in <PATH>/<run_id>/pcaps/ (default: <repo>/runs/<db stem>)")
     parser.add_argument("--cert-root", type=Path, default=None, metavar="PATH", help="certificate fixtures (default: <repo>/fixtures/certs)")
     parser.add_argument("--core", type=Path, default=None, metavar="PATH", help="pqbench-core binary")
     parser.add_argument("--notes", default="", metavar="TEXT", help="free text stored in runs.notes")

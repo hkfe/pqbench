@@ -53,8 +53,8 @@ REQUIRED_IDS: Final[tuple[str, ...]] = (
 
 #: Categorical slots 1-3, light then dark (== ``pqbench.codenames`` colours).
 SERIES_HEXES: Final[tuple[str, ...]] = (
-    "#2a78d6", "#eb6834", "#1baf7a", "#eda100",  # light: categorical palette slots 1-4
-    "#3987e5", "#d95926", "#199e70", "#c98500",  # dark: the same four slots
+    "#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#8a5cd8", "#d6337f",  # light: palette slots 1-6
+    "#3987e5", "#d95926", "#199e70", "#c98500", "#9b6ee6", "#e04a8f",  # dark: the same six slots
 )
 
 #: Status palette; never themed, only ever paired with an icon or a word.
@@ -80,7 +80,7 @@ CHROME_HEXES: Final[tuple[str, ...]] = (
 TABULAR_SELECTOR_HINTS: Final[tuple[str, ...]] = ("table", ".tick")
 
 #: Top-level keys of the JSON snapshot (DASHBOARD-DESIGN §4.3).
-STATE_KEYS: Final[tuple[str, ...]] = ("run", "progress", "emulation", "cells", "bytes", "feed", "server")
+STATE_KEYS: Final[tuple[str, ...]] = ("run", "progress", "emulation", "cells", "bytes", "feed", "server", "boundary")
 
 
 class _PageParser(HTMLParser):

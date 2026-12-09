@@ -53,6 +53,8 @@ from pqbench.netns import (
     RttVerifier,
 )
 from pqbench.profiles import (
+    CLIENT_HELLO_EXTRA_RANGE,
+    MAX_LOSS_BURST_PACKETS,
     DEFAULT_RTO_MIN_US,
     RTO_MIN_US_RANGE,
     SUPPORTED_MTU,
@@ -92,7 +94,8 @@ _YAML_KEYS: frozenset[str] = frozenset(
     {
         "latencies_ms", "jitter_ms", "losses_pct", "mtu", "mtus", "bandwidth_mbit", "kex_configs", "cert_profiles",
         "chain_depths", "repetitions", "warmup", "capture_packets", "pcap", "rtt_tolerance", "trial_timeout_s",
-        "loss_probe", "notes", "recovery_arms", "rto_min_us",
+        "loss_probe", "notes", "recovery_arms", "rto_min_us", "client_hello_extra_bytes",
+        "client_fallback_x25519", "loss_burst_packets",
     }
 )
 
@@ -166,6 +169,16 @@ class SweepConfig:
     recovery_arms: tuple[RecoveryArm, ...] = (RecoveryArm.BASE,)
     #: ``--rto-min-us`` handed to both ``pqbench-core`` processes (the ``rto_low`` arm's floor)
     rto_min_us: int = DEFAULT_RTO_MIN_US
+    #: bytes added to every ClientHello to reach browser size (``--client-hello-extra``,
+    #: DESIGN.md §13.33); 0 = the minimal hello.  The SAME constant for every kex config, so the
+    #: ClientHello still differs between configs only by the key share (§13.6).
+    client_hello_extra_bytes: int = 0
+    #: offer X25519 after the config's group, as Chrome does (DESIGN.md §13.37): the hybrid then
+    #: carries Chrome's second key share
+    client_fallback_x25519: bool = False
+    #: 0 = independent (``loss random``); >= 1 = the same mean loss in Gilbert-Elliott bursts of
+    #: this mean length in packets (DESIGN.md §13.37)
+    loss_burst_packets: float = 0.0
     repetitions: int = 100
     warmup: int = 10
     capture_packets: bool = False  # store per-packet rows in `packets` (SPEC §4.4 opt-in); requires pcap
@@ -224,6 +237,22 @@ class SweepConfig:
                 f"rto_min_us must be within [{low}, {high}] us -- the kernel refuses anything "
                 f"below two jiffies or above net.ipv4.tcp_rto_min_us (got {self.rto_min_us})"
             )
+        extra = self.client_hello_extra_bytes
+        if isinstance(extra, bool) or not isinstance(extra, int):
+            raise ValueError("client_hello_extra_bytes must be an integer")
+        if extra != 0 and not CLIENT_HELLO_EXTRA_RANGE[0] <= extra <= CLIENT_HELLO_EXTRA_RANGE[1]:
+            raise ValueError(
+                f"client_hello_extra_bytes must be 0 or within {list(CLIENT_HELLO_EXTRA_RANGE)} "
+                f"(an ALPN filler entry cannot be smaller), got {extra}"
+            )
+        if not isinstance(self.client_fallback_x25519, bool):
+            raise ValueError("client_fallback_x25519 must be true or false")
+        burst = self.loss_burst_packets
+        if isinstance(burst, bool) or not isinstance(burst, (int, float)):
+            raise ValueError("loss_burst_packets must be a number")
+        if burst != 0 and not 1.0 <= float(burst) <= MAX_LOSS_BURST_PACKETS:
+            raise ValueError(f"loss_burst_packets must be 0 (independent loss) or within [1, {MAX_LOSS_BURST_PACKETS:g}], got {burst}")
+        object.__setattr__(self, "loss_burst_packets", float(burst))
         if any(v < 0 for v in self.latencies_ms):
             raise ValueError("latencies_ms must be >= 0")
         if any(v < 0 for v in self.jitter_ms):
@@ -326,6 +355,11 @@ class SweepConfig:
             "trial_timeout_s": self.trial_timeout_s,
             "loss_probe": self.loss_probe,
             "notes": self.notes,
+            # Only when set: every pre-§13.33 config keeps a byte-identical canonical JSON, so
+            # `--resume` of an older run is unaffected.
+            **({"client_hello_extra_bytes": self.client_hello_extra_bytes} if self.client_hello_extra_bytes else {}),
+            **({"client_fallback_x25519": True} if self.client_fallback_x25519 else {}),
+            **({"loss_burst_packets": self.loss_burst_packets} if self.loss_burst_packets else {}),
         }
 
     def to_json(self) -> str:
@@ -396,8 +430,9 @@ class CellProfile:
 
 
 def _default_cell(kex: str, cert: str, depth: int) -> CellProfile:
-    base_frames = {"classical": 7, "hybrid": 9, "pq_only": 9, "pq_only_1024": 10}.get(kex, 9)
-    base_flight = {"classical": 1300, "hybrid": 2400, "pq_only": 2400, "pq_only_1024": 2900}.get(kex, 2400)
+    base_frames = {"classical": 7, "hybrid": 9, "pq_only": 9, "pq_only_1024": 10, "pq_only_512": 9, "hybrid_p256": 9}.get(kex, 9)
+    base_flight = {"classical": 1300, "hybrid": 2400, "pq_only": 2400, "pq_only_1024": 2900, "pq_only_512": 2100,
+                   "hybrid_p256": 2450}.get(kex, 2400)
     if cert == "mldsa44":
         # ML-DSA-44: ~5.5 KB and ~3 payload segments more per certificate (signature + public key)
         return CellProfile(base_frames + 3 * depth, base_flight + 5500 * depth, 0.003)

@@ -43,6 +43,10 @@ PALETTE_SLOTS: Final[tuple[tuple[str, str], ...]] = (
     ("#eb6834", "#d95926"),  # slot 2, orange
     ("#1baf7a", "#199e70"),  # slot 3, aqua
     ("#eda100", "#c98500"),  # slot 4, amber
+    # slots 5-6 were added with the two §13.36 configs; unlike 1-4 they were NOT run through the
+    # all-pairs contrast validation of the data-viz reference palette -- check before publishing.
+    ("#8a5cd8", "#9b6ee6"),  # slot 5, violet
+    ("#d6337f", "#e04a8f"),  # slot 6, magenta
 )
 
 #: Middle dot (U+00B7) between label and group in :func:`label_for`.
@@ -79,6 +83,19 @@ _SPEC: Final[tuple[tuple[KexConfig, str, int, str], ...]] = (
         "pure post-quantum key exchange at the largest ML-KEM parameter set; its 1568-byte "
         "encapsulation key makes it the only config whose ClientHello needs two segments at a "
         "1500-byte MTU.",
+    ),
+    (
+        KexConfig.PQ_ONLY_512,
+        "Kestrel",
+        5,
+        "pure post-quantum key exchange at the smallest ML-KEM parameter set; its 800-byte "
+        "encapsulation key keeps a browser-size ClientHello inside one packet at a 1500-byte MTU.",
+    ),
+    (
+        KexConfig.HYBRID_P256,
+        "Harrier",
+        6,
+        "the other standardised ML-KEM-768 hybrid, pairing it with a 65-byte P-256 share instead of X25519.",
     ),
 )
 

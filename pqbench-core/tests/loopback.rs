@@ -232,6 +232,8 @@ fn assert_success_pair(client: &Value, server: &Value, kex: &str, depth: u64, ch
         "hybrid" => ("X25519MLKEM768", 0x11ec),
         "pq_only" => ("MLKEM768", 0x0201),
         "pq_only_1024" => ("MLKEM1024", 0x0202),
+        "pq_only_512" => ("MLKEM512", 0x0200),
+        "hybrid_p256" => ("secp256r1MLKEM768", 0x11eb),
         other => panic!("unknown kex {other}"),
     };
     for v in [client, server] {
@@ -306,17 +308,28 @@ fn list_groups_reports_every_config() {
     assert_eq!(v["schema_version"], SCHEMA_VERSION);
     assert_eq!(v["provider_name"], "aws-lc-rs");
     let configs = v["configs"].as_array().unwrap();
-    assert_eq!(configs.len(), 4);
+    assert_eq!(configs.len(), 6);
     let names: Vec<&str> = configs
         .iter()
         .map(|c| c["config_name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["classical", "hybrid", "pq_only", "pq_only_1024"]);
+    assert_eq!(
+        names,
+        [
+            "classical",
+            "hybrid",
+            "pq_only",
+            "pq_only_1024",
+            "pq_only_512",
+            "hybrid_p256"
+        ]
+    );
     assert!(v["groups"].as_array().unwrap().len() >= 3);
     for g in v["groups"].as_array().unwrap() {
         assert!(g["codepoint_hex"].as_str().unwrap().starts_with("0x"));
     }
-    assert_eq!(v["cert_profiles"].as_array().unwrap().len(), 2);
+    assert_eq!(v["cert_profiles"].as_array().unwrap().len(), 3);
+    assert_eq!(v["cert_profiles"][2]["name"], "rsa2048");
     assert_eq!(v["cert_profiles"][0]["name"], "ecdsa_p256");
     assert_eq!(v["cert_profiles"][0]["available"], true);
 }
@@ -403,6 +416,26 @@ fn full_matrix_over_loopback() {
     );
     assert!((150..=300).contains(&classical), "classical CH {classical}");
     assert!((1350..=1500).contains(&hybrid), "hybrid CH {hybrid}");
+    // DESIGN.md §13.36: the new configs differ from their neighbours by exactly the FIPS 203 /
+    // share-size difference -- ML-KEM-512's key is 384 B smaller than ML-KEM-768's (800 vs 1184),
+    // and the P-256 hybrid's classical half is 33 B larger than X25519's (65 vs 32).
+    if let (Some(&pq512), Some(&pq)) =
+        (client_hello.get("pq_only_512"), client_hello.get("pq_only"))
+    {
+        assert_eq!(
+            pq - pq512,
+            1184 - 800,
+            "pq_only_512 CH {pq512} vs pq_only {pq}"
+        );
+        assert!(pq512 <= MSS_AT_MTU_1500);
+    }
+    if let Some(&p256) = client_hello.get("hybrid_p256") {
+        assert_eq!(
+            p256 - hybrid,
+            65 - 32,
+            "hybrid_p256 CH {p256} vs hybrid {hybrid}"
+        );
+    }
     if let Some(&pq) = client_hello.get("pq_only") {
         assert!(pq > classical + 1000 && pq < hybrid, "pq_only CH {pq}");
         // Every ML-KEM-768-sized ClientHello still fits one segment at a 1500-byte MTU.
@@ -1076,4 +1109,123 @@ fn an_impossible_rto_floor_fails_the_trial() {
     // the client never connected, so the server times out waiting -- that is exit 3, not a crash
     let (srv_rc, _) = finish_server(good);
     assert_eq!(srv_rc, 3);
+}
+
+/// DESIGN.md §13.33: `--client-hello-extra N` grows the ClientHello by exactly N bytes for every
+/// key exchange, the handshake still succeeds, and no ALPN protocol is negotiated.
+#[test]
+fn client_hello_extra_pads_by_exactly_n_bytes() {
+    let dir = scratch("chpad");
+    let manifest = gen_certs(&dir);
+    let entry = &manifest["profiles"]["ecdsa_p256"]["depths"]["1"];
+    let cert_dir = dir.join(entry["dir"].as_str().unwrap());
+    let ca = cert_dir.join("ca.pem");
+    for kex in ["classical", "hybrid", "pq_only"] {
+        let mut sizes = Vec::new();
+        for extra in ["0", "333"] {
+            let server = spawn_server(kex, &cert_dir, 10_000);
+            let connect = format!("127.0.0.1:{}", server.port);
+            let (rc, client, stderr) = run_json(&[
+                "client",
+                "--connect",
+                &connect,
+                "--kex",
+                kex,
+                "--ca",
+                ca.to_str().unwrap(),
+                "--sni",
+                SNI,
+                "--timeout-ms",
+                "10000",
+                "--client-hello-extra",
+                extra,
+            ]);
+            assert_eq!(rc, 0, "{kex} extra {extra}: {client} {stderr}");
+            let (src, server_json) = finish_server(server);
+            assert_eq!(src, 0, "{kex} extra {extra}: {server_json}");
+            assert_eq!(
+                client["client_hello_bytes"],
+                server_json["client_hello_bytes"]
+            );
+            sizes.push(u(&client["client_hello_bytes"]));
+        }
+        assert_eq!(sizes[1] - sizes[0], 333, "{kex}: {sizes:?}");
+    }
+}
+
+fn handshake_json(kex: &str, cert_dir: &Path, extra: &[&str]) -> (Value, Value) {
+    let server = spawn_server(kex, cert_dir, 10_000);
+    let connect = format!("127.0.0.1:{}", server.port);
+    let ca = cert_dir.join("ca.pem");
+    let mut args = vec![
+        "client",
+        "--connect",
+        &connect,
+        "--kex",
+        kex,
+        "--ca",
+        ca.to_str().unwrap(),
+        "--sni",
+        SNI,
+        "--timeout-ms",
+        "10000",
+    ];
+    args.extend_from_slice(extra);
+    let (rc, client, stderr) = run_json(&args);
+    assert_eq!(rc, 0, "{kex} {extra:?}: {client} {stderr}");
+    let (src, server_json) = finish_server(server);
+    assert_eq!(src, 0, "{kex} {extra:?}: {server_json}");
+    (client, server_json)
+}
+
+/// DESIGN.md §13.37: `--fallback-x25519` gives Chrome's key-share layout. For the hybrid, rustls
+/// adds the hybrid's X25519 half as a second share (36 B entry) plus X25519 in supported_groups
+/// (2 B) = +38 B, and the hybrid is still what is negotiated. Classical is unchanged.
+#[test]
+fn fallback_x25519_sends_chromes_second_share() {
+    let dir = scratch("fallback");
+    let manifest = gen_certs(&dir);
+    let cert_dir = dir.join(
+        manifest["profiles"]["ecdsa_p256"]["depths"]["1"]["dir"]
+            .as_str()
+            .unwrap(),
+    );
+    let (plain, _) = handshake_json("hybrid", &cert_dir, &[]);
+    let (chrome, server) = handshake_json("hybrid", &cert_dir, &["--fallback-x25519"]);
+    assert_eq!(
+        u(&chrome["client_hello_bytes"]) - u(&plain["client_hello_bytes"]),
+        38
+    );
+    assert_eq!(
+        chrome["kex_groups_offered"],
+        serde_json::json!(["X25519MLKEM768", "X25519"])
+    );
+    assert_eq!(chrome["kex_group_negotiated"]["codepoint"], 0x11ec);
+    assert_eq!(server["kex_group_negotiated"]["codepoint"], 0x11ec);
+    let (c0, _) = handshake_json("classical", &cert_dir, &[]);
+    let (c1, _) = handshake_json("classical", &cert_dir, &["--fallback-x25519"]);
+    assert_eq!(c0["client_hello_bytes"], c1["client_hello_bytes"]);
+}
+
+/// DESIGN.md §13.37: an RSA-2048 leaf + intermediate chain handshakes, and the server sends two
+/// certificates that are larger than the ECDSA ones.
+#[test]
+fn rsa2048_chain_handshakes() {
+    let dir = scratch("rsa");
+    let manifest = gen_certs(&dir);
+    let rsa = &manifest["profiles"]["rsa2048"];
+    assert_eq!(rsa["available"], true, "{rsa}");
+    let rsa_dir = dir.join(rsa["depths"]["2"]["dir"].as_str().unwrap());
+    let ecdsa_dir = dir.join(
+        manifest["profiles"]["ecdsa_p256"]["depths"]["2"]["dir"]
+            .as_str()
+            .unwrap(),
+    );
+    let (client, _) = handshake_json("hybrid", &rsa_dir, &[]);
+    let (ecdsa, _) = handshake_json("hybrid", &ecdsa_dir, &[]);
+    assert_eq!(u(&client["cert_chain_len"]), 2);
+    assert!(
+        u(&client["server_flight_bytes"]) > u(&ecdsa["server_flight_bytes"]) + 800,
+        "{client}"
+    );
 }

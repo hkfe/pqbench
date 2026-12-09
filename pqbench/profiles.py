@@ -34,6 +34,10 @@ __all__ = [
     "KEX_GROUP_NAMES",
     "KexConfig",
     "LOSS_MODEL",
+    "MAX_LOSS_BURST_PACKETS",
+    "gemodel_params",
+    "loss_model_name",
+    "CLIENT_HELLO_EXTRA_RANGE",
     "MTU_RANGE",
     "NetworkProfile",
     "RECOVERY_ARM_DESCRIPTIONS",
@@ -58,6 +62,10 @@ class KexConfig(enum.StrEnum):
     HYBRID = "hybrid"
     PQ_ONLY = "pq_only"
     PQ_ONLY_1024 = "pq_only_1024"
+    #: ML-KEM-512 (0x0200, 800 B key): the smallest ML-KEM parameter set (DESIGN §13.36)
+    PQ_ONLY_512 = "pq_only_512"
+    #: SecP256r1MLKEM768 (0x11eb): the other standardised ML-KEM-768 hybrid (DESIGN §13.36)
+    HYBRID_P256 = "hybrid_p256"
 
 
 class CertProfile(enum.StrEnum):
@@ -65,6 +73,8 @@ class CertProfile(enum.StrEnum):
 
     ECDSA_P256 = "ecdsa_p256"
     MLDSA44 = "mldsa44"
+    #: RSA-2048 / SHA-256, what most web chains still use (DESIGN §13.37)
+    RSA2048 = "rsa2048"
 
 
 class RecoveryArm(enum.StrEnum):
@@ -98,6 +108,10 @@ DEFAULT_RTO_MIN_US: Final[int] = 8_000
 #: the option can only ever LOWER the floor, never raise it.
 RTO_MIN_US_RANGE: Final[tuple[int, int]] = (1, 200_000)
 
+#: ``pqbench-core client --client-hello-extra`` accepts 0 or this range (DESIGN.md §13.33): the
+#: padding is ALPN filler, and the smallest ALPN extension (one 1-byte name) is 8 bytes.
+CLIENT_HELLO_EXTRA_RANGE: Final[tuple[int, int]] = (8, 8192)
+
 
 #: Config name -> IANA/rustls named-group string.
 KEX_GROUP_NAMES: Final[Mapping[KexConfig, str]] = MappingProxyType(
@@ -106,6 +120,8 @@ KEX_GROUP_NAMES: Final[Mapping[KexConfig, str]] = MappingProxyType(
         KexConfig.HYBRID: "X25519MLKEM768",
         KexConfig.PQ_ONLY: "MLKEM768",
         KexConfig.PQ_ONLY_1024: "MLKEM1024",
+        KexConfig.PQ_ONLY_512: "MLKEM512",
+        KexConfig.HYBRID_P256: "secp256r1MLKEM768",  # rustls's spelling of IANA SecP256r1MLKEM768
     }
 )
 #: Config name -> TLS NamedGroup codepoint.
@@ -115,11 +131,41 @@ KEX_CODEPOINTS: Final[Mapping[KexConfig, int]] = MappingProxyType(
         KexConfig.HYBRID: 0x11EC,
         KexConfig.PQ_ONLY: 0x0201,
         KexConfig.PQ_ONLY_1024: 0x0202,
+        KexConfig.PQ_ONLY_512: 0x0200,
+        KexConfig.HYBRID_P256: 0x11EB,
     }
 )
 
 DELAY_MODEL: Final[str] = "rtt_split_half_per_direction"
 LOSS_MODEL: Final[str] = "per_direction"
+
+#: Longest mean loss burst accepted for the Gilbert-Elliott model (DESIGN §13.37).
+MAX_LOSS_BURST_PACKETS: Final[float] = 50.0
+
+
+def loss_model_name(loss_burst_packets: float) -> str:
+    """``runs.loss_model``: ``per_direction`` (independent) or the bursty Gilbert-Elliott variant."""
+    if not loss_burst_packets:
+        return LOSS_MODEL
+    return f"gilbert_elliott_burst{loss_burst_packets:g}_per_direction"
+
+
+def gemodel_params(loss_pct: float, loss_burst_packets: float) -> tuple[float, float]:
+    """netem ``loss gemodel p r`` (both in %) for a mean loss ``loss_pct`` in bursts of mean length
+    ``loss_burst_packets`` (DESIGN §13.37).
+
+    Simple Gilbert model: every packet is lost in the Bad state (1-h = 100 %), none in Good
+    (1-k = 0 %). Stationary loss = p / (p + r); mean burst (sojourn in Bad) = 1 / r. So
+    r = 1 / b and p = L * r / (1 - L).
+    """
+    if not 0 < loss_pct < 100:
+        raise ValueError(f"loss_pct must be within (0, 100) for a Gilbert-Elliott model, got {loss_pct}")
+    if not 1.0 <= loss_burst_packets <= MAX_LOSS_BURST_PACKETS:
+        raise ValueError(f"loss_burst_packets must be within [1, {MAX_LOSS_BURST_PACKETS:g}], got {loss_burst_packets}")
+    loss = loss_pct / 100.0
+    r = 1.0 / loss_burst_packets
+    p = loss * r / (1.0 - loss)
+    return 100.0 * p, 100.0 * r
 JITTER_MODEL: Final[str] = "rtt_split_half_per_direction"
 
 #: Default MTU of both veth ends, and the ceiling of :data:`MTU_RANGE` (Ethernet).

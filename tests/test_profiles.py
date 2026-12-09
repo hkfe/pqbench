@@ -27,7 +27,7 @@ from pqbench.profiles import (
 
 
 def test_kex_config_values_match_core_cli_spelling() -> None:
-    assert [k.value for k in KexConfig] == ["classical", "hybrid", "pq_only", "pq_only_1024"]
+    assert [k.value for k in KexConfig] == ["classical", "hybrid", "pq_only", "pq_only_1024", "pq_only_512", "hybrid_p256"]
     assert KexConfig("pq_only") is KexConfig.PQ_ONLY
     assert str(KexConfig.PQ_ONLY) == "pq_only"  # StrEnum: usable directly as argv
     # pq_only_1024 follows the same underscore spelling; clap would otherwise say `pq-only-1024`
@@ -36,7 +36,7 @@ def test_kex_config_values_match_core_cli_spelling() -> None:
 
 
 def test_cert_profile_values() -> None:
-    assert [c.value for c in CertProfile] == ["ecdsa_p256", "mldsa44"]
+    assert [c.value for c in CertProfile] == ["ecdsa_p256", "mldsa44", "rsa2048"]
 
 
 def test_group_names_and_codepoints() -> None:
@@ -309,3 +309,18 @@ def test_trial_config_is_frozen_and_hashable() -> None:
         cfg.repetition_index = 1  # type: ignore[misc]
     assert cfg == _config()
     assert len({cfg, _config(), _config(repetition_index=8)}) == 2
+
+
+def test_gemodel_params_give_the_requested_mean_loss_and_burst() -> None:
+    """DESIGN §13.37: simple Gilbert model, stationary loss p/(p+r) and mean burst 1/r."""
+    from pqbench.profiles import gemodel_params, loss_model_name
+
+    for loss, burst in ((1.0, 2.0), (5.0, 2.0), (0.5, 1.0), (2.0, 3.5)):
+        p, r = gemodel_params(loss, burst)
+        assert 100.0 * p / (p + r) == pytest.approx(loss)
+        assert 100.0 / r == pytest.approx(burst)
+    assert loss_model_name(0.0) == "per_direction"
+    assert loss_model_name(2.0) == "gilbert_elliott_burst2_per_direction"
+    for bad in ((0.0, 2.0), (1.0, 0.5), (1.0, 51.0)):
+        with pytest.raises(ValueError):
+            gemodel_params(*bad)

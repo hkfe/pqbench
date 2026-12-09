@@ -994,3 +994,25 @@ def test_parse_client_and_server_hello_roundtrip() -> None:
         parse_client_hello(b"\x02" + bytes(10))
     with pytest.raises(ValueError):
         parse_server_hello(b"\x01" + bytes(10))
+
+
+@pytest.mark.parametrize("window", [502, 65535])
+def test_first_ack_after_the_syn_ack_is_a_dup_ack_whatever_its_window(tmp_path: Path, window: int) -> None:
+    """DESIGN.md §13.34: the SYN-ACK's window is unscaled (RFC 7323), so the server's first pure ACK
+    repeating the SYN-ACK's ACK number -- its SACK for a lost first ClientHello segment -- is a
+    duplicate ACK even though the raw window field differs."""
+    pkts = HandshakeFixture().packets()
+    i = next(k for k, p in enumerate(pkts) if p.haslayer("TCP") and p["TCP"].flags == 0x12)  # SYN-ACK
+    synack = pkts[i]
+    dup = synack.copy()
+    dup["TCP"].flags = "A"
+    dup["TCP"].seq = synack["TCP"].seq + 1
+    dup["TCP"].window = window
+    dup["TCP"].options = []
+    del dup["IP"].chksum
+    del dup["TCP"].chksum
+    dup.time = synack.time + 0.000001
+    s = PcapAnalyzer("10.0.0.1", "10.0.0.2").analyze(_write([*pkts[: i + 1], dup, *pkts[i + 1 :]], tmp_path / "sa.pcap"), 4433)
+    dups = [p for p in s.packets if p.is_dup_ack]
+    assert s.dup_ack_count == 1 and len(dups) == 1 and dups[0].direction == "s2c"
+    assert s.retransmit_count == 0

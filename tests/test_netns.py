@@ -1782,3 +1782,60 @@ def test_manager_accepts_every_mtu_on_the_axis_at_construction(mtu: int) -> None
 def test_manager_rejects_an_out_of_range_mtu_at_construction(mtu: int) -> None:
     with pytest.raises(NetnsError, match=r"\[1280, 1500\]"):
         make_manager(FakeRunner(), mtu=mtu)
+
+
+def _gemodel_json(p: float, r: float, h: float = 1.0, k: float = 0.0) -> str:
+    data = json.loads(tc_netem_json(delay_s=0.025))
+    data[0]["options"]["loss-gemodel"] = {"p": p, "r": r, "1-h": h, "1-k": k}
+    return json.dumps(data)
+
+
+def test_bursty_netem_args_and_describe() -> None:
+    """DESIGN §13.37: loss_burst_packets switches `loss random` to `loss gemodel p r` at the same mean."""
+    from pqbench.netns import NetemCommands
+    from pqbench.profiles import gemodel_params
+
+    profile = NetworkProfile(50, loss_pct=2)
+    p_pct, r_pct = gemodel_params(2.0, 2.0)
+    assert NetemCommands.netem_args(profile, 2.0) == [
+        "limit", "1000", "delay", "25000us", "loss", "gemodel", f"{p_pct:.6g}%", f"{r_pct:.6g}%",
+    ]
+    assert NetemCommands.netem_args(profile) == ["limit", "1000", "delay", "25000us", "loss", "random", "2%"]
+    assert NetemCommands.netem_args(NetworkProfile(50), 2.0) == ["limit", "1000", "delay", "25000us"]  # no loss, no model
+    runner = FakeRunner()
+    for show in (SHOW_C, SHOW_S):
+        runner.expect(show, FakeResponse(stdout=_gemodel_json(p_pct / 100, r_pct / 100)))
+    ctl = NetemController(runner, make_manager(runner), profile, 2.0)
+    d = ctl.describe()
+    assert d["loss_model"] == "gilbert_elliott_burst2_per_direction" and "gemodel" in d["argv"]["client"]
+
+
+@pytest.mark.parametrize(
+    ("gemodel", "match"),
+    [
+        (None, "expected, tc shows none"),                      # random loss installed instead
+        ((0.02 / 0.98 * 0.5, 0.5, 1.0, 0.0), None),             # exact: 2 % mean, bursts of 2
+        ((0.03, 0.5, 1.0, 0.0), "mean loss"),                   # wrong mean loss
+        ((0.02 / 0.98 * 0.25, 0.25, 1.0, 0.0), "mean burst"),   # right mean, bursts of 4
+        ((0.02 / 0.98 * 0.5, 0.5, 0.5, 0.0), "1-h/1-k"),        # not the simple Gilbert model
+    ],
+)
+def test_bursty_verify_reads_back_mean_loss_and_burst(gemodel: tuple | None, match: str | None) -> None:
+    runner = FakeRunner()
+    body = tc_netem_json(delay_s=0.025, loss=0.02) if gemodel is None else _gemodel_json(*gemodel)
+    for show in (SHOW_C, SHOW_S):
+        runner.expect(show, FakeResponse(stdout=body))
+    ctl = NetemController(runner, make_manager(runner), NetworkProfile(50, loss_pct=2), 2.0)
+    if match is None:
+        ctl.verify()
+    else:
+        with pytest.raises(NetemVerificationError, match=match):
+            ctl.verify()
+
+
+def test_random_run_rejects_a_stray_gemodel() -> None:
+    runner = FakeRunner()
+    for show in (SHOW_C, SHOW_S):
+        runner.expect(show, FakeResponse(stdout=_gemodel_json(0.01, 0.5)))
+    with pytest.raises(NetemVerificationError, match="unexpected Gilbert-Elliott"):
+        make_netem(runner, NetworkProfile(50, loss_pct=2)).verify()

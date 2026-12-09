@@ -1,0 +1,47 @@
+# sweep-browser.yaml — BROWSER-SIZE ClientHellos at the standard MTU: classical vs hybrid vs pure ML-KEM.
+#
+# Question. Real browsers' post-quantum ClientHellos (~1.75 kB) no longer fit one TCP segment even at
+# MTU 1500. Does that make a browser-size PQ handshake retransmit more often than a browser-size classical
+# one, and does its recovery show the split-ClientHello signature measured in kem.db (RESULTS-KEM §3)?
+#
+# Arms (all ECDSA-P256 depth 1, MTU 1500, MSS 1448, every hello padded by the SAME 345 B — DESIGN §13.33):
+#   "normal browser" = classical  X25519          220 + 345 =   565 B -> 1 segment
+#   hybrid           = X25519MLKEM768 (deployed) 1404 + 345 = 1,749 B -> 2 segments
+#   pure PQC         = MLKEM768 (not shipped)    1372 + 345 = 1,717 B -> 2 segments
+# E = 345 B is DERIVED, not measured: Chrome 131+ first-visit ClientHello ≈ 1,749 B + (SNI length
+# difference) from BoringSSL's code and uTLS's HelloChrome_131 (X25519MLKEM768 + X25519 + GREASE shares,
+# ECH GREASE mean 238 B, range ±48). Plausible band 297-407 B; every value in it gives the same segment
+# counts above. The padding makes hellos browser-SIZED, not browser-SHAPED (no real ECH/GREASE semantics).
+#
+# PRE-REGISTRATION (written before any trial of this file ran):
+#   H0 clean link. 0 % loss: zero retransmissions in every cell.
+#   H1 sizes.      client_hello_bytes = 565 / 1,749 / 1,717 exactly; c2s data segments for the hello 1 / 2 / 2.
+#   H2 PRIMARY.    Retransmitting-handshake rate (either end tcpi_total_retrans > 0), lossy cells pooled over
+#                  RTT and loss: hybrid > classical, one-sided alpha 0.05 (Wilson intervals, bootstrap CI of
+#                  the difference). POWER WARNING: 1,008 trials give ~228 measured lossy trials per arm; a
+#                  true +4.4 pp (kem.db's split-MTU gap) has power ~0.5. This run is a pilot-scale estimate;
+#                  a null is NOT RESOLVED, never "no effect".
+#   H3             hybrid vs pure ML-KEM: no difference expected (both 2 segments, 32 B apart), two-sided.
+#   H4 mechanism.  For hybrid and pure ML-KEM, client->server-only losses split into a fast ~1.25 RTT (RACK)
+#                  mode and an SRTT+max(2*RTT,200 ms) timer mode; classical shows the timer mode only. With
+#                  the §13.34 fix, dup_ack_count > 0 should now appear for the fast-mode trials.
+#
+# Host caveats: Lima VM (Apple Virtualization.framework) on an Apple M4; netem RTT runs ~+3-9 ms high.
+# All three arms are interleaved inside every netem block. NOT comparable with data/*.db.
+mtu: 1500
+latencies_ms: [20, 100]
+jitter_ms: [0]
+losses_pct: [0, 1, 2, 5]
+bandwidth_mbit: null
+kex_configs: [classical, hybrid, pq_only]
+cert_profiles: [ecdsa_p256]
+chain_depths: [1]
+client_hello_extra_bytes: 345
+repetitions: 42
+warmup: 4
+pcap: true
+capture_packets: false
+rtt_tolerance: {abs_ms: 15.0, rel: 0.10}
+trial_timeout_s: 20
+loss_probe: true
+notes: "browser: browser-size ClientHellos (+345 B ALPN filler, DESIGN 13.33) at MTU 1500, classical vs hybrid vs pure ML-KEM; Lima/vz VM on Apple M4, netem RTT ~+3-9 ms high; not comparable with data/*.db"

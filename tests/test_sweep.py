@@ -1664,3 +1664,35 @@ def test_executor_sets_the_block_mtu_on_both_veth_ends_before_netem(tmp_db: Path
     # every stored trial records the MTU its block ran at
     rows = harness.repo.fetch_trials(run_id, include_warmup=True)
     assert sorted({row.mtu for row in rows}) == [1400, 1500]
+
+
+def test_client_hello_extra_bytes_is_validated_and_only_serialised_when_set(tmp_path: Path) -> None:
+    """DESIGN.md §13.33: 0 keeps every older config's canonical JSON byte-identical (resume)."""
+    path = tmp_path / "browser.yaml"
+    path.write_text("latencies_ms: [20]\nclient_hello_extra_bytes: 330\nrepetitions: 4\nwarmup: 1\n", encoding="utf-8")
+    cfg = SweepConfig.load(path)
+    assert cfg.client_hello_extra_bytes == 330
+    assert SweepConfig.from_json(cfg.to_json()).client_hello_extra_bytes == 330
+    plain = SweepConfig(latencies_ms=(20.0,), repetitions=4, warmup=1)
+    assert "client_hello_extra_bytes" not in plain.to_dict()
+    assert SweepConfig.from_json(plain.to_json()).client_hello_extra_bytes == 0
+    for bad in (1, 7, 8193, -5, True, 12.5):
+        with pytest.raises(ValueError, match="client_hello_extra_bytes"):
+            SweepConfig(latencies_ms=(20.0,), repetitions=4, warmup=1, client_hello_extra_bytes=bad)
+
+
+def test_fallback_and_bursty_loss_settings_validate_and_serialise_only_when_set(tmp_path: Path) -> None:
+    """DESIGN §13.37: both default off, and off leaves the canonical JSON byte-identical (resume)."""
+    path = tmp_path / "real.yaml"
+    path.write_text("latencies_ms: [20]\nclient_fallback_x25519: true\nloss_burst_packets: 2\nrepetitions: 4\nwarmup: 1\n",
+                    encoding="utf-8")
+    cfg = SweepConfig.load(path)
+    assert cfg.client_fallback_x25519 is True and cfg.loss_burst_packets == 2.0
+    back = SweepConfig.from_json(cfg.to_json())
+    assert back.client_fallback_x25519 is True and back.loss_burst_packets == 2.0
+    plain = SweepConfig(latencies_ms=(20.0,), repetitions=4, warmup=1)
+    assert "client_fallback_x25519" not in plain.to_dict() and "loss_burst_packets" not in plain.to_dict()
+    for bad in ({"loss_burst_packets": 0.5}, {"loss_burst_packets": 51}, {"loss_burst_packets": True},
+                {"client_fallback_x25519": "yes"}):
+        with pytest.raises(ValueError):
+            SweepConfig(latencies_ms=(20.0,), repetitions=4, warmup=1, **bad)
