@@ -217,9 +217,11 @@ static __always_inline int gso_skip(struct __sk_buff *skb)
 	return 1;
 }
 
-/* The ClientHello record end (seq one past it) from the 5-byte TLS record header at the start
- * of the segment at ISN+1, or 0 when that segment is not a TLS handshake record. */
-static __always_inline __u32 record_end(struct __sk_buff *skb, const struct pkt *p, __u32 isn, __u32 *len_out)
+/* 1 and *end_out = the ClientHello record end (seq one past it), from the 5-byte TLS record header
+ * at the start of the segment at ISN+1; 0 when that segment is not a TLS handshake record. The
+ * status is separate from the value because 0 is a legal sequence number for the record end. */
+static __always_inline int record_end(struct __sk_buff *skb, const struct pkt *p, __u32 isn, __u32 *end_out,
+				      __u32 *len_out)
 {
 	__u8 hdr[5];
 
@@ -231,7 +233,8 @@ static __always_inline __u32 record_end(struct __sk_buff *skb, const struct pkt 
 		return 0;
 	__u32 len = ((__u32)hdr[3] << 8) | hdr[4];
 	*len_out = len;
-	return isn + 1 + 5 + len;
+	*end_out = isn + 1 + 5 + len;
+	return 1;
 }
 
 /* 1 when the TCP options are only NOP / EOL / 10-byte timestamps (no SACK, MPTCP, MD5, AO, ...); the
@@ -296,9 +299,8 @@ int c_egress(struct __sk_buff *skb)
 		return TC_ACT_OK;
 	__s32 rel = (__s32)(p.seq - (f->isn + 1));
 	if (rel == 0 && !(f->flags & 4)) {
-		__u32 len = 0;
-		__u32 end = record_end(skb, &p, f->isn, &len);
-		if (end) { /* a non-TLS head leaves the flag clear (a retransmitted head is parsed again) */
+		__u32 len = 0, end = 0;
+		if (record_end(skb, &p, f->isn, &end, &len)) { /* a non-TLS head leaves the flag clear (a retransmitted head is parsed again) */
 			f->ch_end = end;
 			f->flags |= 4;
 		}
@@ -350,10 +352,10 @@ int s_ingress(struct __sk_buff *skb)
 	 * is NOT parsed (its first byte is mid-record); the head's retransmission is parsed later. */
 	if (p.seq != f->isn + 1)
 		return TC_ACT_OK;
-	__u32 len = 0;
-	__u32 end = record_end(skb, &p, f->isn, &len);
+	__u32 len = 0, end = 0;
+	int is_tls = record_end(skb, &p, f->isn, &end, &len);
 	struct stats *st = get_stats();
-	if (!end) {
+	if (!is_tls) {
 		if (st)
 			__sync_fetch_and_add(&st->non_tls_head, 1);
 		f->flags |= 4; /* not TLS: never hold anything on this flow */
