@@ -51,6 +51,7 @@ from pqbench.netns import (
     RttTolerance,
     RttVerdict,
     RttVerifier,
+    SYSCTL_OVERRIDE_KEYS,
 )
 from pqbench.profiles import (
     CLIENT_HELLO_EXTRA_RANGE,
@@ -95,7 +96,7 @@ _YAML_KEYS: frozenset[str] = frozenset(
         "latencies_ms", "jitter_ms", "losses_pct", "mtu", "mtus", "bandwidth_mbit", "kex_configs", "cert_profiles",
         "chain_depths", "repetitions", "warmup", "capture_packets", "pcap", "rtt_tolerance", "trial_timeout_s",
         "loss_probe", "notes", "recovery_arms", "rto_min_us", "client_hello_extra_bytes",
-        "client_fallback_x25519", "loss_burst_packets",
+        "client_fallback_x25519", "loss_burst_packets", "client_sysctls", "server_sysctls",
     }
 )
 
@@ -136,6 +137,26 @@ def _int_tuple(name: str, value: Any) -> tuple[int, ...]:
             raise ValueError(f"{name} contains a non-integer: {item!r}")
         out.append(int(item))
     return tuple(out)
+
+
+def _sysctl_pairs(name: str, value: Any) -> tuple[tuple[str, str], ...]:
+    """A ``{key: value}`` mapping (or ``(key, value)`` pairs) of namespace sysctl overrides, validated and sorted."""
+    if not value:
+        return ()
+    if isinstance(value, Mapping):
+        items = list(value.items())
+    elif isinstance(value, (list, tuple)) and all(isinstance(p, (list, tuple)) and len(p) == 2 for p in value):
+        items = [tuple(p) for p in value]
+    else:
+        raise ValueError(f"{name} must be a mapping of sysctl name -> value")
+    out: dict[str, str] = {}
+    for key, val in items:
+        if str(key) not in SYSCTL_OVERRIDE_KEYS:
+            raise ValueError(f"{name}: {key!r} is not an allowed override; allowed: {sorted(SYSCTL_OVERRIDE_KEYS)}")
+        if isinstance(val, bool) or not isinstance(val, (int, str)) or not str(val).strip():
+            raise ValueError(f"{name}: {key} must be an integer or a non-empty string, got {val!r}")
+        out[str(key)] = str(val).strip()
+    return tuple(sorted(out.items()))
 
 
 def _str_tuple(name: str, value: Any) -> tuple[str, ...]:
@@ -179,6 +200,11 @@ class SweepConfig:
     #: 0 = independent (``loss random``); >= 1 = the same mean loss in Gilbert-Elliott bursts of
     #: this mean length in packets (DESIGN.md §13.37)
     loss_burst_packets: float = 0.0
+    #: per-namespace sysctl overrides applied (and read back) at the start of every profile block,
+    #: e.g. ``{net.ipv4.tcp_early_retrans: 0}`` for the TLP-off ablation (DESIGN.md §13.39).  Only
+    #: ``netns.SYSCTL_OVERRIDE_KEYS``; stored per trial in ``trials.client_sysctls`` / ``server_sysctls``.
+    client_sysctls: tuple[tuple[str, str], ...] = ()
+    server_sysctls: tuple[tuple[str, str], ...] = ()
     repetitions: int = 100
     warmup: int = 10
     capture_packets: bool = False  # store per-packet rows in `packets` (SPEC §4.4 opt-in); requires pcap
@@ -253,6 +279,8 @@ class SweepConfig:
         if burst != 0 and not 1.0 <= float(burst) <= MAX_LOSS_BURST_PACKETS:
             raise ValueError(f"loss_burst_packets must be 0 (independent loss) or within [1, {MAX_LOSS_BURST_PACKETS:g}], got {burst}")
         object.__setattr__(self, "loss_burst_packets", float(burst))
+        set_(self, "client_sysctls", _sysctl_pairs("client_sysctls", self.client_sysctls))
+        set_(self, "server_sysctls", _sysctl_pairs("server_sysctls", self.server_sysctls))
         if any(v < 0 for v in self.latencies_ms):
             raise ValueError("latencies_ms must be >= 0")
         if any(v < 0 for v in self.jitter_ms):
@@ -360,6 +388,9 @@ class SweepConfig:
             **({"client_hello_extra_bytes": self.client_hello_extra_bytes} if self.client_hello_extra_bytes else {}),
             **({"client_fallback_x25519": True} if self.client_fallback_x25519 else {}),
             **({"loss_burst_packets": self.loss_burst_packets} if self.loss_burst_packets else {}),
+            # Only when set: configs without overrides keep a byte-identical canonical JSON.
+            **({"client_sysctls": dict(self.client_sysctls)} if self.client_sysctls else {}),
+            **({"server_sysctls": dict(self.server_sysctls)} if self.server_sysctls else {}),
         }
 
     def to_json(self) -> str:
@@ -783,6 +814,10 @@ class SweepExecutor:
         applied_mtu = ns.set_mtu(profile.mtu)
         if applied_mtu != profile.mtu:  # pragma: no cover - set_mtu raises rather than returning wrong
             raise SweepAborted(f"MTU_NOT_APPLIED {profile.label()}: veths carry {applied_mtu}, want {profile.mtu}")
+        # Namespace sysctl overrides (ablation / safety cells, DESIGN.md §13.39): re-applied and READ
+        # BACK at every block boundary, so each block proves its own setting; the read-back is what
+        # every trial of the block stores.  No command at all when the sweep sets none.
+        sysctls = self._apply_sysctl_overrides(ns, profile)
         with self._netem_factory(ns, profile) as netem:
             verifier = self._rtt_verifier_factory(ns)
             # Two ping-based checks with deliberately different failure policies.  The RTT check is
@@ -821,7 +856,7 @@ class SweepExecutor:
                 before = self._counters(netem)
                 outcome = self._run_one(runner, trial, index, netem.configured_rtt_ms)
                 after = self._counters(netem)
-                row = build_trial(run_id, trial, outcome, verdict, before, after)
+                row = build_trial(run_id, trial, outcome, verdict, before, after, sysctls=sysctls)
                 records = self._packet_records(outcome, trial)
                 self._store(row, records)
                 state.executed += 1
@@ -851,6 +886,20 @@ class SweepExecutor:
                         f"CAPTURE_FAILURES: {state.capture_failures}/{state.captured} captures unusable "
                         f"(> {self._capture_abort_fraction:.0%}; last profile {profile.label()})"
                     )
+
+    def _apply_sysctl_overrides(self, ns: NamespaceManager, profile: NetworkProfile) -> tuple[str | None, str | None]:
+        """Apply the configured client/server sysctl overrides; the read-backs as canonical JSON (or ``None``)."""
+        out: list[str | None] = []
+        for ns_name, settings in ((ns.client_ns, self._config.client_sysctls), (ns.server_ns, self._config.server_sysctls)):
+            if not settings:
+                out.append(None)
+                continue
+            try:
+                values = ns.apply_sysctl_overrides(ns_name, settings)
+            except PqbenchError as exc:
+                raise SweepAborted(f"SYSCTL_OVERRIDE_FAILED {profile.label()}: {exc}") from exc
+            out.append(json.dumps(values, sort_keys=True, separators=(",", ":")))
+        return out[0], out[1]
 
     def _loss_probe(self, verifier: RttVerifier, profile: NetworkProfile) -> tuple[RttMeasurement | None, str | None]:
         """``(measurement, None)``, ``(None, None)`` when no probe is due, or ``(None, reason)`` when it failed.
@@ -1113,8 +1162,14 @@ def build_trial(
     verdict: RttVerdict | None,
     netem_before: tuple[NetemCounters, NetemCounters] | None,
     netem_after: tuple[NetemCounters, NetemCounters] | None,
+    *,
+    sysctls: tuple[str | None, str | None] = (None, None),
 ) -> Trial:
-    """Pure mapping ``TrialOutcome`` → ``Trial`` row (one field per ``trials`` column)."""
+    """Pure mapping ``TrialOutcome`` → ``Trial`` row (one field per ``trials`` column).
+
+    ``sysctls`` is the block's (client, server) sysctl-override read-back as JSON text (``None``:
+    no override configured for that namespace).
+    """
     profile = config.profile
     client = outcome.client
     server = outcome.server
@@ -1212,6 +1267,26 @@ def build_trial(
         "server_rto_min_us": server.rto_min_us if server else None,
         "recovery_error": _first_recovery_error(client, server),
         "recovery_late_set": _recovery_late_set(client, server),
+        # The TLP-only floor's evidence (schema v5, DESIGN.md §13.39): the floor read back after each
+        # restore, why/when the late floor went back, and the kernel timer state at set and restore
+        # (tcpi_rto at restore is the decoupling signature).  NULL wherever no late floor ran.
+        "client_rto_min_restored_us": client.rto_min_restored_us if client else None,
+        "server_rto_min_restored_us": server.rto_min_restored_us if server else None,
+        "client_floor_restore_trigger": client.floor_restore_trigger if client else None,
+        "server_floor_restore_trigger": server.floor_restore_trigger if server else None,
+        "client_floor_window_ns": client.floor_window_ns if client else None,
+        "client_tcpi_rto_at_set_us": client.tcpi_rto_at_set_us if client else None,
+        "client_tcpi_rto_at_restore_us": client.tcpi_rto_at_restore_us if client else None,
+        "client_tcpi_rttvar_at_restore_us": client.tcpi_rttvar_at_restore_us if client else None,
+        "server_tcpi_rto_at_restore_us": server.tcpi_rto_at_restore_us if server else None,
+        "server_tcpi_unacked_at_restore": server.tcpi_unacked_at_restore if server else None,
+        "client_floor_before_restore_us": client.floor_before_restore_us if client else None,
+        "server_floor_before_restore_us": server.floor_before_restore_us if server else None,
+        "client_tcpi_backoff_at_restore": client.tcpi_backoff_at_restore if client else None,
+        "server_tcpi_rto_at_set_us": server.tcpi_rto_at_set_us if server else None,
+        "server_tcpi_backoff_at_restore": server.tcpi_backoff_at_restore if server else None,
+        "client_sysctls": sysctls[0],
+        "server_sysctls": sysctls[1],
         # tcpi_rto: the EFFECTIVE timeout at the end of the handshake -- the proof the arm changed
         # TCP's behaviour, not merely a socket option (~204000 us base vs ~12000 us rto_low).
         "client_tcpi_rto_us": (client.tcp_info or {}).get("rto_us") if client else None,

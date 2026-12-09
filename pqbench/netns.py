@@ -63,6 +63,7 @@ __all__ = [
     "RttVerificationError",
     "RttVerifier",
     "SERVER_MAC",
+    "SYSCTL_OVERRIDE_KEYS",
     "TCP_SYSCTL_KEYS",
 ]
 
@@ -110,6 +111,20 @@ TCP_SYSCTL_KEYS: Final[tuple[str, ...]] = (
 #: ``ethtool -k`` check in :func:`NamespaceManager.verify_offloads` passed throughout.  See
 #: docs/IMPLEMENTATION-NOTES.md "netem dropped 2-MSS super-packets".
 REQUIRED_TCP_SYSCTLS: Final[tuple[tuple[str, str], ...]] = (("net.ipv4.tcp_min_tso_segs", "1"),)
+
+#: Per-namespace TCP sysctls a sweep may OVERRIDE (``client_sysctls`` / ``server_sysctls``, DESIGN.md
+#: §13.39) for an ablation or safety cell -- e.g. ``net.ipv4.tcp_early_retrans=0`` disables the tail
+#: loss probe in the client namespace.  A closed list on purpose: every key here changes ONE
+#: loss-recovery mechanism the arms are about, and none can undo the one-segment-per-skb guard
+#: (:data:`REQUIRED_TCP_SYSCTLS`).
+SYSCTL_OVERRIDE_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "net.ipv4.tcp_early_retrans",
+        "net.ipv4.tcp_dsack",
+        "net.ipv4.tcp_sack",
+        "net.ipv4.tcp_recovery",
+    }
+)
 
 #: ``dev->gso_max_segs`` both veth ends are pinned to.  This is the hard clamp of
 #: ``tcp_tso_segs()`` (``min_t(u32, segs, sk->sk_gso_max_segs)``, with ``sk_gso_max_segs =
@@ -819,6 +834,33 @@ class NamespaceManager:
                 "offloads still enabled — frames may exceed the MTU and netem loss would drop whole flights: "
                 + "; ".join(problems)
             )
+
+    def apply_sysctl_overrides(self, ns: str, settings: Sequence[tuple[str, str]]) -> dict[str, str]:
+        """Write sweep-requested sysctl overrides into ``ns`` and return what the namespace READS BACK.
+
+        Called at the start of every profile block (idempotent), so each block re-proves its own
+        setting and the read-back is what every trial of the block stores (``trials.*_sysctls``).
+        Only :data:`SYSCTL_OVERRIDE_KEYS` are accepted; a value that does not read back as written is
+        a ``NetnsError`` -- an ablation cell that silently ran with the default would invert its
+        conclusion.  ``{}`` (and no command at all) for an empty ``settings``.
+        """
+        if not settings:
+            return {}
+        unknown = sorted(key for key, _ in settings if key not in SYSCTL_OVERRIDE_KEYS)
+        if unknown:
+            raise NetnsError(f"sysctl overrides not allowed: {unknown}; allowed: {sorted(SYSCTL_OVERRIDE_KEYS)}")
+        self._run(NetnsCommands.sysctl_write(ns, settings))
+        values: dict[str, str] = {}
+        problems: list[str] = []
+        for key, wanted in settings:
+            got = self._run(NetnsCommands.sysctl_read(ns, [key])).stdout.strip()
+            values[key] = got
+            if got != str(wanted):
+                problems.append(f"{ns}: {key} reads {got!r}, not {wanted!r}")
+        if problems:
+            raise NetnsError("sysctl override did not take: " + "; ".join(problems))
+        log.info("%s sysctl overrides: %s", ns, ", ".join(f"{k}={v}" for k, v in values.items()))
+        return values
 
     # -- per-trial / per-run helpers -----------------------------------------------
     def flush_tcp_metrics(self) -> None:

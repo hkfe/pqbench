@@ -18,7 +18,7 @@ use serde_json::Value;
 const BIN: &str = env!("CARGO_BIN_EXE_pqbench-core");
 const SNI: &str = "pqbench.local";
 /// Must track `result::SCHEMA_VERSION` (an integration test cannot import the bin crate).
-const SCHEMA_VERSION: u32 = 2;
+const SCHEMA_VERSION: u32 = 3;
 /// Linux `TCP_RTO_MIN` = HZ/5; also `net.ipv4.tcp_rto_min_us`'s default.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const DEFAULT_RTO_MIN_US: u32 = 200_000;
@@ -1228,4 +1228,98 @@ fn rsa2048_chain_handshakes() {
         u(&client["server_flight_bytes"]) > u(&ecdsa["server_flight_bytes"]) + 800,
         "{client}"
     );
+}
+
+/// DESIGN.md §13.39: the TLP-only floor arms. Over loopback (no loss) both handshake like `base`;
+/// the client installs the floor after connect() and restores it on the first server bytes, the
+/// server does so only on `tlp_floor_cs`, holding it until the client's Finished is read. Every
+/// value is read back into the JSON. The floor exists on Linux only (DESIGN §13.32); elsewhere the
+/// arm must fail loudly as a configuration error, exactly like `rto_low`.
+#[test]
+fn tlp_floor_arms_handshake_over_loopback() {
+    let dir = scratch("tlpfloor");
+    let manifest = gen_certs(&dir);
+    let cert_dir = dir.join(
+        manifest["profiles"]["ecdsa_p256"]["depths"]["1"]["dir"]
+            .as_str()
+            .unwrap(),
+    );
+    let (base, base_srv) = handshake_json("hybrid", &cert_dir, &[]);
+    assert!(base["tlp_floor"].is_null() && base_srv["tlp_floor"].is_null());
+    for arm in ["tlp_floor_c", "tlp_floor_cs"] {
+        let server = spawn_server_with("hybrid", &cert_dir, 10_000, &["--recovery-arm", arm]);
+        let connect = format!("127.0.0.1:{}", server.port);
+        let ca = cert_dir.join("ca.pem");
+        let args = vec![
+            "client",
+            "--connect",
+            &connect,
+            "--kex",
+            "hybrid",
+            "--ca",
+            ca.to_str().unwrap(),
+            "--sni",
+            SNI,
+            "--timeout-ms",
+            "10000",
+            "--recovery-arm",
+            arm,
+        ];
+        let (rc, client, stderr) = run_json(&args);
+        if !cfg!(target_os = "linux") {
+            assert_eq!(
+                rc, 2,
+                "{arm}: off Linux the floor must fail as config: {client}"
+            );
+            assert_eq!(client["error"]["kind"], "config", "{client}");
+            drop(finish_server(server));
+            continue;
+        }
+        assert_eq!(rc, 0, "{arm}: {client} {stderr}");
+        let (src, srv) = finish_server(server);
+        assert_eq!(src, 0, "{arm}: server {srv}");
+        assert_eq!(client["recovery"]["arm"], arm);
+        assert_eq!(srv["recovery"]["arm"], arm);
+        // the client: floor read back low at set, back at the default at restore, before any
+        // write after the ClientHello flight
+        let r = &client["recovery"];
+        assert_eq!(u(&r["applied_us"]), 8_000, "{r}");
+        assert_eq!(u(&r["restored_us"]), u(&r["default_us"]), "{r}");
+        assert_eq!(r["late_set"], false, "late by design, not a fallback: {r}");
+        let f = &client["tlp_floor"];
+        assert_eq!(u(&f["floor_before_restore_us"]), 8_000, "{f}");
+        assert_eq!(f["restore_trigger"], "first_server_bytes", "{f}");
+        assert!(
+            u(&f["restore_ns"]) >= u(&client["timestamps"]["first_write_ns"]),
+            "{f}"
+        );
+        // decoupling: the RTO the SYN exchange seeded is untouched (~200 ms + RTT, not ~8 ms)
+        assert!(u(&f["at_restore"]["rto_us"]) >= 200_000, "{f}");
+        assert!(u(&f["at_set"]["rto_us"]) >= 200_000, "{f}");
+        // the server: untouched on tlp_floor_c, its own late floor on tlp_floor_cs
+        if arm == "tlp_floor_c" {
+            assert!(srv["tlp_floor"].is_null(), "{srv}");
+            assert!(srv["recovery"]["requested_us"].is_null(), "{srv}");
+            assert!(srv["recovery"]["restored_us"].is_null(), "{srv}");
+        } else {
+            let sf = &srv["tlp_floor"];
+            assert_eq!(u(&srv["recovery"]["applied_us"]), 8_000, "{srv}");
+            assert_eq!(
+                u(&srv["recovery"]["restored_us"]),
+                u(&srv["recovery"]["default_us"])
+            );
+            assert_eq!(sf["restore_trigger"], "client_flight", "{sf}");
+            assert_eq!(
+                u(&sf["at_restore"]["unacked"]),
+                0,
+                "flight fully ACKed: {sf}"
+            );
+        }
+        // same bytes as base: the arm changes no TLS byte
+        assert_eq!(
+            client["bytes_client_to_server"],
+            base["bytes_client_to_server"]
+        );
+        assert_eq!(client["client_hello_bytes"], base["client_hello_bytes"]);
+    }
 }

@@ -1,0 +1,40 @@
+# sweep-tlpfloor-safety-jitter.yaml — PRE-REGISTERED SAFETY CELL (2) of sweep-tlpfloor.yaml
+# (DESIGN §13.39; Spec 2 of docs/swarm/WAVE1-IDEATION.md).
+#
+# DO NOT RUN THIS BY HAND. The orchestrator schedules sweeps.
+#
+# WHAT IT TESTS: delay jitter at 0 % loss. netem 20 ms RTT with jitter_ms 20, i.e. +-10 ms uniform on
+# EACH direction (pqbench's jitter_ms is RTT-level; per direction = jitter_ms / 2), with the 1 gbit
+# reorder guard so jitter never reorders. With no loss, every retransmission is spurious.
+# PREDICTION: spurious retransmissions / D-SACKs, if any, rank rto_low >= tlp_floor_c >= base.
+#   rto_low carries the low floor for the whole handshake: its RTO is ~m + max(2m, 8 ms) (~60 ms at
+#   20 ms, RESULTS-ARMS §1.4) and every single-packet probe is armed at 2*SRTT + 8 ms. tlp_floor_c
+#   has the base RTO throughout and the 2*SRTT + 8 ms probe only while the ClientHello is in flight,
+#   so a spurious event needs the hello's ACK delayed past ~2*SRTT + 8 ms in that one window. This is
+#   the safety contrast the existing grid cannot reveal.
+# FAILURE: tlp_floor_c spurious retransmissions (client_tcpi_total_retrans > 0) or D-SACKs above base
+#   (one-sided exact test). Reported for every arm.
+# SIZE: 1 profile x 1 kex x 4 arms x 110 repetitions (10 warm-up) = 440 trials, 400 measured.
+# DURATION: dry-run (Mac, uncalibrated): 440 trials, ~3.4 min (2.9-5.0 min).
+# A NEW DATABASE IS REQUIRED (schema v5). Not comparable with data/*.db.
+recovery_arms: [base, rto_low, tlp_floor_c, tlp_floor_cs]
+rto_min_us: 8000
+mtu: 1500
+latencies_ms: [20]
+jitter_ms: [20]
+losses_pct: [0]
+loss_burst_packets: 0
+bandwidth_mbit: null
+kex_configs: [hybrid]
+cert_profiles: [rsa2048]
+chain_depths: [2]
+client_hello_extra_bytes: 307
+client_fallback_x25519: true
+repetitions: 110
+warmup: 10
+pcap: true
+capture_packets: false
+rtt_tolerance: {abs_ms: 15.0, rel: 0.10}
+trial_timeout_s: 20
+loss_probe: true
+notes: "tlpfloor safety: 20 ms +-10 ms per direction jitter, 0 % loss, 4 arms; hybrid; not comparable with data/*.db"

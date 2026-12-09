@@ -1,0 +1,37 @@
+# sweep-tlpfloor-safety-nodsack.yaml — PRE-REGISTERED SAFETY CELL (3) of sweep-tlpfloor.yaml
+# (DESIGN §13.39; Spec 2 of docs/swarm/WAVE1-IDEATION.md).
+#
+# DO NOT RUN THIS BY HAND. The orchestrator schedules sweeps.
+#
+# WHAT IT TESTS: a peer that does not send D-SACK (net.ipv4.tcp_dsack=0 in the SERVER namespace,
+# applied and read back every block, stored in trials.server_sysctls). Without D-SACK the client cannot
+# undo a spurious probe, which then counts as a real loss (CWR / cwnd reduction).
+# REPORTED (descriptive, no pass/fail threshold pre-registered beyond the main file's safety rule):
+#   client_tcpi_snd_cwnd at handshake end and client_tcpi_total_retrans per arm; handshake medians.
+#   tcpi_snd_ssthresh is NOT recorded by this harness (named in the spec; a gap).
+# SIZE: 1 profile x 1 kex x 4 arms x 110 repetitions (10 warm-up) = 440 trials, 400 measured.
+# DURATION: dry-run (Mac, uncalibrated): 440 trials, ~4.2 min (3.6-6.3 min).
+# A NEW DATABASE IS REQUIRED (schema v5). Not comparable with data/*.db.
+recovery_arms: [base, rto_low, tlp_floor_c, tlp_floor_cs]
+rto_min_us: 8000
+server_sysctls:
+  net.ipv4.tcp_dsack: 0
+mtu: 1500
+latencies_ms: [20]
+jitter_ms: [0]
+losses_pct: [2]
+loss_burst_packets: 2
+bandwidth_mbit: null
+kex_configs: [hybrid]
+cert_profiles: [rsa2048]
+chain_depths: [2]
+client_hello_extra_bytes: 307
+client_fallback_x25519: true
+repetitions: 110
+warmup: 10
+pcap: true
+capture_packets: false
+rtt_tolerance: {abs_ms: 15.0, rel: 0.10}
+trial_timeout_s: 20
+loss_probe: true
+notes: "tlpfloor safety: server tcp_dsack=0, 2 % GE, 4 arms; hybrid; not comparable with data/*.db"

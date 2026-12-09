@@ -36,7 +36,8 @@
 use std::os::fd::RawFd;
 
 /// `TCP_RTO_MIN_US` — get/set the per-socket minimum retransmission timeout, in
-/// MICROSECONDS. Added to Linux in 6.11 (`tcp: add TCP_RTO_MIN_US socket option`).
+/// MICROSECONDS. Added to Linux in 6.15 (upstream f38805c5d26f, `tcp: support TCP_RTO_MIN_US for
+/// set/getsockopt use`; absent from the v6.14 uapi header, present in v6.15's).
 ///
 /// `libc` 0.2.189 (the version pinned in `Cargo.lock`) does **not** export it, so the value
 /// is spelled out here. Read from this machine's kernel uapi header:
@@ -113,15 +114,53 @@ pub enum RecoveryArm {
     /// Intervention: lower `TCP_RTO_MIN_US` for the handshake, then put the default back.
     #[value(name = "rto_low")]
     RtoLow,
+    /// Intervention (DESIGN.md §13.39, the "TLP-only floor"): the CLIENT lowers `TCP_RTO_MIN_US`
+    /// AFTER `connect()` returns -- so the RTO estimator has already seeded its variance term from
+    /// the SYN sample under the kernel default -- and puts the default back on the first read that
+    /// returns server bytes. Linux's tail loss probe reads the floor LIVE
+    /// (`tcp_schedule_loss_probe`), so only the probe timer moves; the server is left as on
+    /// [`RecoveryArm::Base`]. See [`crate::tlp_floor`].
+    #[value(name = "tlp_floor_c")]
+    TlpFloorC,
+    /// [`RecoveryArm::TlpFloorC`] plus the same late floor on the SERVER's accepted socket, held
+    /// until the client's next flight (its Finished, which cumulatively acknowledges the whole
+    /// server flight) is read, then restored.
+    #[value(name = "tlp_floor_cs")]
+    #[serde(rename = "tlp_floor_cs")]
+    TlpFloorCS,
 }
 
 impl RecoveryArm {
-    /// The arm name as it appears in JSON, the CLI and the database: `base` | `rto_low`.
+    /// The arm name as it appears in JSON, the CLI and the database:
+    /// `base` | `rto_low` | `tlp_floor_c` | `tlp_floor_cs`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Base => "base",
             Self::RtoLow => "rto_low",
+            Self::TlpFloorC => "tlp_floor_c",
+            Self::TlpFloorCS => "tlp_floor_cs",
         }
+    }
+
+    /// Whether this arm installs the lowered `TCP_RTO_MIN_US` floor BEFORE the SYN (`rto_low`).
+    /// Every pre-SYN RTO code path in this module and in the handshakers branches on THIS, so an
+    /// arm that does not (`base`, and the late-floor `tlp_floor_*` arms) connects with the
+    /// control's socket code byte for byte.
+    pub fn lowers_rto_floor(self) -> bool {
+        matches!(self, Self::RtoLow)
+    }
+
+    /// Whether the CLIENT installs the late, ClientHello-scoped floor ([`crate::tlp_floor`]):
+    /// set after `connect()` returns, restored on the first read of server bytes. Disjoint from
+    /// [`RecoveryArm::lowers_rto_floor`], so these arms connect exactly like `base`.
+    pub fn late_floor_client(self) -> bool {
+        matches!(self, Self::TlpFloorC | Self::TlpFloorCS)
+    }
+
+    /// Whether the SERVER installs the late floor on its accepted socket ([`crate::tlp_floor`]),
+    /// restored when the client's next flight is read.
+    pub fn late_floor_server(self) -> bool {
+        matches!(self, Self::TlpFloorCS)
     }
 }
 
@@ -130,7 +169,8 @@ impl RecoveryArm {
 pub struct RecoveryInfo {
     /// The arm this trial ran.
     pub arm: RecoveryArm,
-    /// The floor the CLI asked for; `None` on [`RecoveryArm::Base`], which asks for nothing.
+    /// The floor the CLI asked for; `None` on an arm that does not lower the floor
+    /// ([`RecoveryArm::lowers_rto_floor`]), which asks for nothing.
     pub requested_us: Option<u32>,
     /// `getsockopt(TCP_RTO_MIN_US)` BEFORE anything was written: the kernel default (200 000 on
     /// a stock Linux, i.e. `TCP_RTO_MIN = HZ/5`).
@@ -158,8 +198,13 @@ impl RecoveryInfo {
     }
 
     /// True when the arm asked for a floor and the kernel did not give it one.
+    ///
+    /// "Asked" is [`RecoveryArm::lowers_rto_floor`] OR a `requested_us` on this socket: the late
+    /// floor of the `tlp_floor_*` arms ([`apply_late`]) is installed by one peer only on
+    /// `tlp_floor_c`, so the arm alone does not say whether THIS process asked for anything.
     pub fn failed(&self) -> bool {
-        self.arm != RecoveryArm::Base && (self.error.is_some() || self.applied_us.is_none())
+        (self.arm.lowers_rto_floor() || self.requested_us.is_some())
+            && (self.error.is_some() || self.applied_us.is_none())
     }
 }
 
@@ -197,7 +242,7 @@ pub fn set_rto_min_us(fd: RawFd, us: u32) -> std::io::Result<()> {
     if !RTO_MIN_US_SUPPORTED {
         return Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "TCP_RTO_MIN_US is a Linux-only socket option (6.11+); the rto_low arm cannot run on \
+            "TCP_RTO_MIN_US is a Linux-only socket option (6.15+); the rto_low arm cannot run on \
              this platform",
         ));
     }
@@ -230,7 +275,7 @@ pub fn apply(fd: RawFd, arm: RecoveryArm, requested_us: u32) -> RecoveryInfo {
         default_us: read_rto_min_us(fd),
         ..RecoveryInfo::default()
     };
-    if arm == RecoveryArm::Base {
+    if !arm.lowers_rto_floor() {
         info.applied_us = info.default_us;
         return info;
     }
@@ -289,8 +334,9 @@ pub fn confirm(fd: RawFd, info: &mut RecoveryInfo) {
 /// Create a socket with the `rto_low` floor ALREADY installed and connect it, so the SYN/SYN-ACK
 /// RTT sample is taken under the low floor (see the module docs).
 ///
-/// Only [`RecoveryArm::RtoLow`] uses this; [`RecoveryArm::Base`] keeps `TcpStream::connect_timeout`
-/// untouched, so the control path is byte-for-byte the code that ran before the arms existed.
+/// Only [`RecoveryArm::RtoLow`] uses this; [`RecoveryArm::Base`] (and the late-floor `tlp_floor_*`
+/// arms) keep `TcpStream::connect_timeout` untouched, so the control path is byte-for-byte the code
+/// that ran before the arms existed.
 /// A `setsockopt` failure comes back in the [`RecoveryInfo`] (so the caller fails the trial with a
 /// configuration error), never as an `Err` — `Err` is reserved for real socket and connect failures.
 /// The returned stream is blocking, exactly like `connect_timeout`'s.
@@ -489,11 +535,55 @@ fn set_nonblocking(fd: RawFd, on: bool) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The late, ClientHello-scoped floor of the `tlp_floor_*` arms ([`crate::tlp_floor`], DESIGN.md
+/// §13.39): read the default, lower `TCP_RTO_MIN_US` on an ALREADY-CONNECTED socket, read it back.
+///
+/// Unlike [`apply`] on `rto_low` this runs AFTER the SYN exchange on purpose: Linux seeded the RTT
+/// variance term from the SYN sample under the kernel default (`tcp_rtt_estimator`), so the RTO
+/// stays near its base value, while the tail loss probe -- which adds `tcp_rto_min_us(sk)` live
+/// each time it is scheduled with one packet out (`tcp_schedule_loss_probe`) -- sees the low floor.
+/// `late_set` stays `false`: it flags an UNINTENDED late install of the `rto_low` floor, and here
+/// the late install is the design.
+///
+/// There is no fallback value: a floor the kernel refuses (`EINVAL` below two jiffies or above
+/// `net.ipv4.tcp_rto_min_us`, `ENOPROTOOPT` on a kernel without the option, any non-Linux
+/// platform) comes back in `error`, which the handshakers turn into a hard `config` failure
+/// (exit 2), exactly as for `rto_low` -- a trial never runs with a floor other than the one asked
+/// for (modulo the kernel's jiffy rounding, which the read-back records).
+pub fn apply_late(fd: RawFd, arm: RecoveryArm, requested_us: u32) -> RecoveryInfo {
+    let mut info = RecoveryInfo {
+        arm,
+        default_us: read_rto_min_us(fd),
+        requested_us: Some(requested_us),
+        ..RecoveryInfo::default()
+    };
+    match set_rto_min_us(fd, requested_us) {
+        Ok(()) => {
+            info.applied_us = read_rto_min_us(fd);
+            if info.applied_us.is_none() {
+                info.error = Some("getsockopt TCP_RTO_MIN_US failed after the set".to_string());
+            }
+        }
+        Err(e) => {
+            info.error = Some(format!("setsockopt TCP_RTO_MIN_US={requested_us}: {e}"));
+        }
+    }
+    info
+}
+
 /// Put the floor `apply` found back, so nothing downstream of the handshake (the close, and
 /// any future use of this socket) runs with the intervention still installed. A no-op on
-/// [`RecoveryArm::Base`], which never changed anything.
+/// an arm that does not lower the floor, which never changed anything.
+///
+/// Also restores the late floor of the `tlp_floor_*` arms (any record with a `requested_us`), and
+/// is idempotent: a record whose floor was already put back (`restored_us` set, e.g. by
+/// [`crate::tlp_floor::FloorStream`] on the first server bytes) is left alone, so the handshake-end
+/// call is a no-op there.
 pub fn restore(fd: RawFd, info: &mut RecoveryInfo) {
-    if info.arm == RecoveryArm::Base {
+    if !info.arm.lowers_rto_floor() && info.requested_us.is_none() {
+        return;
+    }
+    if info.restored_us.is_some() {
         return;
     }
     let Some(default_us) = info.default_us else {
@@ -794,7 +884,19 @@ mod tests {
         assert_eq!(RecoveryArm::default(), RecoveryArm::Base);
         assert_eq!(RecoveryArm::Base.as_str(), "base");
         assert_eq!(RecoveryArm::RtoLow.as_str(), "rto_low");
-        for arm in [RecoveryArm::Base, RecoveryArm::RtoLow] {
+        assert_eq!(RecoveryArm::TlpFloorC.as_str(), "tlp_floor_c");
+        assert_eq!(RecoveryArm::TlpFloorCS.as_str(), "tlp_floor_cs");
+        // only `rto_low` lowers the floor before the SYN; the late arms connect like the control
+        assert!(!RecoveryArm::Base.lowers_rto_floor());
+        assert!(RecoveryArm::RtoLow.lowers_rto_floor());
+        assert!(!RecoveryArm::TlpFloorC.lowers_rto_floor());
+        assert!(!RecoveryArm::TlpFloorCS.lowers_rto_floor());
+        for arm in [
+            RecoveryArm::Base,
+            RecoveryArm::RtoLow,
+            RecoveryArm::TlpFloorC,
+            RecoveryArm::TlpFloorCS,
+        ] {
             let json = serde_json::to_string(&arm).unwrap();
             assert_eq!(json, format!("\"{}\"", arm.as_str()));
             assert_eq!(

@@ -165,7 +165,7 @@ _FINAL_STATUSES: Final[frozenset[str]] = frozenset({"finished", "aborted"})
 """The statuses :meth:`ResultRepository.finish_run` may set; only :meth:`ResultRepository.reopen_run`
 returns a run to ``running`` (otherwise a row could carry ``finished_at`` while still ``running``)."""
 
-SCHEMA_VERSION: Final[int] = 4
+SCHEMA_VERSION: Final[int] = 5
 """Stamped into ``PRAGMA user_version`` by :meth:`ResultRepository.init_schema`.
 
 History: 1 = initial schema; 2 = ``profile_verifications.rtt_quantum_ms`` (the print resolution of
@@ -184,6 +184,13 @@ nullable columns APPENDED to ``trials``, so -- unlike v3 -- this bump has a migr
 (:data:`MIGRATIONS`): ``ALTER TABLE trials ADD COLUMN`` for each, run only by an explicit
 :meth:`ResultRepository.migrate`.  Migrated rows carry NULL in the new columns (their pcaps were
 analysed before the attribution existed); a v3 file opens read-only-compatible without migrating.
+5 = the TLP-only floor (DESIGN §13.39): the ``trials.recovery_arm`` CHECK admits ``tlp_floor_c`` and
+``tlp_floor_cs``, and the :data:`V5_TRIAL_COLUMNS` (APPENDED after the v4 ones) record the late
+floor's read-backs, the kernel timer state at set and restore, and the per-namespace sysctl overrides
+of the block.  SQLite cannot alter a CHECK constraint, so the v4 -> v5 step REBUILDS ``trials`` from
+its live definition (every row copied with its ``trial_id``; ``packets`` keeps pointing at the same
+ids) in the same single transaction as every other step.  A v3 or v4 file opens read-only-compatible
+without migrating.
 
 The column comparison in :meth:`ResultRepository.check_schema` is the primary compatibility
 guard: databases created before this stamp existed carry ``user_version`` 0, which is
@@ -191,6 +198,23 @@ indistinguishable from a current, never-stamped one. Any other value that differ
 :data:`SCHEMA_VERSION` is refused, naming both versions, so a file written by a newer pqbench
 (or, once this number is bumped, by an older one) never reaches the generated INSERT/SELECT.
 """
+
+_V5_TRIAL_DECLS: Final[tuple[tuple[str, str], ...]] = (
+    ("client_rto_min_restored_us", "INTEGER"), ("server_rto_min_restored_us", "INTEGER"),
+    ("client_floor_restore_trigger", "TEXT"), ("server_floor_restore_trigger", "TEXT"),
+    ("client_floor_window_ns", "INTEGER"),
+    ("client_tcpi_rto_at_set_us", "INTEGER"), ("client_tcpi_rto_at_restore_us", "INTEGER"),
+    ("client_tcpi_rttvar_at_restore_us", "INTEGER"),
+    ("server_tcpi_rto_at_restore_us", "INTEGER"), ("server_tcpi_unacked_at_restore", "INTEGER"),
+    ("client_floor_before_restore_us", "INTEGER"), ("server_floor_before_restore_us", "INTEGER"),
+    ("client_tcpi_backoff_at_restore", "INTEGER"), ("server_tcpi_rto_at_set_us", "INTEGER"),
+    ("server_tcpi_backoff_at_restore", "INTEGER"),
+    ("client_sysctls", "TEXT"), ("server_sysctls", "TEXT"),
+)
+"""The schema-v5 ``trials`` columns exactly as ``schema.sql`` declares them, in table order."""
+
+V5_TRIAL_COLUMNS: Final[tuple[str, ...]] = tuple(name for name, _ in _V5_TRIAL_DECLS)
+"""The ``trials`` columns schema v5 (the TLP-only floor) added, in table order.  A v4 database lacks exactly these."""
 
 METRIC_COLUMNS: Final[frozenset[str]] = frozenset({
     # condition / configuration (numeric)
@@ -226,6 +250,12 @@ METRIC_COLUMNS: Final[frozenset[str]] = frozenset({
     "ch_segments", "ch_lost_count", "ch_head_lost", "ch_tail_lost", "ch_recovery_delay_us",
     "sf_segments", "sf_lost_count", "sf_head_lost", "sf_tail_lost", "sf_recovery_delay_us",
     "syn_retransmits", "synack_retransmits", "syn_phase_loss", "syn_rtt_us",
+    # TLP-only floor (schema v5): the late floor's read-backs and the kernel timer state
+    "client_rto_min_restored_us", "server_rto_min_restored_us", "client_floor_window_ns",
+    "client_tcpi_rto_at_set_us", "client_tcpi_rto_at_restore_us", "client_tcpi_rttvar_at_restore_us",
+    "server_tcpi_rto_at_restore_us", "server_tcpi_unacked_at_restore",
+    "client_floor_before_restore_us", "server_floor_before_restore_us",
+    "client_tcpi_backoff_at_restore", "server_tcpi_rto_at_set_us", "server_tcpi_backoff_at_restore",
     # bookkeeping
     "server_port", "client_port", "wall_clock_ns", "client_exit_code", "server_exit_code",
 })
@@ -259,7 +289,17 @@ class Migration(NamedTuple):
     added_columns: Mapping[str, frozenset[str]]
     """Table -> columns the step adds (what a database at ``from_version`` legitimately lacks)."""
     statements: tuple[str, ...]
+    check_rewrite: tuple[str, str] | None = None
+    """``(old, new)`` CHECK text for ``trials``, applied AFTER ``statements``.  SQLite cannot alter a
+    CHECK in place, so :meth:`ResultRepository.migrate` rebuilds the table from its LIVE definition
+    (``sqlite_master``, i.e. whatever earlier steps left) with exactly this text substituted, copies
+    every row with its ``trial_id``, and requires a clean ``PRAGMA foreign_key_check`` before stamping.
+    Working from the live definition (not ``schema.sql``) keeps the step valid when later versions add
+    columns of their own."""
 
+
+_RECOVERY_ARM_CHECK_V3: Final[str] = "CHECK (recovery_arm IN ('base','rto_low'))"
+_RECOVERY_ARM_CHECK_V5: Final[str] = "CHECK (recovery_arm IN ('base','rto_low','tlp_floor_c','tlp_floor_cs'))"
 
 MIGRATIONS: Final[Mapping[int, Migration]] = MappingProxyType({
     3: Migration(
@@ -267,9 +307,27 @@ MIGRATIONS: Final[Mapping[int, Migration]] = MappingProxyType({
         added_columns=MappingProxyType({"trials": frozenset(name for name, _ in _V4_TRIAL_COLUMNS)}),
         statements=tuple(f"ALTER TABLE trials ADD COLUMN {name} {decl}" for name, decl in _V4_TRIAL_COLUMNS),
     ),
+    4: Migration(
+        from_version=4,
+        added_columns=MappingProxyType({"trials": frozenset(V5_TRIAL_COLUMNS)}),
+        statements=tuple(f"ALTER TABLE trials ADD COLUMN {name} {decl}" for name, decl in _V5_TRIAL_DECLS),
+        check_rewrite=(_RECOVERY_ARM_CHECK_V3, _RECOVERY_ARM_CHECK_V5),
+    ),
 })
 """Registered schema migrations keyed by the version they upgrade FROM.  Only additive, nullable
-columns qualify; v1 -> v2 -> v3 changed a UNIQUE key and have none (regenerate those databases)."""
+columns (plus, v4 -> v5, a WIDENED CHECK) qualify; v1 -> v2 -> v3 changed a UNIQUE key and have none
+(regenerate those databases)."""
+
+
+def _chain_added_columns(chain: Sequence[Migration] | None) -> dict[str, frozenset[str]] | None:
+    """Table -> every column the steps of ``chain`` add together (``None`` for no chain)."""
+    if chain is None:
+        return None
+    added: dict[str, set[str]] = {}
+    for step in chain:
+        for table, columns in step.added_columns.items():
+            added.setdefault(table, set()).update(columns)
+    return {table: frozenset(columns) for table, columns in added.items()}
 
 
 def _migration_chain(version: int) -> list[Migration] | None:
@@ -366,6 +424,8 @@ class ResultRepository:
         self._snapshot_depth = 0
         self._absent: dict[str, frozenset[str]] = {}
         """Model columns an older, migratable database lacks (set by :meth:`check_schema`)."""
+        self._absent_from_version: int | None = None
+        """The schema version that older layout corresponds to (inferred when ``user_version`` is 0)."""
 
     @classmethod
     def open_read_only(cls, path: Path | str, *, timeout_s: float = 2.0,
@@ -498,18 +558,66 @@ class ResultRepository:
         if not self._absent:
             return []
         version = self.schema_version()
-        chain = _migration_chain(version if version else min(MIGRATIONS))
+        from_version = self._absent_from_version if self._absent_from_version is not None else version
+        chain = _migration_chain(from_version)
         if chain is None:  # pragma: no cover - check_schema only admits a migratable file
-            raise StorageError(f"database {self._path}: no migration from schema version {version}")
-        with self._transaction("migrate") as tx:
-            tx.execute("BEGIN IMMEDIATE")
-            for step in chain:
-                for statement in step.statements:
-                    tx.execute(statement)
-            tx.execute(f"PRAGMA user_version = {SCHEMA_VERSION:d}")
+            raise StorageError(f"database {self._path}: no migration from schema version {from_version}")
+        rebuilds = any(step.check_rewrite is not None for step in chain)
+        if rebuilds:
+            # a table rebuild DROPs trials while packets still reference it: foreign-key enforcement
+            # must be off (it cannot change inside a transaction), and foreign_key_check proves the
+            # rebuilt table still satisfies every reference before anything is committed
+            conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            with self._transaction("migrate") as tx:
+                tx.execute("BEGIN IMMEDIATE")
+                for step in chain:
+                    for statement in step.statements:
+                        tx.execute(statement)
+                    if step.check_rewrite is not None:
+                        self._rebuild_trials(tx, *step.check_rewrite)
+                if rebuilds:
+                    broken = tx.execute("PRAGMA foreign_key_check").fetchall()
+                    if broken:
+                        raise StorageError(f"migrate: foreign key check failed after the rebuild ({len(broken)} rows)")
+                tx.execute(f"PRAGMA user_version = {SCHEMA_VERSION:d}")
+        finally:
+            if rebuilds:
+                conn.execute("PRAGMA foreign_keys = ON")
+        _LOG.info("migrated %s from schema v%d to v%d", self._path, from_version, SCHEMA_VERSION)
         self._absent = {}
+        self._absent_from_version = None
         self.check_schema()
         return [step.from_version + 1 for step in chain]
+
+    def _rebuild_trials(self, tx: sqlite3.Connection, old_check: str, new_check: str) -> None:
+        """Rebuild ``trials`` from its LIVE definition with ``old_check`` replaced by ``new_check``.
+
+        Every row is copied with its ``trial_id`` (so ``packets`` keeps pointing at the same ids), the
+        old table is dropped, the new one renamed into place, and every index the old table carried
+        is recreated from its own stored definition.  Runs inside :meth:`migrate`'s transaction.
+        """
+        row = tx.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'trials'").fetchone()
+        ddl = str(row[0]) if row is not None else ""
+        if ddl.count(old_check) != 1:
+            raise StorageError(
+                f"migrate: database {self._path}: trials does not carry the expected constraint {old_check!r} "
+                "exactly once; refusing to rebuild it"
+            )
+        head = ddl.index("(")
+        new_ddl = "CREATE TABLE trials_rebuild " + ddl[head:].replace(old_check, new_check)
+        indexes = [
+            str(r[0]) for r in tx.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'trials' AND sql IS NOT NULL"
+            ).fetchall()
+        ]
+        columns = ", ".join(str(r[1]) for r in tx.execute("PRAGMA table_info(trials)").fetchall())
+        tx.execute(new_ddl)
+        tx.execute(f"INSERT INTO trials_rebuild ({columns}) SELECT {columns} FROM trials")
+        tx.execute("DROP TABLE trials")
+        tx.execute("ALTER TABLE trials_rebuild RENAME TO trials")
+        for index in indexes:
+            tx.execute(index)
 
     def _require_current(self, what: str) -> None:
         """``StorageError`` when the database is an older schema that must be migrated before any write."""
@@ -697,25 +805,35 @@ class ResultRepository:
                 f"database {self._path} has schema version {version}, this pqbench expects {SCHEMA_VERSION}; "
                 "there is no automatic migration, use a fresh database file"
             )
-        if version == 0:  # never stamped: it may still be laid out like a migratable older version
-            chain = _migration_chain(min(MIGRATIONS)) if MIGRATIONS else None
-        tolerated: dict[str, set[str]] = {}
-        for step in chain or ():
-            for table, columns in step.added_columns.items():
-                tolerated.setdefault(table, set()).update(columns)
         existing = set(self.table_names())
-        problems: list[str] = []
-        absent: dict[str, frozenset[str]] = {}
+        missing_by_table: dict[str, frozenset[str]] = {}
         for table, expected in _TABLE_COLUMNS.items():
             if table not in existing:
                 continue
             present = set(self.table_columns(table))
-            missing = [column for column in expected if column not in present]
-            if missing and set(missing) == tolerated.get(table):
-                absent[table] = frozenset(missing)  # an older, migratable layout: readable, not writable
-            elif missing:
-                problems.append(f"table {table!r} is missing columns {', '.join(missing)}")
-        self._absent = absent
+            missing = frozenset(column for column in expected if column not in present)
+            if missing:
+                missing_by_table[table] = missing
+        # never stamped: it may still be laid out like ANY migratable older version -- the one whose
+        # chain adds exactly the missing columns
+        starts = [version] if version else sorted(MIGRATIONS)
+        from_version: int | None = None
+        for start in starts:
+            if start == SCHEMA_VERSION:
+                break
+            if missing_by_table == _chain_added_columns(_migration_chain(start)):
+                from_version = start
+                break
+        if missing_by_table and from_version is not None:
+            self._absent = missing_by_table  # an older, migratable layout: readable, not writable
+            self._absent_from_version = from_version
+            return
+        self._absent = {}
+        self._absent_from_version = None
+        problems = [
+            f"table {table!r} is missing columns {', '.join(c for c in _TABLE_COLUMNS[table] if c in missing)}"
+            for table, missing in missing_by_table.items()
+        ]
         if problems:
             raise StorageError(
                 f"database {self._path} has an incompatible schema ({'; '.join(problems)}); "
@@ -1183,14 +1301,15 @@ class ResultRepository:
 
         Every schema-v4 attribution column is returned (``*_lost_segments`` as its JSON text,
         ``*_head_lost`` / ``*_tail_lost`` / ``syn_phase_loss`` as ``bool``).  A database that has not
-        been migrated to v4 has no attribution at all and returns ``[]`` rather than a row of NULLs;
+        been migrated to v4 has no attribution at all and returns ``[]`` rather than a row of NULLs (a v4
+        file not yet migrated to v5 has it, and returns its rows);
         a migrated one returns a row per trial, whose attribution is all ``None`` for trials recorded
         before the migration (or without a capture).  Callers telling "no data" from "not migrated"
         should check :attr:`needs_migration`.
         """
-        if self.needs_migration:
-            return []
         columns = [name for name, _ in _V4_TRIAL_COLUMNS]
+        if self.needs_migration and not self._absent.get("trials", frozenset()).isdisjoint(columns):
+            return []  # older than v4: no attribution at all (a v4 file lacking only v5 columns has it)
         sql = (
             "SELECT trial_id, profile_id, latency_ms, loss_pct, mtu, kex_group, cert_profile, recovery_arm, "
             "tcp_connect_ns, handshake_ns, " + ", ".join(columns) +
@@ -1246,6 +1365,7 @@ __all__ = [
     "METRIC_COLUMNS",
     "RUN_STATUSES",
     "SCHEMA_VERSION",
+    "V5_TRIAL_COLUMNS",
     "ArmMetricRow",
     "BoundaryMetricRow",
     "Condition",
