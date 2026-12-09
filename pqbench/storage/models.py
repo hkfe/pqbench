@@ -358,6 +358,8 @@ class Trial:
     guard_error: str | None = None
     pre_reply_ccs_records: int | None = None
     pre_reply_ccs_frames: int | None = None
+    hello_head_ns: int | None = None
+    hello_tail_ns: int | None = None
 
     def __post_init__(self) -> None:
         _coerce_fields(self, bool_fields=self._BOOL_FIELDS, json_fields=self._JSON_FIELDS,

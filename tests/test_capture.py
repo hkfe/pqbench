@@ -76,7 +76,7 @@ TRIALS_CAPTURE_COLUMNS = {
     "foreign_frames", "bytes_c2s_wire", "bytes_s2c_wire", "client_hello_record_bytes",
     "server_flight_payload_bytes", "server_flight_wire_bytes", "server_flight_aligned",
     "hello_retry_request", "offered_groups", "selected_group", "syn_mss", "syn_to_synack_ns",
-    "client_port", "capture_ok", "capture_issues", "pre_reply_ccs_records", "pre_reply_ccs_frames",
+    "client_port", "capture_ok", "capture_issues", "pre_reply_ccs_records", "pre_reply_ccs_frames", "hello_head_ns", "hello_tail_ns",
 }
 
 
@@ -1044,3 +1044,57 @@ def test_pre_reply_ccs_flags_a_guard_coalesced_into_the_hello_tail(tmp_path: Pat
     """records > frames is the signature of a guard that did NOT get its own segment."""
     s = _analyze(HandshakeFixture(tail_guards=1, guard_coalesced=True, client_hello_target=1749), tmp_path)
     assert (s.pre_reply_ccs_records, s.pre_reply_ccs_frames) == (1, 0)
+
+
+# --------------------------------------------------------------------------- arm-agnostic tail-loss classifier
+
+
+def _delay_c2s_frame(fx: HandshakeFixture, payload_len: int, delay_s: float) -> list[Any]:
+    """The fixture's frames with the c2s data frame of ``payload_len`` bytes first leaving ``delay_s``
+    later -- what the post-qdisc tap sees when netem dropped it and the kernel re-sent it: the drop is
+    invisible, only the lateness of the (single) captured copy remains."""
+    pkts = fx.packets()
+    hits = [p for p in pkts if p.haslayer("TCP") and p["IP"].src == fx.client_ip and len(bytes(p["TCP"].payload)) == payload_len]
+    assert len(hits) == 1
+    hits[0].time = hits[0].time + delay_s
+    return pkts
+
+
+@pytest.mark.parametrize("guards", [0, 1])
+def test_hello_timing_on_a_clean_trial(tmp_path: Path, guards: int) -> None:
+    """Clean: both bytes leave together, one client-egress delay (here RTT/2) after the SYN-ACK."""
+    fx = HandshakeFixture(tail_guards=guards, client_hello_target=1749)
+    s = _analyze(fx, tmp_path)
+    assert s.hello_head_ns is not None and s.hello_tail_ns is not None
+    assert 0 < s.hello_head_ns <= s.hello_tail_ns < s.hello_head_ns + 1_000_000
+    row = s.to_row_dict()
+    assert (row["hello_head_ns"], row["hello_tail_ns"]) == (s.hello_head_ns, s.hello_tail_ns)
+
+
+@pytest.mark.parametrize("guards", [0, 1])
+def test_hello_timing_flags_a_lost_tail_the_same_way_on_every_arm(tmp_path: Path, guards: int) -> None:
+    """The dropped tail never reaches the tap, so its resend is NOT a retransmission at the capture --
+    on base it is merely a late in-order frame, on a guard arm an out-of-order one.  Its lateness
+    against the clean baseline is the one signal both arms share."""
+    fx = HandshakeFixture(tail_guards=guards, client_hello_target=1749)
+    clean = _analyze(fx, tmp_path, name="clean.pcap")
+    s = PcapAnalyzer(fx.client_ip, fx.server_ip).analyze(_write(_delay_c2s_frame(fx, 301, 0.264), tmp_path / "t.pcap"), fx.server_port)
+    tail = next(p for p in s.packets if p.direction == "c2s" and p.payload_len == 301)
+    assert not tail.is_retransmit
+    assert s.hello_head_ns == clean.hello_head_ns
+    assert s.hello_tail_ns is not None and clean.hello_tail_ns is not None
+    assert s.hello_tail_ns - clean.hello_tail_ns >= 264_000_000
+
+
+def test_hello_timing_ignores_a_lost_guard(tmp_path: Path) -> None:
+    """Guard-only loss must never enter the tail-loss subset (it does not exist on base)."""
+    fx = HandshakeFixture(tail_guards=1, client_hello_target=1749)
+    clean = _analyze(fx, tmp_path, name="clean.pcap")
+    s = PcapAnalyzer(fx.client_ip, fx.server_ip).analyze(_write(_delay_c2s_frame(fx, 6, 0.05), tmp_path / "t.pcap"), fx.server_port)
+    assert (s.hello_head_ns, s.hello_tail_ns) == (clean.hello_head_ns, clean.hello_tail_ns)
+
+
+def test_hello_timing_one_segment_hello_head_equals_tail(tmp_path: Path) -> None:
+    s = _analyze(HandshakeFixture(), tmp_path)
+    assert s.client_hello_record_bytes is not None and s.client_hello_record_bytes <= 1448
+    assert s.hello_head_ns is not None and s.hello_head_ns == s.hello_tail_ns

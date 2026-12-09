@@ -102,10 +102,16 @@ CREATE TABLE IF NOT EXISTS trials (
   -- trial as config).  pre_reply_ccs_records / pre_reply_ccs_frames come from the CAPTURE: client CCS
   -- records that left before the server's first data frame, and how many of them rode alone in a
   -- frame -- the on-the-wire proof the guard was its own segment (0/0 on base; exact at 0 % loss,
-  -- lower bounds under loss because the tap is post-qdisc).
+  -- lower bounds under loss because the tap is post-qdisc).  hello_head_ns / hello_tail_ns (CAPTURE):
+  -- ns from the first SYN-ACK to the first c2s frame covering the ClientHello's first / last byte --
+  -- the ARM-AGNOSTIC tail-loss classifier (a dropped frame never reaches the post-qdisc tap, so its
+  -- resend is not flagged as a retransmission; only its lateness is visible, on every arm alike).
+  -- NOTE: on the guard arms server_client_hello_bytes INCLUDES the guard record(s) (the server's
+  -- counter cannot tell them apart from the hello); compare client_hello_bytes across arms instead.
   tail_guard_variant TEXT, guard_records_sent INTEGER, guard_bytes_sent INTEGER, guard_eor_writes INTEGER,
   guard_compat_ccs_suppressed INTEGER, guard_error TEXT,
   pre_reply_ccs_records INTEGER, pre_reply_ccs_frames INTEGER,
+  hello_head_ns INTEGER, hello_tail_ns INTEGER,
   -- (APPENDED after the v4 columns, like them, so a migrated v4 file and a fresh v5 file agree.)
   UNIQUE (run_id, profile_id, kex_group, cert_profile, chain_depth, recovery_arm, repetition_index)  -- recovery_arm since schema v3
 );

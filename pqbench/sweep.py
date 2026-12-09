@@ -1252,6 +1252,10 @@ def build_trial(
         "guard_error": client.guard_error if client else None,
         "pre_reply_ccs_records": capture.pre_reply_ccs_records if capture else None,
         "pre_reply_ccs_frames": capture.pre_reply_ccs_frames if capture else None,
+        # The arm-agnostic tail-loss classifier (sweep-guard.yaml S1): when the hello's first / last
+        # byte first left the client, from the SYN-ACK, read off the capture.
+        "hello_head_ns": capture.hello_head_ns if capture else None,
+        "hello_tail_ns": capture.hello_tail_ns if capture else None,
         # tcpi_rto: the EFFECTIVE timeout at the end of the handshake -- the proof the arm changed
         # TCP's behaviour, not merely a socket option (~204000 us base vs ~12000 us rto_low).
         "client_tcpi_rto_us": (client.tcp_info or {}).get("rto_us") if client else None,

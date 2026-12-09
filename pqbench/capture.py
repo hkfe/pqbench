@@ -95,6 +95,7 @@ __all__ = [
     "TlsRecordScanner",
     "TlsSummary",
     "capture_usable",
+    "hello_timing",
     "parse_client_hello",
     "parse_server_hello",
     "parse_tcpdump_summary",
@@ -1666,13 +1667,12 @@ def pre_reply_ccs(flow: FlowSummary, client_records: Sequence[TlsRecord]) -> tup
         (p.timestamp_ns for p in flow.packets if p.direction == S2C and p.payload_len > 0),
         default=None,
     )
-    c2s_data = [p for p in flow.packets if p.direction == C2S and p.payload_len > 0]
-    # c2s_segments holds one (rel, payload) per c2s payload frame, in capture order -- the same
-    # frames, in the same order, as c2s_data.
+    # each packet carries its own relative sequence number and payload length, so the frame range is
+    # read off the packet itself (no reliance on c2s_segments being index-aligned with the packets)
     spans = [
-        (rel, rel + len(payload))
-        for p, (rel, payload) in zip(c2s_data, flow.c2s_segments, strict=False)
-        if first_reply is None or p.timestamp_ns < first_reply
+        (p.rel_seq, p.rel_seq + p.payload_len)
+        for p in flow.packets
+        if p.direction == C2S and p.payload_len > 0 and (first_reply is None or p.timestamp_ns < first_reply)
     ]
     records = frames = 0
     for rec in client_records:
@@ -1689,6 +1689,43 @@ def pre_reply_ccs(flow: FlowSummary, client_records: Sequence[TlsRecord]) -> tup
             if (start, end) in spans:
                 frames += 1
     return records, frames
+
+
+def hello_timing(flow: FlowSummary, client_hello_bytes: int | None) -> tuple[int | None, int | None]:
+    """``(hello_head_ns, hello_tail_ns)``: when the ClientHello's FIRST and LAST bytes first left the client.
+
+    Both are measured from the first captured SYN-ACK (the client writes the hello as soon as the
+    handshake completes) to the first captured c2s frame whose byte range covers relative sequence 1
+    (the hello's first byte) and relative sequence ``client_hello_bytes`` (its last byte).  This is the
+    ARM-AGNOSTIC tail-loss classifier of DESIGN §13.38 / sweep-guard.yaml S1: the tap is post-qdisc
+    on the client (§13.4), so a frame netem dropped never appears and its retransmission is NOT
+    flagged ``is_retransmit`` (nothing overlapping it was captured first).  What the capture does see
+    on every arm alike is WHEN the byte first got out: one client-egress netem delay after the SYN-ACK
+    on a clean trial (the tap sits after the client's qdisc), at least ~1 RTT later (SACK/RACK) or a
+    full RTO later when that frame was lost -- so the classifier is "later than the zero-loss
+    baseline of the same cell by more than half an RTT" (sweep-guard.yaml S1).  It does
+    not depend on what follows the hello (the guard, or nothing), so the same rule selects the same
+    trials on ``base`` and on the guard arms, and a lost guard alone never moves either number.
+
+    For a one-segment hello the two coincide.  ``None`` when there is no SYN-ACK, no complete
+    ClientHello, or the byte was never captured.
+    """
+    if not client_hello_bytes:
+        return None, None
+    synack = next(
+        (p.timestamp_ns for p in flow.packets if p.direction == S2C and p.tcp_flags & dpkt.tcp.TH_SYN),
+        None,
+    )
+    if synack is None:
+        return None, None
+
+    def first_cover(rel: int) -> int | None:
+        for p in flow.packets:
+            if p.direction == C2S and p.payload_len > 0 and p.rel_seq <= rel < p.rel_seq + p.payload_len:
+                return p.timestamp_ns - synack
+        return None
+
+    return first_cover(1), first_cover(client_hello_bytes)
 
 
 def _covers(ranges: ByteRangeSet, start: int, end: int) -> bool:
@@ -1785,6 +1822,10 @@ class CaptureSummary:
     #: rode alone in a frame (:func:`pre_reply_ccs`; the tail guard's wire proof, 0/0 on ``base``)
     pre_reply_ccs_records: int | None = None
     pre_reply_ccs_frames: int | None = None
+    #: ns from the first SYN-ACK to the first c2s frame covering the ClientHello's first / last byte
+    #: (:func:`hello_timing`; the arm-agnostic tail-loss classifier of sweep-guard.yaml S1)
+    hello_head_ns: int | None = None
+    hello_tail_ns: int | None = None
 
     @property
     def capture_ok(self) -> bool:
@@ -1823,6 +1864,8 @@ class CaptureSummary:
             "client_port": self.client_port,
             "pre_reply_ccs_records": self.pre_reply_ccs_records,
             "pre_reply_ccs_frames": self.pre_reply_ccs_frames,
+            "hello_head_ns": self.hello_head_ns,
+            "hello_tail_ns": self.hello_tail_ns,
             "capture_ok": self.capture_ok,
             "capture_issues": self.anomalies,
         }
@@ -1879,6 +1922,7 @@ class PcapAnalyzer:
             self._log.exception("%s: first-flight attribution failed; its columns stay NULL", path.name)
             first_flights = None
         ccs_records, ccs_frames = pre_reply_ccs(flow, tls.client_records)
+        hello_head_ns, hello_tail_ns = hello_timing(flow, tls.client_hello_bytes)
         return CaptureSummary(
             packet_count_c2s=flow.frames_c2s,
             packet_count_s2c=flow.frames_s2c,
@@ -1910,6 +1954,8 @@ class PcapAnalyzer:
             first_flights=first_flights,
             pre_reply_ccs_records=ccs_records,
             pre_reply_ccs_frames=ccs_frames,
+            hello_head_ns=hello_head_ns,
+            hello_tail_ns=hello_tail_ns,
         )
 
     def _anomalies(

@@ -201,6 +201,7 @@ indistinguishable from a current, never-stamped one. Any other value that differ
 V5_TRIAL_COLUMNS: Final[tuple[str, ...]] = (
     "tail_guard_variant", "guard_records_sent", "guard_bytes_sent", "guard_eor_writes",
     "guard_compat_ccs_suppressed", "guard_error", "pre_reply_ccs_records", "pre_reply_ccs_frames",
+    "hello_head_ns", "hello_tail_ns",
 )
 """The ``trials`` columns schema v5 (the tail guard) added, in table order.  A v4 database lacks exactly these."""
 
@@ -240,7 +241,7 @@ METRIC_COLUMNS: Final[frozenset[str]] = frozenset({
     "syn_retransmits", "synack_retransmits", "syn_phase_loss", "syn_rtt_us",
     # tail guard (schema v5): what the client's guard wrote, and the capture's wire proof
     "guard_records_sent", "guard_bytes_sent", "guard_eor_writes", "guard_compat_ccs_suppressed",
-    "pre_reply_ccs_records", "pre_reply_ccs_frames",
+    "pre_reply_ccs_records", "pre_reply_ccs_frames", "hello_head_ns", "hello_tail_ns",
     # bookkeeping
     "server_port", "client_port", "wall_clock_ns", "client_exit_code", "server_exit_code",
 })
@@ -287,6 +288,7 @@ _V5_TRIAL_DECLS: Final[tuple[tuple[str, str], ...]] = (
     ("tail_guard_variant", "TEXT"), ("guard_records_sent", "INTEGER"), ("guard_bytes_sent", "INTEGER"),
     ("guard_eor_writes", "INTEGER"), ("guard_compat_ccs_suppressed", "INTEGER"), ("guard_error", "TEXT"),
     ("pre_reply_ccs_records", "INTEGER"), ("pre_reply_ccs_frames", "INTEGER"),
+    ("hello_head_ns", "INTEGER"), ("hello_tail_ns", "INTEGER"),
 )
 assert tuple(name for name, _ in _V5_TRIAL_DECLS) == V5_TRIAL_COLUMNS
 

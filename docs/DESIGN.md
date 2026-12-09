@@ -2240,7 +2240,7 @@ depend on it, so I7 writes it from the storage contract).
       before the first read), so it still means the hello in every arm. The SERVER's
       `server_client_hello_bytes` is "bytes read before the first write" and may include the guard
       (observed: 1,755 / 1,761 B for a 1,749 B hello); do not use it as the hello size on guard arms.
-    * **Schema v5, the second migration, and the first that rebuilds a table.** v5 appends the eight
+    * **Schema v5, the second migration, and the first that rebuilds a table.** v5 appends the ten
       guard columns after the v4 attribution columns and widens the `recovery_arm` CHECK. SQLite cannot
       alter a CHECK, so `repository.MIGRATIONS[4]` adds the columns with `ALTER TABLE … ADD COLUMN` and
       then (`Migration.check_rewrite`) rebuilds `trials` from its LIVE definition in `sqlite_master`
