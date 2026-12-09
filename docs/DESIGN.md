@@ -2294,8 +2294,15 @@ depend on it, so I7 writes it from the storage contract).
       tail is lost (or cwnd-limited), that 6-byte frame reaches the tap mid server flight. Case (2) was
       found in the VM smoke of this change (20 ms, 5 % loss, 58 base trials: 4 had `sf_segments` = 1 and
       `sf_lost_segments` = `[]` next to a visible ~400 ms RTO repair of the server tail). No shipped
-      database carries v4 attribution (migrated rows read NULL), so no published number moves. Tested on
-      synthetic captures (`tests/test_first_flight.py`: `HandshakeFixture(guard_repair_after_s2c=k)`,
+      database carries v4 attribution (migrated rows read NULL), so no published number moves. Without
+      a parsed hello length no CCS run can be read off the stream, so on a guard-less arm the fallback
+      skips a lone 6-byte c2s frame that starts exactly at the hello's end and arrives after the first
+      server data (no encrypted record is that short, and a CCS coalesced with the Finished rides a
+      longer frame). **Caveat for the coordinator:** a v4 database written from `main` between #2 and
+      this change carries the pre-fix `sf_*` on late-server-tail trials and migrates to v5 unchanged and
+      unmarked. None is in `data/`; any such sweep must not be cited for `sf_*` unless its pcaps are
+      re-analysed (there is no re-analysis command yet). Tested on synthetic captures
+      (`tests/test_first_flight.py`: `HandshakeFixture(guard_repair_after_s2c=k)`,
       `HandshakeFixture(compat_ccs_early=True, server_drop=(4,))`, hand-built fallback captures).
     * **Measured so far (not data).** Loopback: all four arms × both variants handshake; wire check in
       throwaway namespaces in the Lima VM (20 ms target RTT, hybrid browser hello): first flight

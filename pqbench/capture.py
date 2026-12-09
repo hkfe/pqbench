@@ -1008,6 +1008,8 @@ class TcpFlowAnalyzer:
 # --------------------------------------------------------------------------- TLS records
 
 TLS_CCS: Final[int] = 20
+_CCS_RECORD_LEN: Final[int] = 6
+"""Wire length of a TLS 1.3 middlebox-compat change_cipher_spec record (5-byte header + 1)."""
 TLS_ALERT: Final[int] = 21
 TLS_HANDSHAKE: Final[int] = 22
 TLS_APPDATA: Final[int] = 23
@@ -1622,8 +1624,10 @@ def attribute_first_flights(
     byte stream (:func:`ccs_run_after_hello`); ``guard_bytes`` is the guard size the client
     reported, used when the stream could not be read and to keep the guard out of the ClientHello in
     the fallback without a hello length (the pre-reply high-water mark is trimmed by a guard that
-    rode its own frame(s)).  Both ``None``: the second flight starts at the first c2s data beyond
-    the hello after the first s2c data.
+    rode its own frame(s)).  Both ``None`` (or 0) with a parsed hello: the second flight starts at
+    the first c2s data beyond the hello after the first s2c data.  Both ``None`` (or 0) WITHOUT a
+    parsed hello: a lone 6-byte c2s frame starting at the hello's end after the first s2c data is
+    taken as the compat CCS and skipped (no encrypted record is that short).
     """
     syn = _syn_phase(packets)
     rtt_ns = syn.syn_rtt_ns if syn.syn_rtt_ns is not None else rtt_hint_ns
@@ -1665,6 +1669,15 @@ def attribute_first_flights(
     # guard repaired by the client's timer; a compat CCS sent while the server's tail is still lost)
     # and would cut the server flight short, hiding exactly its tail losses (DESIGN.md §13.39).
     first_s2c_ts = next((p.timestamp_ns for p in data if p.direction == S2C), None)
+    if not client_hello_bytes and skip == 0 and ch_end is not None and first_s2c_ts is not None:
+        # Fallback without a hello length on a guard-less arm: no CCS run could be read off the byte
+        # stream, so a lone 6-byte c2s frame starting exactly at the hello's end and seen after the
+        # server's first data is taken as rustls's compat CCS and skipped.  No encrypted record is that
+        # short (a Finished is >= 53 B), and a CCS coalesced with the Finished rides a longer frame.
+        lone = next((p for p in data if p.direction == C2S and p.timestamp_ns > first_s2c_ts
+                     and p.rel_seq + p.payload_len > ch_end), None)
+        if lone is not None and lone.rel_seq == ch_end and lone.payload_len == _CCS_RECORD_LEN:
+            skip = _CCS_RECORD_LEN
     second_from = ch_end + skip if ch_end is not None else None
     second_c2s = next((p.timestamp_ns for p in data
                        if p.direction == C2S and second_from is not None and p.rel_seq + p.payload_len > second_from

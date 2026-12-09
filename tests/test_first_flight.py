@@ -446,7 +446,9 @@ def test_base_compat_ccs_early_without_loss(tmp_path: Path) -> None:
 
 
 def test_base_arm_is_unchanged_by_the_guard_logic(tmp_path: Path) -> None:
-    """``guard_bytes=0`` (or None) on base: rustls's compat CCS after the server reply IS the second flight."""
+    """``guard_bytes=0`` (or None) on base: the second flight starts with the segment carrying the
+    client's Finished (in this fixture the compat CCS rides in the same segment and its bytes are
+    skipped; the segment counts because the Finished is in it), so all five server segments count."""
     for gb in (None, 0):
         r = row(_guard_analyze(tmp_path, guard_bytes=gb))
         assert r["ch_segments"] == 2 and r["sf_segments"] == 5
@@ -496,4 +498,23 @@ def test_ccs_between_server_segments_keeps_the_whole_server_flight(guard_bytes: 
 def test_without_any_ccs_span_the_mid_flight_ccs_still_ends_the_server_flight() -> None:
     """The pre-fix behaviour, kept for callers that pass neither span."""
     r = attribute_first_flights(_guard_packets(guard_ms=30.51), client_hello_bytes=1749).row_dict()
+    assert r["sf_segments"] == 1
+
+
+@pytest.mark.parametrize("guard_bytes", [None, 0])
+def test_fallback_skips_a_lone_compat_ccs_mid_server_flight(guard_bytes: int | None) -> None:
+    """No parsed hello length on base: a lone 6-byte c2s frame at the hello's end, seen between server
+    segments, is rustls's compat CCS and must not cut the server flight short."""
+    r = attribute_first_flights(_guard_packets(guard_ms=30.51), client_hello_bytes=None,
+                                guard_bytes=guard_bytes).row_dict()
+    assert r["ch_segments"] == 2 and r["sf_segments"] == 3 and r["sf_lost_segments"] == "[]"
+
+
+def test_fallback_does_not_skip_a_longer_frame_after_the_hello() -> None:
+    """Only an exactly-6-byte frame is skipped: a Finished (or CCS+Finished) frame still starts the second flight."""
+    from dataclasses import replace
+
+    pkts = [replace(p, payload_len=64) if p.payload_len == 6 else p for p in _guard_packets(guard_ms=30.51)]
+    pkts = [p for p in pkts if not (p.direction == "c2s" and p.rel_seq == 1756)]
+    r = attribute_first_flights(pkts, client_hello_bytes=None).row_dict()
     assert r["sf_segments"] == 1
