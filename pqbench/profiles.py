@@ -62,9 +62,9 @@ class KexConfig(enum.StrEnum):
     HYBRID = "hybrid"
     PQ_ONLY = "pq_only"
     PQ_ONLY_1024 = "pq_only_1024"
-    #: ML-KEM-512 (0x0200, 800 B key): the smallest ML-KEM parameter set (DESIGN §13.38)
+    #: ML-KEM-512 (0x0200, 800 B key): the smallest ML-KEM parameter set (DESIGN §13.36)
     PQ_ONLY_512 = "pq_only_512"
-    #: SecP256r1MLKEM768 (0x11eb): the other standardised ML-KEM-768 hybrid (DESIGN §13.38)
+    #: SecP256r1MLKEM768 (0x11eb): the other standardised ML-KEM-768 hybrid (DESIGN §13.36)
     HYBRID_P256 = "hybrid_p256"
 
 
