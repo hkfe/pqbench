@@ -661,7 +661,7 @@ def test_migrate_db_upgrades_a_v3_database_explicitly(tmp_path: Path, capsys: py
     assert cli.main(["migrate-db", "--db", str(db), "--dry-run"]) == 0
     assert "schema version 3, would migrate to 8" in capsys.readouterr().out
     assert cli.main(["migrate-db", "--db", str(db)]) == 0
-    assert "schema version 3 -> 7" in capsys.readouterr().out
+    assert "schema version 3 -> 8" in capsys.readouterr().out
     assert cli.main(["migrate-db", "--db", str(db)]) == 0
     assert "nothing to do" in capsys.readouterr().out
     assert cli.main(["migrate-db", "--db", str(tmp_path / "absent.db")]) == 2
