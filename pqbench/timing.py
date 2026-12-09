@@ -1,6 +1,6 @@
 """Timing fidelity of the host: the idle-vCPU timer keeper and the wall-clock step guard.
 
-Two problems seen in the Lima (Apple Virtualization.framework) VM, both DESIGN §13.39:
+Two problems seen in the Lima (Apple Virtualization.framework) VM, both DESIGN §13.41:
 
 1. **Idle-vCPU timer lateness.**  A vCPU that has gone idle (WFI) is woken by its programmed timer
    0 .. ~5.3 ms late (about 20 % of the timeout, capped; ``scripts/timer_overshoot.py``).  netem's
@@ -8,7 +8,8 @@ Two problems seen in the Lima (Apple Virtualization.framework) VM, both DESIGN �
    RTT measures ~+5..7 ms high with a 0..10 ms spread (``docs/measurements/rtt-offset-2026-12-09.tsv``).
    A *keeper* -- one pinned process per online CPU that sleeps for 1 ms in a loop -- bounds the
    lateness: a CPU that wakes runs every hrtimer that has already expired.  Measured: +0.2 ms at
-   50 ms, ~3 % guest CPU, handshake compute unchanged.  :class:`TimerKeeper` runs it; the decision
+   50 ms, ~3 % guest CPU.  It also shortens the handshake's own wake-ups (see DESIGN §13.41), so
+   keeper and non-keeper runs are different environments and are never pooled.  :class:`TimerKeeper` runs it; the decision
    of whether to run it is :func:`decide_keeper`, from an in-process overshoot measurement.
 
 2. **Wall-clock steps.**  Lima's guest agent steps ``CLOCK_REALTIME`` when it drifts from the host
@@ -53,6 +54,7 @@ __all__ = [
     "clock_snapshot",
     "clock_steps_between",
     "decide_keeper",
+    "guest_agent_state",
     "measure_timer_overshoot",
     "merge_witnesses",
     "parse_clock_steps",
@@ -68,8 +70,9 @@ KEEPER_MODES = ("auto", "on", "off")
 #: The keeper's sleep period.  2 ms left +0.4 ms at 50 ms RTT and outliers; 1 ms gave +0.2 ms at
 #: ~3 % guest CPU; 0.5 ms gave the same offset at ~7 % (rtt-offset-2026-12-09.tsv, section G).
 KEEPER_PERIOD_US = 1000
-#: Median idle overshoot of a 25 ms sleep above which ``auto`` engages the keeper.  A bare-metal or
-#: WSL2 kernel overshoots by tens of microseconds; the Lima VM by ~2..3 ms.
+#: Median idle overshoot of a 25 ms sleep above which ``auto`` engages the keeper.  The Lima VM
+#: measured ~2..3 ms.  A bare-metal or WSL2 kernel is *expected* to overshoot by tens of
+#: microseconds (not yet measured here: a run's ``idle_overshoot_median`` note will show it).
 KEEPER_THRESHOLD_MS = 0.5
 #: Median overshoot *with the keeper running* above which the sweep warns that the host itself is
 #: starving the VM (seen with a CPU-heavy foreground app on the Mac: 25 ms sleeps 10 ms late idle,
@@ -158,11 +161,21 @@ class KeeperDecision:
         return " ".join(parts) + f" ({self.reason})"
 
 
-def decide_keeper(mode: str, overshoot_ms: float | None, threshold_ms: float = KEEPER_THRESHOLD_MS) -> KeeperDecision:
-    """Pure: ``on``/``off`` force; ``auto`` engages iff the measured overshoot exceeds the threshold.
+def decide_keeper(
+    mode: str,
+    overshoot_ms: float | None,
+    threshold_ms: float = KEEPER_THRESHOLD_MS,
+    *,
+    lima_guest: bool = False,
+) -> KeeperDecision:
+    """Pure: ``on``/``off`` force; ``auto`` engages iff the measured overshoot exceeds the threshold
+    or the host is a Lima guest (``lima_guest``: ``lima-guestagent`` is active).
 
-    An unmeasurable overshoot (``None``/NaN) under ``auto`` leaves the keeper off: it never runs on
-    a guess, and the per-block RTT verification still catches a late link.
+    The Lima rule exists because ``auto`` decides once, at start, and a guest that another workload
+    keeps busy idles less and so measures a low overshoot; the keeper would then stay off for the
+    whole run although the guest is the one that needs it.  An unmeasurable overshoot
+    (``None``/NaN) on a non-Lima host leaves the keeper off: it never runs on a guess there, and the
+    per-block RTT verification still catches a late link.
     """
     if mode not in KEEPER_MODES:
         raise ValueError(f"timer keeper mode must be one of {KEEPER_MODES}, not {mode!r}")
@@ -171,14 +184,19 @@ def decide_keeper(mode: str, overshoot_ms: float | None, threshold_ms: float = K
         return KeeperDecision(True, mode, overshoot_ms, "forced on")
     if mode == "off":
         return KeeperDecision(False, mode, overshoot_ms, "forced off")
-    if not measured:
-        return KeeperDecision(False, mode, None, "overshoot not measurable")
-    assert overshoot_ms is not None
-    if overshoot_ms > threshold_ms:
-        return KeeperDecision(
-            True, mode, overshoot_ms, f"idle timers wake {overshoot_ms:.3f} ms late > {threshold_ms:g} ms threshold"
-        )
-    return KeeperDecision(False, mode, overshoot_ms, f"idle timer lateness {overshoot_ms:.3f} ms <= {threshold_ms:g} ms")
+    if measured:
+        assert overshoot_ms is not None
+        if overshoot_ms > threshold_ms:
+            return KeeperDecision(
+                True, mode, overshoot_ms, f"idle timers wake {overshoot_ms:.3f} ms late > {threshold_ms:g} ms threshold"
+            )
+        below = f"idle timer lateness {overshoot_ms:.3f} ms <= {threshold_ms:g} ms"
+    else:
+        overshoot_ms = None
+        below = "overshoot not measurable"
+    if lima_guest:
+        return KeeperDecision(True, mode, overshoot_ms, f"{below}, but {GUEST_AGENT_UNIT} is active (Lima guest)")
+    return KeeperDecision(False, mode, overshoot_ms, below)
 
 
 _KEEPER_NOTE = re.compile(r"\btimer_keeper=(on|off)\b")
@@ -187,7 +205,7 @@ _KEEPER_NOTE = re.compile(r"\btimer_keeper=(on|off)\b")
 def stored_keeper(notes: str | None) -> bool:
     """Pure: was the keeper on in a run, from its ``runs.notes``?  The last record wins.
 
-    A run with no record predates the keeper (DESIGN §13.39) and so ran without one: False.
+    A run with no record predates the keeper (DESIGN §13.41) and so ran without one: False.
     """
     found = _KEEPER_NOTE.findall(notes or "")
     return bool(found) and found[-1] == "on"
@@ -212,7 +230,7 @@ def resume_keeper(stored_on: bool, wanted: KeeperDecision, *, allow_drift: bool 
     if not allow_drift:
         raise ValueError(
             f"--timer-keeper {wanted.mode} contradicts the resumed run (timer_keeper={stored_txt}); mixing "
-            "keeper regimes in one run confounds its RTTs (DESIGN §13.39). Use --timer-keeper auto, or "
+            "keeper regimes in one run confounds its RTTs (DESIGN §13.41). Use --timer-keeper auto, or "
             "--allow-env-drift to record the change"
         )
     return KeeperDecision(
@@ -241,6 +259,7 @@ class TimerKeeper:
     The children are started through the runner (``start_new_session``) and are terminated, then
     killed, on exit -- including on an exception.  If the sweep dies without exiting the context
     (SIGKILL), each child gets SIGTERM from ``PR_SET_PDEATHSIG`` and also exits once re-parented.
+    Enter it on the main thread: ``PR_SET_PDEATHSIG`` follows the *thread* that started the child.
     """
 
     runner: CommandRunner
@@ -303,6 +322,9 @@ def _keep(cpu: int, period_us: int) -> int:  # pragma: no cover - exercised in t
     parent = os.getppid()
     if sys.platform.startswith("linux"):
         # PR_SET_PDEATHSIG: SIGTERM when the sweep dies, even by SIGKILL (the child has its own session).
+        # Caveat: the signal fires when the parent *thread* that forked the child exits, not the
+        # parent process.  That is right while TimerKeeper is entered on the sweep's main thread;
+        # if it ever moves into a worker thread, that thread's exit would kill the keeper early.
         ctypes.CDLL(None, use_errno=True).prctl(1, int(signal.SIGTERM), 0, 0, 0)
     period = period_us / 1e6
     try:
@@ -474,7 +496,32 @@ def clock_steps_between(start: ClockSnapshot, end: ClockSnapshot) -> int | None:
 
 
 #: journalctl stderr hints that it ran but could not see the system journal (an unprivileged user).
-_JOURNAL_BLIND_HINTS = ("No journal files", "insufficient permissions", "not seeing messages", "Permission denied")
+#: "pattern matching": a journalctl built without PCRE2 rejects ``--grep`` ("Compiled without
+#: pattern matching support") and may exit 1, which would otherwise read as "no steps".
+_JOURNAL_BLIND_HINTS = (
+    "No journal files", "insufficient permissions", "not seeing messages", "Permission denied", "pattern matching",
+)
+
+
+def _guest_agent_state(runner: CommandRunner) -> str | None:
+    """``systemctl is-active lima-guestagent``: ``active``, ``inactive``, ``not-installed`` or None.
+
+    Never raises (None = unknown: no systemd, a timeout, a missing binary).
+    """
+    try:
+        res = runner.run(["systemctl", "is-active", GUEST_AGENT_UNIT], timeout=10)
+    except Exception as exc:  # noqa: BLE001 - the guard records 'unknown' rather than crash a preflight
+        log.warning("systemctl is-active %s failed: %s", GUEST_AGENT_UNIT, exc)
+        return None
+    out = res.stdout.strip()
+    if out and res.returncode in (0, 3, 4):  # 3 = inactive, 4 = no such unit
+        return "not-installed" if res.returncode == 4 or "could not be found" in res.stderr else out
+    return None
+
+
+#: Public name (the sweep's keeper decision and check-env); clock_snapshot uses the private one, so a
+#: test that stubs this one still exercises the snapshot's own systemctl read.
+guest_agent_state = _guest_agent_state
 
 
 def clock_snapshot(
@@ -485,14 +532,7 @@ def clock_snapshot(
     Never raises: a command that times out or cannot start makes the evidence unreadable.
     """
     taken = now()
-    agent: str | None = None
-    try:
-        res = runner.run(["systemctl", "is-active", GUEST_AGENT_UNIT], timeout=10)
-        out = res.stdout.strip()
-        if out and res.returncode in (0, 3, 4):  # 3 = inactive, 4 = no such unit
-            agent = "not-installed" if res.returncode == 4 or "could not be found" in res.stderr else out
-    except Exception as exc:  # noqa: BLE001 - the guard records 'unknown' rather than crash a preflight
-        log.warning("systemctl is-active %s failed: %s", GUEST_AGENT_UNIT, exc)
+    agent = _guest_agent_state(runner)
     try:
         journal = runner.run(
             ["journalctl", "-b", "-o", "short-unix", "--no-pager", "-q",

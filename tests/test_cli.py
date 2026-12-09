@@ -1620,7 +1620,7 @@ def test_default_pcap_root_is_per_database(tmp_path: Path) -> None:
 
 
 # --------------------------------------------------------------------------------------------
-# DESIGN §13.39: clock-step guard and timer keeper in the sweep preflight
+# DESIGN §13.41: clock-step guard and timer keeper in the sweep preflight
 # --------------------------------------------------------------------------------------------
 
 
@@ -1662,7 +1662,9 @@ def test_allow_clock_steps_runs_and_records_the_override(repo_root: Path, tmp_pa
     assert "clock_guard start: guest_agent=active journal=yes synctime_total=9" in notes
     assert "overridden by --allow-clock-steps" in notes
     assert "clock_guard end:" in notes
-    assert "timer_keeper=off mode=auto idle_overshoot_median=0.010ms" in notes  # conftest: a quiet machine
+    # conftest: a quiet machine (0.01 ms), but the snapshot says lima-guestagent is active: auto engages it
+    assert "timer_keeper=on mode=auto idle_overshoot_median=0.010ms period_us=1000" in notes
+    assert "lima-guestagent is active (Lima guest)" in notes
 
 
 def test_steps_during_the_run_leave_a_warning_in_the_notes(repo_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -1735,7 +1737,7 @@ def test_timing_flags_survive_the_sudo_reexec(tmp_path: Path) -> None:
 
 
 def test_check_env_reports_timer_lateness_and_clock_steps_as_warnings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """DESIGN §13.39: both are WARN (the sweep handles them), never FAIL."""
+    """DESIGN §13.41: both are WARN (the sweep handles them), never FAIL."""
     timing = importlib.import_module("pqbench.timing")
     checker, out = _checker(tmp_path)
     assert _status(checker.run(), "timer lateness") == "PASS"  # conftest: a quiet machine
@@ -1780,7 +1782,7 @@ def test_a_keeper_that_fails_to_start_aborts_the_run_row(repo_root: Path, tmp_pa
 
 def test_resume_keeps_the_runs_keeper_regime(repo_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                              capsys: pytest.CaptureFixture[str]) -> None:
-    """DESIGN §13.39: a run started without the keeper must not finish with it (or vice versa)."""
+    """DESIGN §13.41: a run started without the keeper must not finish with it (or vice versa)."""
     _fake_root(monkeypatch)
     core, cert_root = _fake_core_and_certs(tmp_path)
     storage = importlib.import_module("pqbench.storage.repository")

@@ -806,9 +806,9 @@ class SweepExecutor:
                 )
             )
             _LOG.info(
-                "profile %s: configured RTT %.1f ms, measured median %.2f ms (%d/%d replies) -> %s",
+                "profile %s: configured RTT %.1f ms, measured median %.2f ms p95 %.2f max %.2f (%d/%d replies) -> %s",
                 profile.label(), verdict.configured_rtt_ms, verdict.measured.median_ms,
-                verdict.measured.received, verdict.measured.transmitted, "ok" if verdict.ok else "OUT OF TOLERANCE",
+                verdict.measured.p95_ms, verdict.measured.max_ms, verdict.measured.received, verdict.measured.transmitted, "ok" if verdict.ok else "OUT OF TOLERANCE",
             )
             if not verdict.ok:
                 raise SweepAborted(f"RTT_OUT_OF_TOLERANCE {profile.label()}: {verdict.reason}")

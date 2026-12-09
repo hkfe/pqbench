@@ -366,7 +366,7 @@ __all__ = [
 
 @pytest.fixture(autouse=True)
 def _no_real_timer_probe(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep the host's real timers and journal out of every test (DESIGN §13.39).
+    """Keep the host's real timers and journal out of every test (DESIGN §13.41).
 
     ``check-env`` and ``sweep`` measure the idle-timer overshoot (20 x 25 ms sleeps) and read the
     journal for wall-clock steps; a test gets a quiet machine -- 0.01 ms overshoot, a readable
@@ -381,3 +381,4 @@ def _no_real_timer_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         timing, "clock_snapshot", lambda *a, **k: timing.ClockSnapshot(1.0e9, "inactive", True, 0, 0, ())
     )
+    monkeypatch.setattr(timing, "guest_agent_state", lambda *a, **k: "inactive")

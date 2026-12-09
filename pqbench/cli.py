@@ -1177,7 +1177,7 @@ class EnvChecker:
         self._emit(CheckResult("netem gate", PASS, "NETEM_OK — " + shlex.join(NETEM_GATE_ADD) + " && " + shlex.join(NETEM_GATE_DEL)))
 
     def check_timing(self) -> None:
-        """Idle-vCPU timer lateness and wall-clock steps (DESIGN §13.39); neither needs root.
+        """Idle-vCPU timer lateness and wall-clock steps (DESIGN §13.41); neither needs root.
 
         Both are WARN, never FAIL: the sweep handles each itself (the keeper engages under
         ``--timer-keeper auto``; the clock guard refuses a start while steps occur).
@@ -1192,7 +1192,9 @@ class EnvChecker:
         except Exception as exc:  # noqa: BLE001
             self._emit(CheckResult("timer lateness", SKIP, f"not measurable: {type(exc).__name__}: {exc}"))
         else:
-            decision = timing.decide_keeper("auto", overshoot)
+            runner = self.runner()
+            lima = runner is not None and timing.guest_agent_state(runner) == "active"
+            decision = timing.decide_keeper("auto", overshoot, lima_guest=lima)
             self._emit(
                 CheckResult(
                     "timer lateness",
@@ -1200,7 +1202,7 @@ class EnvChecker:
                     f"idle {timing.OVERSHOOT_SLEEP_MS:g} ms sleep overshoots by {overshoot:.3f} ms (median of "
                     f"{timing.OVERSHOOT_SAMPLES})"
                     + (
-                        f" > {timing.KEEPER_THRESHOLD_MS:g} ms: netem delays will run late unless the timer keeper runs; "
+                        f": {decision.reason}; netem delays will run late unless the timer keeper runs, and "
                         "sweep --timer-keeper auto (the default) engages it"
                         if decision.enabled else ""
                     ),
@@ -1272,9 +1274,11 @@ class EnvChecker:
                 step("baseline RTT", base.received > 0 and base.median_ms < 5.0, f"median {base.median_ms:.3f} ms over {base.received} replies")
 
                 # The RTT step runs as a sweep would: with the timer keeper iff `auto` engages it
-                # (DESIGN §13.39), so a pass here means what a sweep's per-block verification sees.
+                # (DESIGN §13.41), so a pass here means what a sweep's per-block verification sees.
                 timing = importlib.import_module("pqbench.timing")
-                keeper_decision = timing.decide_keeper("auto", timing.measure_timer_overshoot())
+                keeper_decision = timing.decide_keeper(
+                    "auto", timing.measure_timer_overshoot(), lima_guest=timing.guest_agent_state(runner) == "active"
+                )
                 with (
                     timing.TimerKeeper(runner, keeper_decision.enabled),
                     netns.NetemController(runner, ns, profiles.NetworkProfile(latency_ms=SELFTEST_RTT_MS)) as netem,
@@ -2262,15 +2266,17 @@ def execute_sweep(inv: SweepInvocation, args: argparse.Namespace) -> tuple[int, 
     timing_mod = _import("pqbench.timing")
     ownership = OutputOwnership.from_args_or_env(args)
 
-    # Timing preflight (DESIGN §13.39), before any run row exists: a clock that is being stepped
+    # Timing preflight (DESIGN §13.41), before any run row exists: a clock that is being stepped
     # refuses the start; the keeper decision is measured on an idle machine.
     clock_start = timing_mod.clock_snapshot(runner)
     clock_ok, clock_reason = timing_mod.clock_guard_verdict(clock_start, allow=inv.allow_clock_steps)
     overshoot = timing_mod.measure_timer_overshoot() if clock_ok and inv.timer_keeper == "auto" else None
-    keeper_decision = timing_mod.decide_keeper(inv.timer_keeper, overshoot)
+    keeper_decision = timing_mod.decide_keeper(
+        inv.timer_keeper, overshoot, lima_guest=clock_start.guest_agent == "active"
+    )
     refusal: str | None = None if clock_ok else f"refusing to start: {clock_reason}"
     if refusal is None and resume is not None and repository is not None:
-        # A resumed run keeps its keeper regime (DESIGN §13.39): mixing them under one run_id
+        # A resumed run keeps its keeper regime (DESIGN §13.41): mixing them under one run_id
         # would pool the +5..7 ms offset with the corrected RTTs.
         try:
             keeper_decision = timing_mod.resume_keeper(
@@ -2329,7 +2335,7 @@ def execute_sweep(inv: SweepInvocation, args: argparse.Namespace) -> tuple[int, 
         except Exception as exc:  # noqa: BLE001 - the run row exists: close it, never leave it 'running'
             reason = f"timer keeper failed to start: {type(exc).__name__}: {exc}"
             repository.finish_run(run_id, status="aborted", notes_append=f"aborted: {reason}")
-            raise CliError(f"{reason} (pass --timer-keeper off to run without it; DESIGN §13.39)", EXIT_FAILURE) from exc
+            raise CliError(f"{reason} (pass --timer-keeper off to run without it; DESIGN §13.41)", EXIT_FAILURE) from exc
         try:
             with_keeper = ""
             if keeper_decision.enabled:
@@ -2337,10 +2343,10 @@ def execute_sweep(inv: SweepInvocation, args: argparse.Namespace) -> tuple[int, 
                 with_keeper = f" idle_overshoot_with_keeper={residual:.3f}ms"
                 if residual > timing_mod.KEEPER_RESIDUAL_WARN_MS:
                     # Host-side starvation, not idle lateness: the keeper cannot fix it, and the
-                    # per-block RTT verification is what will stop the run (DESIGN §13.39).
+                    # per-block RTT verification is what will stop the run (DESIGN §13.41).
                     with_keeper += " WARNING host too busy: timers still late with the keeper running"
                     _err(f"warning: timers still wake {residual:.3f} ms late with the timer keeper running; "
-                         "the host is busy (DESIGN §13.39) and block RTT verification may abort the run")
+                         "the host is busy (DESIGN §13.41) and block RTT verification may abort the run")
             append_run_note(repository, run_id, keeper_decision.note(len(keeper.cpus)) + with_keeper)
             result = executor.execute(planned.plan, run_id, resume=resume is not None)
         except sweep_mod.SweepAborted as exc:
@@ -2778,8 +2784,8 @@ def _add_sweep_options(parser: argparse.ArgumentParser, *, smoke: bool) -> None:
                         help="duration-model calibration JSON (default: <db>.calibration.json, then <repo>/calibration.json)")
     parser.add_argument(
         "--timer-keeper", choices=("auto", "on", "off"), default="auto",
-        help="pinned 1 ms sleeper per CPU so idle vCPUs do not wake netem's timers late (DESIGN §13.39); "
-             "auto = only if a 25 ms sleep overshoots by > 0.5 ms (recorded in runs.notes)",
+        help="pinned 1 ms sleeper per CPU so idle vCPUs do not wake netem's timers late (DESIGN §13.41); "
+             "auto = if a 25 ms sleep overshoots by > 0.5 ms or lima-guestagent is active (recorded in runs.notes)",
     )
     parser.add_argument(
         "--allow-clock-steps", action="store_true",

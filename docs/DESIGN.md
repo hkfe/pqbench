@@ -2192,9 +2192,10 @@ depend on it, so I7 writes it from the storage contract).
       available) upgrades it in one transaction. A migrated file is column-for-column identical to a
       fresh v4 schema (tested). Migrated rows read NULL: their pcaps cannot be re-analysed safely
       (HANDOFF §8, `pcap_path` lies across databases).
-39. **Timing fidelity in a VM: a 1 ms timer keeper against idle-vCPU timer lateness, and a guard
-    against wall-clock steps.** (Number 39 was free on `main` at the time of writing; rename on
-    merge if another branch lands a 39 first.)
+41. **Timing fidelity in a VM: a 1 ms timer keeper against idle-vCPU timer lateness, and a guard
+    against wall-clock steps.** (Numbered 41 because open branches already use 39 -- `tail_guard`,
+    `tlp_floor` -- and 40 -- `ack_hold`, the interop matrix; renumber on merge if another 41 lands
+    first.)
     * **The defect.** In the Lima VM (Apple Virtualization.framework, aarch64, 8 vCPUs, kernel
       7.0.0-38, `CONFIG_HZ=1000`, no cpuidle driver: idle is WFI) a 50 ms netem RTT measured a median
       of +5..7 ms high with a p90 near +10 ms, so `check-env`'s ±5 ms self-test failed and every

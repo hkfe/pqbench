@@ -1,4 +1,4 @@
-"""DESIGN §13.39: the idle-vCPU timer keeper decision and the wall-clock step guard (pure logic)."""
+"""DESIGN §13.41: the idle-vCPU timer keeper decision and the wall-clock step guard (pure logic)."""
 from __future__ import annotations
 
 import pytest
@@ -7,6 +7,7 @@ from pqbench import commands as timing_commands
 from pqbench import timing
 from pqbench.commands import FakeResponse, FakeRunner
 from pqbench.timing import clock_snapshot as real_clock_snapshot
+from pqbench.timing import guest_agent_state as real_guest_agent_state
 from pqbench.timing import measure_timer_overshoot as real_measure_timer_overshoot
 
 # Real journal lines from the Lima VM (journalctl -o short-unix), plus noise that must be ignored.
@@ -35,6 +36,24 @@ def test_auto_without_a_measurement_never_runs_on_a_guess() -> None:
     for value in (None, float("nan")):
         d = timing.decide_keeper("auto", value)
         assert not d.enabled and d.overshoot_ms is None and "not measurable" in d.reason
+
+
+def test_auto_engages_on_a_lima_guest_whatever_it_measures() -> None:
+    """A busy guest idles less and measures a low overshoot; on Lima the keeper runs anyway."""
+    for value in (0.03, None, float("nan")):
+        d = timing.decide_keeper("auto", value, lima_guest=True)
+        assert d.enabled and "lima-guestagent is active" in d.reason
+    assert not timing.decide_keeper("off", 9.0, lima_guest=True).enabled
+    assert timing.decide_keeper("auto", 2.6, lima_guest=True).reason.startswith("idle timers wake 2.600 ms late")
+
+
+def test_guest_agent_state_reads_systemctl() -> None:
+    runner = FakeRunner()
+    runner.expect(["systemctl", "is-active"], FakeResponse(stdout="active\n"))
+    assert real_guest_agent_state(runner) == "active"
+    runner = FakeRunner()
+    runner.expect(["systemctl"], FakeResponse(returncode=127, stderr="systemctl: not found"))
+    assert real_guest_agent_state(runner) is None
 
 
 def test_forced_modes_ignore_the_measurement() -> None:
@@ -209,6 +228,13 @@ def test_an_unprivileged_journal_is_unreadable_not_quiet() -> None:
     snap = real_clock_snapshot(runner, now=lambda: 5.0)
     assert not snap.journal_readable
     assert timing.clock_guard_verdict(snap)[1] == "clock guard: journal not readable, steps unknown"
+
+
+def test_a_journalctl_without_pcre2_is_unreadable_not_quiet() -> None:
+    runner = FakeRunner()
+    runner.expect(["systemctl"], FakeResponse(stdout="active\n"))
+    runner.expect(["journalctl"], FakeResponse(returncode=1, stderr="Compiled without pattern matching support\n"))
+    assert not real_clock_snapshot(runner, now=lambda: 5.0).journal_readable
 
 
 def test_stored_keeper_reads_the_last_record_and_defaults_off() -> None:
