@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+"""Interop and safety matrix driver (docs/INTEROP.md). Linux only; standard library only.
+
+Subcommands (run from the repository root, after scripts/interop/setup.sh):
+
+``capture``   capture the ClientHellos the probe replays, from the real clients:
+              pqbench-core (rustls) in the configurations the sweeps use, and openssl s_client.
+``run``       start every server on 127.0.0.1, run every probe case against every
+              (server, hello) pair ``--reps`` times, and write ``results.jsonl``,
+              ``summary.json`` and ``matrix.md`` into the work directory.
+
+Everything is written under ``--work`` (default ``~/interop-work``), never into the repository.
+``--pcap`` additionally captures loopback with tcpdump (needs sudo) and checks that every planned
+client write left as exactly one TCP segment.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import concurrent.futures
+import json
+import os
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import probe  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[2]
+CORE = REPO / "pqbench-core" / "target" / "release" / "pqbench-core"
+HERE = Path(__file__).resolve().parent
+SNI = "pqbench.local"
+PORT_BASE = 44300
+
+# --------------------------------------------------------------------------------------------
+# ClientHello capture
+# --------------------------------------------------------------------------------------------
+
+#: name -> (description, command builder(port, work)) ; the rustls entries match the sweeps.
+HELLOS = {
+    "rustls_hybrid_chrome": (
+        "pqbench-core client, hybrid + Chrome layout (fallback X25519) + 307 B filler: "
+        "the 1,749 B hello of sweep-attribution-smoke.yaml / the tail_guard smoke",
+        lambda port, work: [str(CORE), "client", "--connect", f"127.0.0.1:{port}", "--kex",
+                            "hybrid", "--ca", str(work / "certs/ecdsa_p256/depth1/ca.pem"),
+                            "--timeout-ms", "2000", "--client-hello-extra", "307",
+                            "--fallback-x25519"],
+    ),
+    "rustls_classical": (
+        "pqbench-core client, classical (X25519 only), minimal hello: one segment",
+        lambda port, work: [str(CORE), "client", "--connect", f"127.0.0.1:{port}", "--kex",
+                            "classical", "--ca", str(work / "certs/ecdsa_p256/depth1/ca.pem"),
+                            "--timeout-ms", "2000"],
+    ),
+    "openssl_default": (
+        "openssl s_client defaults: offers TLS 1.2 and 1.3 (needed to reach a TLS 1.2-only "
+        "server's handshake at all)",
+        lambda port, work: ["openssl", "s_client", "-connect", f"127.0.0.1:{port}",
+                            "-servername", SNI],
+    ),
+}
+
+#: Which pqbench-core server --kex serves each hello (it offers exactly one group).
+RUSTLS_KEX_FOR_HELLO = {
+    "rustls_hybrid_chrome": "hybrid",
+    "rustls_classical": "classical",
+    "openssl_default": "hybrid",
+}
+
+
+def capture_one(cmd_for, work: Path) -> bytes:
+    """Listen, run the client against us, read exactly one TLS record, close."""
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    proc = subprocess.Popen(cmd_for(port, work), stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        srv.settimeout(10)
+        conn, _ = srv.accept()
+        conn.settimeout(10)
+        buf = b""
+        while len(buf) < 5 or len(buf) < 5 + int.from_bytes(buf[3:5], "big"):
+            chunk = conn.recv(65536)
+            if not chunk:
+                raise RuntimeError(f"client closed after {len(buf)} bytes")
+            buf += chunk
+        rec_len = 5 + int.from_bytes(buf[3:5], "big")
+        record = buf[:rec_len]
+        conn.close()
+    finally:
+        srv.close()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    probe.check_client_hello(record)
+    return record
+
+
+def cmd_capture(args) -> int:
+    work = Path(args.work).expanduser()
+    out = work / "hellos"
+    out.mkdir(parents=True, exist_ok=True)
+    meta = {}
+    for name, (desc, cmd_for) in HELLOS.items():
+        rec = capture_one(cmd_for, work)
+        (out / f"{name}.bin").write_bytes(rec)
+        meta[name] = {"description": desc, **probe.hello_summary(rec)}
+        print(f"{name}: {len(rec)} B {meta[name]['versions']} key_shares={meta[name]['key_shares']}")
+    (out / "hellos.json").write_text(json.dumps(meta, indent=2) + "\n")
+    return 0
+
+
+# --------------------------------------------------------------------------------------------
+# Servers
+# --------------------------------------------------------------------------------------------
+
+
+@dataclass
+class Server:
+    name: str
+    port: int
+    describe: str
+    cmd: list = field(default_factory=list)
+    per_connection: bool = False  # pqbench-core serves exactly one handshake per process
+    proc: subprocess.Popen | None = None
+    log: Path | None = None
+
+
+def server_defs(work: Path, enabled: set[str] | None) -> list[Server]:
+    cert = work / "certs/ecdsa_p256/depth1/chain.pem"
+    key = work / "certs/ecdsa_p256/depth1/leaf.key"
+    py = sys.executable
+    defs = [
+        Server("openssl-tls13", PORT_BASE + 0, "openssl s_server, TLS 1.3 only, hybrid first",
+               ["openssl", "s_server", "-accept", f"127.0.0.1:{PORT_BASE + 0}", "-cert", str(cert),
+                "-key", str(key), "-tls1_3", "-groups", "X25519MLKEM768:X25519", "-www",
+                "-no_ticket"]),
+        Server("openssl-tls12", PORT_BASE + 1, "openssl s_server, TLS 1.2 ONLY",
+               ["openssl", "s_server", "-accept", f"127.0.0.1:{PORT_BASE + 1}", "-cert", str(cert),
+                "-key", str(key), "-tls1_2", "-www", "-no_ticket"]),
+        Server("openssl-default", PORT_BASE + 2, "openssl s_server, library defaults (1.2+1.3)",
+               ["openssl", "s_server", "-accept", f"127.0.0.1:{PORT_BASE + 2}", "-cert", str(cert),
+                "-key", str(key), "-www", "-no_ticket"]),
+        Server("go", PORT_BASE + 3, "Go crypto/tls, defaults",
+               [str(work / "bin/goserver"), "-addr", f"127.0.0.1:{PORT_BASE + 3}", "-cert",
+                str(cert), "-key", str(key)]),
+        Server("gnutls", PORT_BASE + 4, "gnutls-serv, default priority",
+               ["gnutls-serv", "--port", str(PORT_BASE + 4), "--x509certfile", str(cert),
+                "--x509keyfile", str(key), "--noticket"]),
+        Server("nginx", PORT_BASE + 5, "nginx (OpenSSL), TLS 1.2+1.3 defaults", []),
+        Server("rustls", PORT_BASE + 6, "pqbench-core server (rustls 0.23), one process per probe",
+               [], per_connection=True),
+        Server("oneread", PORT_BASE + 7, "MODEL: whole ClientHello must arrive in one read()",
+               [py, str(HERE / "oneread_server.py"), "--port", str(PORT_BASE + 7), "--mode",
+                "one-read"]),
+        Server("onerecord", PORT_BASE + 8, "MODEL: first read() must be exactly one record",
+               [py, str(HERE / "oneread_server.py"), "--port", str(PORT_BASE + 8), "--mode",
+                "one-record"]),
+    ]
+    out = []
+    for s in defs:
+        if enabled and s.name not in enabled:
+            continue
+        if s.name == "gnutls" and not shutil.which("gnutls-serv"):
+            print("skip gnutls: gnutls-serv not installed", file=sys.stderr)
+            continue
+        if s.name == "nginx":
+            if not shutil.which("nginx"):
+                print("skip nginx: not installed", file=sys.stderr)
+                continue
+            s.cmd = nginx_cmd(work, s.port, cert, key)
+        if s.name == "go" and not (work / "bin/goserver").exists():
+            print("skip go: run setup.sh first", file=sys.stderr)
+            continue
+        out.append(s)
+    return out
+
+
+def nginx_cmd(work: Path, port: int, cert: Path, key: Path) -> list:
+    prefix = work / "nginx"
+    (prefix / "logs").mkdir(parents=True, exist_ok=True)
+    conf = prefix / "nginx.conf"
+    conf.write_text(f"""daemon off;
+master_process off;
+worker_processes 1;
+pid {prefix}/nginx.pid;
+error_log {prefix}/logs/error.log info;
+events {{ worker_connections 64; }}
+http {{
+    access_log off;
+    client_body_temp_path {prefix}/tmp_body;
+    proxy_temp_path {prefix}/tmp_proxy;
+    fastcgi_temp_path {prefix}/tmp_fastcgi;
+    uwsgi_temp_path {prefix}/tmp_uwsgi;
+    scgi_temp_path {prefix}/tmp_scgi;
+    server {{
+        listen 127.0.0.1:{port} ssl;
+        server_name {SNI};
+        ssl_certificate {cert};
+        ssl_certificate_key {key};
+        ssl_session_tickets off;
+        return 200 "ok\\n";
+    }}
+}}
+""")
+    return ["nginx", "-p", str(prefix), "-c", str(conf), "-e", str(prefix / "logs/error.log")]
+
+
+def wait_port(port: int, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
+            return
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError(f"nothing listening on {port}")
+
+
+def start(s: Server, logdir: Path) -> None:
+    s.log = logdir / f"{s.name}.log"
+    if s.per_connection:
+        s.log.write_text("")
+        return
+    f = open(s.log, "wb")
+    s.proc = subprocess.Popen(s.cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT,
+                              start_new_session=True)
+    # Not wait_port(): a probe connection would be the server's first (logged) connection.
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if s.proc.poll() is not None:
+            raise RuntimeError(f"{s.name} exited: {s.log.read_text()[-2000:]}")
+        if listening(s.port):
+            return
+        time.sleep(0.05)
+    raise RuntimeError(f"{s.name} did not listen on {s.port}")
+
+
+def listening(port: int) -> bool:
+    """True if a TCP socket listens on 127.0.0.1:port (reads /proc, connects to nothing)."""
+    want = f"0100007F:{port:04X}"
+    try:
+        for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+            parts = line.split()
+            if parts[1] == want and parts[3] == "0A":
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def stop(s: Server) -> None:
+    if s.proc and s.proc.poll() is None:
+        s.proc.terminate()
+        try:
+            s.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            s.proc.kill()
+
+
+def run_rustls(s: Server, work: Path, hello_name: str, hello: bytes, case) -> dict:
+    kex = RUSTLS_KEX_FOR_HELLO[hello_name]
+    cmd = [str(CORE), "server", "--bind", f"127.0.0.1:{s.port}", "--kex", kex, "--cert-dir",
+           str(work / "certs/ecdsa_p256/depth1"), "--timeout-ms", "4000"]
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    line = proc.stderr.readline()
+    if not line.startswith("READY"):
+        proc.kill()
+        raise RuntimeError(f"rustls server: {line!r}")
+    res = probe.run_case("127.0.0.1", s.port, hello, case)
+    try:
+        out, err = proc.communicate(timeout=8)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+    note = ""
+    try:
+        j = json.loads(out.strip().splitlines()[-1])
+        e = j.get("error")
+        note = f"{e['kind']}: {e['message']}" if e else "handshake ok"
+    except (ValueError, IndexError, KeyError, TypeError):
+        note = (out + err).strip()[-300:]
+    res["server_log"] = note
+    return res
+
+
+def run_server_cases(s: Server, work: Path, hellos: dict, cases, reps: int, sink, lock) -> None:
+    for hello_name, hello in hellos.items():
+        for case in cases:
+            if not probe.applicable(case, hello):
+                continue
+            for rep in range(reps):
+                if s.per_connection:
+                    res = run_rustls(s, work, hello_name, hello, case)
+                else:
+                    off = s.log.stat().st_size
+                    res = probe.run_case("127.0.0.1", s.port, hello, case)
+                    time.sleep(0.15)  # let the server log its verdict
+                    with open(s.log, "rb") as f:
+                        f.seek(off)
+                        res["server_log"] = f.read().decode(errors="replace").strip()[-600:]
+                    if s.proc and s.proc.poll() is not None:
+                        raise RuntimeError(f"{s.name} died during {case.name}")
+                res.update(server=s.name, hello=hello_name, rep=rep)
+                with lock:
+                    sink.write(json.dumps(res) + "\n")
+                    sink.flush()
+
+
+# --------------------------------------------------------------------------------------------
+# pcap verification (loopback, stdlib parser)
+# --------------------------------------------------------------------------------------------
+
+
+def c2s_segments(pcap: Path, server_ports: set[int]) -> dict[int, list[int]]:
+    """Client local port -> payload sizes of its data segments to a server port, in order."""
+    data = pcap.read_bytes()
+    magic = data[:4]
+    endian = "<" if magic in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1") else ">"
+    linktype = struct.unpack(endian + "I", data[20:24])[0]
+    l2 = {1: 14, 113: 16, 276: 20, 0: 4}.get(linktype)
+    if l2 is None:
+        raise RuntimeError(f"unsupported pcap linktype {linktype}")
+    out: dict[int, list[int]] = collections.defaultdict(list)
+    seen: set[tuple[int, int]] = set()
+    p = 24
+    while p + 16 <= len(data):
+        incl = struct.unpack(endian + "I", data[p + 8 : p + 12])[0]
+        pkt = data[p + 16 : p + 16 + incl]
+        p += 16 + incl
+        ip = pkt[l2:]
+        if len(ip) < 20 or ip[0] >> 4 != 4 or ip[9] != 6:
+            continue
+        ihl = (ip[0] & 0xF) * 4
+        total = int.from_bytes(ip[2:4], "big")
+        tcp = ip[ihl:]
+        if len(tcp) < 20:
+            continue
+        sport, dport = struct.unpack(">HH", tcp[:4])
+        seq = int.from_bytes(tcp[4:8], "big")
+        doff = (tcp[12] >> 4) * 4
+        payload = total - ihl - doff
+        if dport in server_ports and payload > 0 and (sport, seq) not in seen:
+            seen.add((sport, seq))  # ignore retransmissions
+            out[sport].append(payload)
+    return out
+
+
+# --------------------------------------------------------------------------------------------
+# Summary
+# --------------------------------------------------------------------------------------------
+
+CONTROL = {
+    "plain": None,
+    "junk_after_flight": None,
+    "ccs_then_junk_after_flight": "junk_after_flight",
+    "ccs_after_flight_then_junk": "junk_after_flight",
+}
+
+
+def summarise(rows: list[dict]) -> dict:
+    groups: dict[tuple, list[dict]] = collections.defaultdict(list)
+    for r in rows:
+        groups[(r["hello"], r["server"], r["case"])].append(r)
+    cells = {}
+    for key, rs in groups.items():
+        c = collections.Counter(r["outcome"] for r in rs)
+        cells[key] = {
+            "outcomes": dict(c),
+            "n": len(rs),
+            "modal": c.most_common(1)[0][0],
+            "unanimous": len(c) == 1,
+            "wire_ok": (all(r.get("wire_ok") for r in rs)
+                        if all("wire_ok" in r for r in rs) else None),
+        }
+    for (hello, server, case), cell in cells.items():
+        ctrl = CONTROL.get(case, "plain")
+        cell["control"] = ctrl
+        if ctrl is None:
+            cell["same_as_control"] = None
+            continue
+        cc = cells.get((hello, server, ctrl))
+        cell["same_as_control"] = bool(
+            cc and cell["unanimous"] and cc["unanimous"] and cell["modal"] == cc["modal"]
+        )
+    return cells
+
+
+def short(outcome: str) -> str:
+    return (outcome.replace("ServerHello", "SH").replace("; ", " · ")
+            .replace(",fatal)", ")").replace("records ", ""))
+
+
+def render_markdown(cells: dict, servers: list[str], hellos: list[str], cases: list[str]) -> str:
+    lines = []
+    for h in hellos:
+        lines.append(f"\n### Hello `{h}`\n")
+        lines.append("| case | " + " | ".join(servers) + " |")
+        lines.append("|---|" + "---|" * len(servers))
+        for case in cases:
+            row = [f"`{case}`"]
+            present = False
+            for s in servers:
+                cell = cells.get((h, s, case))
+                if not cell:
+                    row.append("n/a")
+                    continue
+                present = True
+                if cell["unanimous"]:
+                    txt = short(cell["modal"])
+                else:
+                    txt = " / ".join(f"{short(o)} ({k}/{cell['n']})"
+                                     for o, k in sorted(cell["outcomes"].items(),
+                                                        key=lambda kv: -kv[1]))
+                if cell["same_as_control"] is False:
+                    txt = f"**{txt}** ≠"
+                if cell["wire_ok"] is False:
+                    txt += " (wire!)"
+                row.append(txt)
+            if present:
+                lines.append("| " + " | ".join(row) + " |")
+    return "\n".join(lines) + "\n"
+
+
+# --------------------------------------------------------------------------------------------
+# run
+# --------------------------------------------------------------------------------------------
+
+
+def cmd_run(args) -> int:
+    if sys.platform != "linux":
+        print("matrix run needs Linux (loopback, /proc, MSG_EOR)", file=sys.stderr)
+        return 2
+    work = Path(args.work).expanduser()
+    hellos = {p.stem: p.read_bytes() for p in sorted((work / "hellos").glob("*.bin"))}
+    if args.hello:
+        hellos = {k: v for k, v in hellos.items() if k in args.hello}
+    if not hellos:
+        print("no hellos: run `matrix.py capture` first", file=sys.stderr)
+        return 2
+    cases = [probe.CASE_BY_NAME[c] for c in args.case] if args.case else list(probe.CASES)
+    servers = server_defs(work, set(args.server) if args.server else None)
+    out = Path(args.out).expanduser() if args.out else work / time.strftime("run-%Y%m%dT%H%M%S")
+    out.mkdir(parents=True, exist_ok=True)
+    logdir = out / "logs"
+    logdir.mkdir(exist_ok=True)
+    tcpdump = None
+    pcap = out / "lo.pcap"
+    if args.pcap:
+        ports = " or ".join(f"port {s.port}" for s in servers)
+        tcpdump = subprocess.Popen(["sudo", "-n", "tcpdump", "-i", "lo", "-s", "128", "-U", "-w",
+                                    str(pcap), f"tcp and ({ports})"],
+                                   stderr=subprocess.DEVNULL)
+        time.sleep(1.0)
+    results = out / "results.jsonl"
+    lock = threading.Lock()
+    try:
+        for s in servers:
+            start(s, logdir)
+        with open(results, "w") as sink, concurrent.futures.ThreadPoolExecutor(len(servers)) as ex:
+            futs = [ex.submit(run_server_cases, s, work, hellos, cases, args.reps, sink, lock)
+                    for s in servers]
+            for f in futs:
+                f.result()
+    finally:
+        for s in servers:
+            stop(s)
+        if tcpdump:
+            time.sleep(1.0)
+            tcpdump.send_signal(signal.SIGINT)  # sudo relays it to tcpdump
+            tcpdump.wait(timeout=10)
+    rows = [json.loads(line) for line in results.read_text().splitlines()]
+    if args.pcap:
+        segs = c2s_segments(pcap, {s.port for s in servers})
+        for r in rows:
+            got = segs.get(r["local_port"], [])
+            r["wire_segments"] = got
+            r["wire_ok"] = got == r["writes"]
+        results.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        bad = [r for r in rows if not r["wire_ok"]]
+        print(f"pcap: {len(rows) - len(bad)}/{len(rows)} probes left exactly one segment per write")
+        for r in bad[:10]:
+            print(f"  {r['server']} {r['hello']} {r['case']}: writes {r['writes']} wire {r['wire_segments']}")
+    cells = summarise(rows)
+    (out / "summary.json").write_text(json.dumps(
+        {"|".join(k): v for k, v in sorted(cells.items())}, indent=1) + "\n")
+    md = render_markdown(cells, [s.name for s in servers], list(hellos), [c.name for c in cases])
+    (out / "matrix.md").write_text(md)
+    print(md)
+    print(f"results: {out}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--work", default=os.environ.get("INTEROP_WORK", "~/interop-work"))
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("capture", help="capture the ClientHellos")
+    r = sub.add_parser("run", help="run the matrix")
+    r.add_argument("--reps", type=int, default=5)
+    r.add_argument("--server", action="append", help="only this server (repeatable)")
+    r.add_argument("--hello", action="append", help="only this hello (repeatable)")
+    r.add_argument("--case", action="append", choices=sorted(probe.CASE_BY_NAME))
+    r.add_argument("--pcap", action="store_true", help="verify segmentation with tcpdump (sudo)")
+    r.add_argument("--out", help="output directory (default: WORK/run-<timestamp>)")
+    args = ap.parse_args(argv)
+    return cmd_capture(args) if args.cmd == "capture" else cmd_run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
