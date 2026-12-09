@@ -111,3 +111,15 @@ host-busy-keeper	25	20	0.329	4.232	11.020	19.389
 host-busy-keeper	50	20	0.118	2.276	14.499	20.084
 # same regime, verification sweeps (20/50/100 ms, smoke grid): --timer-keeper off -> block 100 ms median 218.5 (abort);
 # --timer-keeper auto -> keeper on (idle overshoot 57.2 ms, 5.4 ms with keeper), block 100 ms median 115.0 (abort)
+# probe7, 22:21, busy host again (CPU-heavy foreground app on the Mac; check-env idle overshoot 55 ms, sweep preflight 40.7 ms,
+# 5.7 ms with the keeper): section I re-run with the shipped 1 ms keeper and 0.5 ms, N=40, pq_only, mldsa44 depth1
+I7.idle	0	pq_only	40/40	connect med 0.216 p90 0.351	handshake med 0.850 p90 1.492 min 0.482
+I7.SCHED_IDLE spin all	0	pq_only	40/40	connect med 0.257 p90 1.546	handshake med 3.037 p90 4.138 min 0.816
+I7.keeper 0.001s	0	pq_only	40/40	connect med 0.214 p90 0.365	handshake med 0.927 p90 1.445 min 0.452
+I7.keeper 0.0005s	0	pq_only	40/40	connect med 0.202 p90 0.385	handshake med 0.962 p90 1.448 min 0.534
+I7.idle	50	pq_only	40/40	connect med 162.704 p90 230.964	handshake med 150.215 p90 223.637 min 53.376
+I7.SCHED_IDLE spin all	50	pq_only	40/40	connect med 50.869 p90 51.995	handshake med 52.369 p90 55.424 min 50.864
+I7.keeper 0.001s	50	pq_only	40/40	connect med 66.128 p90 73.961	handshake med 65.268 p90 74.349 min 52.293
+I7.keeper 0.0005s	50	pq_only	40/40	connect med 60.631 p90 71.354	handshake med 60.863 p90 69.184 min 51.950
+# same regime, 22:20: check-env --full netem 50 ms step with keeper on (auto) -> median 67.65 ms (FAIL); sweep 20/50/100 smoke grid
+# --timer-keeper auto -> keeper on, block 50 ms median 60.85 p95 83.70 min 51.27 (abort). Not a quiet-host verification.
