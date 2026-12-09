@@ -154,6 +154,11 @@ class HandshakeFixture:
     ch_cwnd_one: bool = False  # cwnd = 1 (after two SYN timeouts): each CH segment waits for the previous one's ACK
     server_compute_ms: float = 0.0  # extra server time between the ClientHello and its first flight (kex + signature)
     client_compute_ms: float = 0.0  # extra client time between connect() returning and the ClientHello write
+    #: the tail guard (DESIGN.md §13.38): this many 6-byte CCS records right after the ClientHello,
+    #: each its own frame (or, with ``guard_coalesced``, riding in the hello's last segment); the
+    #: client's second flight then carries no CCS (pqbench-core suppresses rustls's own)
+    tail_guards: int = 0
+    guard_coalesced: bool = False
 
     # -- derived sizes (so tests can assert against the same numbers) ------
 
@@ -179,8 +184,9 @@ class HandshakeFixture:
         return sh + tls_record(TLS_CCS, b"\x01") + enc_records
 
     def client_second_flight(self) -> bytes:
-        """CCS + encrypted Finished."""
-        return tls_record(TLS_CCS, b"\x01") + tls_record(TLS_APPDATA, b"\xbb" * self.client_finished_len)
+        """CCS + encrypted Finished (no CCS when the tail guard already sent it)."""
+        fin = tls_record(TLS_APPDATA, b"\xbb" * self.client_finished_len)
+        return fin if self.tail_guards else tls_record(TLS_CCS, b"\x01") + fin
 
     # -- packet construction -------------------------------------------------
 
@@ -258,7 +264,8 @@ class HandshakeFixture:
         ch = self.client_hello_record()
         cseq = cisn + 1
         t = t_client_has_synack + eps
-        ch_segs = segments(ch)
+        guard = tls_record(TLS_CCS, b"\x01")
+        ch_segs = segments(ch + (guard * self.tail_guards if self.guard_coalesced else b""))
         ch_offsets = [sum(len(x) for x in ch_segs[:i]) for i in range(len(ch_segs) + 1)]
         ch_sent: list[float] = []  # logical send time of the copy that reaches the server
         for i, seg in enumerate(ch_segs):
@@ -281,6 +288,10 @@ class HandshakeFixture:
                 while n_ok in got:
                     n_ok += 1
                 s2c("A", sisn + 1, cisn + 1 + ch_offsets[n_ok], ms=ch_sent[i] + half + eps + half)
+        if not self.guard_coalesced:
+            for k in range(self.tail_guards):
+                c2s("PA", cseq, sisn + 1, guard, ms=t + self.client_compute_ms + cdelay + (len(ch_segs) + k) * 0.01)
+                cseq += len(guard)
         t_server_has_ch = max(ch_sent) + half + eps
         # --- Server first flight: SH (plaintext) [+ CCS] + encrypted records.
         flight = self.server_flight()

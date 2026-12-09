@@ -76,7 +76,7 @@ TRIALS_CAPTURE_COLUMNS = {
     "foreign_frames", "bytes_c2s_wire", "bytes_s2c_wire", "client_hello_record_bytes",
     "server_flight_payload_bytes", "server_flight_wire_bytes", "server_flight_aligned",
     "hello_retry_request", "offered_groups", "selected_group", "syn_mss", "syn_to_synack_ns",
-    "client_port", "capture_ok", "capture_issues",
+    "client_port", "capture_ok", "capture_issues", "pre_reply_ccs_records", "pre_reply_ccs_frames",
 }
 
 
@@ -1016,3 +1016,31 @@ def test_first_ack_after_the_syn_ack_is_a_dup_ack_whatever_its_window(tmp_path: 
     dups = [p for p in s.packets if p.is_dup_ack]
     assert s.dup_ack_count == 1 and len(dups) == 1 and dups[0].direction == "s2c"
     assert s.retransmit_count == 0
+
+
+# --------------------------------------------------------------------------- tail guard wire proof
+
+
+def test_pre_reply_ccs_is_zero_without_a_guard(tmp_path: Path) -> None:
+    """rustls's own CCS leaves with the Finished, after the server's reply: never counted (base = 0/0)."""
+    s = _analyze(HandshakeFixture(), tmp_path)
+    assert (s.pre_reply_ccs_records, s.pre_reply_ccs_frames) == (0, 0)
+    row = s.to_row_dict()
+    assert row["pre_reply_ccs_records"] == 0 and row["pre_reply_ccs_frames"] == 0
+
+
+@pytest.mark.parametrize("guards", [1, 2])
+def test_pre_reply_ccs_counts_guards_that_left_as_their_own_frame(tmp_path: Path, guards: int) -> None:
+    fx = HandshakeFixture(tail_guards=guards, client_hello_target=1749)
+    s = _analyze(fx, tmp_path)
+    assert s.capture_ok, s.anomalies
+    assert (s.pre_reply_ccs_records, s.pre_reply_ccs_frames) == (guards, guards)
+    # the hello is still 2 segments; the guards are extra, 6-byte data frames
+    c2s_data = _packets(s, "c2s", data_only=True)
+    assert [p.payload_len for p in c2s_data[:2 + guards]] == [1448, 301] + [6] * guards
+
+
+def test_pre_reply_ccs_flags_a_guard_coalesced_into_the_hello_tail(tmp_path: Path) -> None:
+    """records > frames is the signature of a guard that did NOT get its own segment."""
+    s = _analyze(HandshakeFixture(tail_guards=1, guard_coalesced=True, client_hello_target=1749), tmp_path)
+    assert (s.pre_reply_ccs_records, s.pre_reply_ccs_frames) == (1, 0)

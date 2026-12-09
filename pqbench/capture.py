@@ -98,6 +98,7 @@ __all__ = [
     "parse_client_hello",
     "parse_server_hello",
     "parse_tcpdump_summary",
+    "pre_reply_ccs",
     "reassemble",
     "scan_records",
 ]
@@ -1646,6 +1647,56 @@ def attribute_first_flights(
     return FirstFlightSummary(client, server, syn, rtt_ns)
 
 
+def pre_reply_ccs(flow: FlowSummary, client_records: Sequence[TlsRecord]) -> tuple[int, int]:
+    """``(records, frames)``: client CCS records that left BEFORE the server's first data frame.
+
+    The on-the-wire proof of the tail guard (DESIGN.md §13.38).  ``records`` counts the distinct
+    client ``change_cipher_spec`` records whose bytes are covered by c2s data frames captured
+    before the first s2c payload frame; ``frames`` counts those that rode ALONE in such a frame
+    (frame range == record range, i.e. its own TCP segment).  rustls sends its own compatibility
+    CCS only after processing the ServerHello, so on ``base`` both are 0 by construction; on a
+    guard arm they equal the guard count when every guard left as its own segment, and
+    ``records > frames`` means a guard was coalesced into a neighbouring segment.
+
+    The tap is post-qdisc on the client (DESIGN §13.4): a guard netem dropped never appears, and
+    its retransmission leaves after the server has replied, so under loss both numbers are LOWER
+    bounds.  They are exact at 0 % loss, which is why every guard sweep keeps zero-loss cells.
+    """
+    first_reply = min(
+        (p.timestamp_ns for p in flow.packets if p.direction == S2C and p.payload_len > 0),
+        default=None,
+    )
+    c2s_data = [p for p in flow.packets if p.direction == C2S and p.payload_len > 0]
+    # c2s_segments holds one (rel, payload) per c2s payload frame, in capture order -- the same
+    # frames, in the same order, as c2s_data.
+    spans = [
+        (rel, rel + len(payload))
+        for p, (rel, payload) in zip(c2s_data, flow.c2s_segments, strict=False)
+        if first_reply is None or p.timestamp_ns < first_reply
+    ]
+    records = frames = 0
+    for rec in client_records:
+        if rec.content_type != TLS_CCS or not rec.complete:
+            continue
+        start = rec.offset + 1  # stream offset 0 is relative sequence 1 (the SYN occupies 0)
+        end = start + rec.wire_len
+        covered = ByteRangeSet()
+        for a, b in spans:
+            if a < end and b > start:
+                covered.add(max(a, start), min(b, end))
+        if _covers(covered, start, end):
+            records += 1
+            if (start, end) in spans:
+                frames += 1
+    return records, frames
+
+
+def _covers(ranges: ByteRangeSet, start: int, end: int) -> bool:
+    """Whether ``ranges`` covers every byte of ``[start, end)``."""
+    _, new = ranges.add(start, end)
+    return new == 0
+
+
 # --------------------------------------------------------------------------- summary
 
 ANOMALY_CODES: Final[frozenset[str]] = frozenset(
@@ -1730,6 +1781,10 @@ class CaptureSummary:
     packets: tuple[CapturedPacket, ...] = field(repr=False)
     first_flights: FirstFlightSummary | None = None
     """Per-trial first-flight loss attribution (schema v4; DESIGN.md §13.38)."""
+    #: client CCS records that left before the server's first data frame, and how many of them
+    #: rode alone in a frame (:func:`pre_reply_ccs`; the tail guard's wire proof, 0/0 on ``base``)
+    pre_reply_ccs_records: int | None = None
+    pre_reply_ccs_frames: int | None = None
 
     @property
     def capture_ok(self) -> bool:
@@ -1766,6 +1821,8 @@ class CaptureSummary:
             "syn_mss": self.syn_mss,
             "syn_to_synack_ns": self.syn_to_synack_ns,
             "client_port": self.client_port,
+            "pre_reply_ccs_records": self.pre_reply_ccs_records,
+            "pre_reply_ccs_frames": self.pre_reply_ccs_frames,
             "capture_ok": self.capture_ok,
             "capture_issues": self.anomalies,
         }
@@ -1821,6 +1878,7 @@ class PcapAnalyzer:
         except Exception:  # noqa: BLE001 - an attribution bug must never cost the trial its capture columns
             self._log.exception("%s: first-flight attribution failed; its columns stay NULL", path.name)
             first_flights = None
+        ccs_records, ccs_frames = pre_reply_ccs(flow, tls.client_records)
         return CaptureSummary(
             packet_count_c2s=flow.frames_c2s,
             packet_count_s2c=flow.frames_s2c,
@@ -1850,6 +1908,8 @@ class PcapAnalyzer:
             anomalies=anomalies,
             packets=flow.packets,
             first_flights=first_flights,
+            pre_reply_ccs_records=ccs_records,
+            pre_reply_ccs_frames=ccs_frames,
         )
 
     def _anomalies(
