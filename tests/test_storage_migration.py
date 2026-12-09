@@ -16,7 +16,7 @@ import pytest
 
 import pqbench.storage.repository as repository_module
 from pqbench.storage import MIGRATIONS, ResultRepository, StorageError
-from pqbench.storage.repository import SCHEMA_VERSION, V5_TRIAL_COLUMNS
+from pqbench.storage.repository import SCHEMA_VERSION, V5_TRIAL_COLUMNS, V6_TRIAL_COLUMNS
 from tests.test_storage import V3_CHECK, V5_CHECK, make_packet, make_run, make_trial, v4_schema_sql
 
 
@@ -37,7 +37,7 @@ def make_v4_db(path: Path) -> tuple[int, int]:
     for arm in ("base", "rto_low"):
         row = make_trial(run_id, recovery_arm=arm, client_rto_min_us=8000 if arm == "rto_low" else 200000).to_row()
         row.pop("trial_id")
-        for column in V5_TRIAL_COLUMNS:
+        for column in (*V5_TRIAL_COLUMNS, *V6_TRIAL_COLUMNS):
             row.pop(column)
         cur = conn.execute(
             f"INSERT INTO trials ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", list(row.values())
@@ -60,11 +60,12 @@ def user_version(path: Path) -> int:
 
 
 def test_v4_to_v5_is_registered() -> None:
-    assert SCHEMA_VERSION == 5
-    assert set(MIGRATIONS) == {3, 4}
+    assert SCHEMA_VERSION == 6  # v6 (ack_hold) sits on top; tests/test_storage.py::TestMigrationV6
+    assert set(MIGRATIONS) == {3, 4, 5}
     assert MIGRATIONS[4].added_columns["trials"] == frozenset(V5_TRIAL_COLUMNS)
     assert MIGRATIONS[4].check_rewrite == (V3_CHECK, V5_CHECK)
     assert len(V5_TRIAL_COLUMNS) == 17
+    assert MIGRATIONS[5].check_rewrite[0] == V5_CHECK  # v6 rebuilds from exactly the v5 text
 
 
 def test_a_v4_file_is_refused_for_writing_and_names_the_migration(tmp_path: Path) -> None:
@@ -100,7 +101,7 @@ def test_migrate_v4_to_v5_keeps_every_row_and_admits_the_tlp_floor_arms(tmp_path
     path = tmp_path / "v4-copy.db"
     run_id, packet_trial = make_v4_db(path)
     with ResultRepository(path) as repo:
-        assert repo.migrate() == [5]
+        assert repo.migrate() == [5, 6]
         assert repo.schema_version() == SCHEMA_VERSION and not repo.needs_migration
         trials = repo.fetch_trials(run_id, include_warmup=True)
         assert [t.recovery_arm for t in trials] == ["base", "rto_low"]
@@ -151,8 +152,8 @@ def test_never_stamped_v4_layout_is_migratable(tmp_path: Path) -> None:
     conn.close()
     with ResultRepository(path) as repo:
         assert repo.schema_version() == 0 and repo.needs_migration
-        assert repo.migrate() == [5]
-        assert repo.schema_version() == 5
+        assert repo.migrate() == [5, 6]
+        assert repo.schema_version() == SCHEMA_VERSION
 
 
 def test_migrate_refuses_read_only_and_leaves_current_files_alone(tmp_path: Path) -> None:
@@ -173,7 +174,7 @@ def test_a_failed_rebuild_leaves_the_v4_file_intact(tmp_path: Path, monkeypatch:
     run_id, _ = make_v4_db(path)
     before = path.read_bytes()
     broken = MIGRATIONS[4]._replace(check_rewrite=("CHECK (no such constraint)", V5_CHECK))
-    monkeypatch.setattr(repository_module, "MIGRATIONS", {3: MIGRATIONS[3], 4: broken})
+    monkeypatch.setattr(repository_module, "MIGRATIONS", {3: MIGRATIONS[3], 4: broken, 5: MIGRATIONS[5]})
     with ResultRepository(path) as repo:
         with pytest.raises(StorageError, match="expected constraint"):
             repo.migrate()
@@ -192,7 +193,7 @@ def test_cli_migrate_db(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
     path = tmp_path / "copy.db"
     make_v4_db(path)
     assert cli.main(["migrate-db", "--db", str(path)]) == 0
-    assert "schema version 4 -> 5" in capsys.readouterr().out
-    assert user_version(path) == 5
+    assert f"schema version 4 -> {SCHEMA_VERSION}" in capsys.readouterr().out
+    assert user_version(path) == SCHEMA_VERSION
     assert cli.main(["migrate-db", "--db", str(path)]) == 0
     assert "nothing to do" in capsys.readouterr().out

@@ -165,7 +165,7 @@ _FINAL_STATUSES: Final[frozenset[str]] = frozenset({"finished", "aborted"})
 """The statuses :meth:`ResultRepository.finish_run` may set; only :meth:`ResultRepository.reopen_run`
 returns a run to ``running`` (otherwise a row could carry ``finished_at`` while still ``running``)."""
 
-SCHEMA_VERSION: Final[int] = 5
+SCHEMA_VERSION: Final[int] = 6
 """Stamped into ``PRAGMA user_version`` by :meth:`ResultRepository.init_schema`.
 
 History: 1 = initial schema; 2 = ``profile_verifications.rtt_quantum_ms`` (the print resolution of
@@ -191,6 +191,10 @@ of the block.  SQLite cannot alter a CHECK constraint, so the v4 -> v5 step REBU
 its live definition (every row copied with its ``trial_id``; ``packets`` keeps pointing at the same
 ids) in the same single transaction as every other step.  A v3 or v4 file opens read-only-compatible
 without migrating.
+6 = the ack_hold arm and the forced-drop cells (DESIGN §13.40): the ``trials.recovery_arm`` CHECK
+also admits ``ack_hold`` and ``delack_srv``, and the :data:`V6_TRIAL_COLUMNS` (APPENDED after the v5
+ones) record each trial's forced drop and the tc programs' counters.  Like v4 -> v5, the v5 -> v6 step
+REBUILDS ``trials`` from its live definition with the widened CHECK, in the same single transaction.
 
 The column comparison in :meth:`ResultRepository.check_schema` is the primary compatibility
 guard: databases created before this stamp existed carry ``user_version`` 0, which is
@@ -215,6 +219,15 @@ _V5_TRIAL_DECLS: Final[tuple[tuple[str, str], ...]] = (
 
 V5_TRIAL_COLUMNS: Final[tuple[str, ...]] = tuple(name for name, _ in _V5_TRIAL_DECLS)
 """The ``trials`` columns schema v5 (the TLP-only floor) added, in table order.  A v4 database lacks exactly these."""
+
+V6_TRIAL_COLUMNS: Final[tuple[str, ...]] = (
+    "drop_target", "drop_done", "server_acks_withheld", "server_partial_acks_passed", "ack_hold_expired",
+    "tc_ch_record_len", "server_delack", "server_delack_inherited",
+)
+"""The ``trials`` columns schema v6 (ack_hold, forced drops) added, in table order.  A v5 database lacks exactly these."""
+
+FORCED_DROP_NONE: Final[str] = "none"
+"""``trials.drop_target`` of an ordinary (not forced-drop) trial."""
 
 METRIC_COLUMNS: Final[frozenset[str]] = frozenset({
     # condition / configuration (numeric)
@@ -256,6 +269,9 @@ METRIC_COLUMNS: Final[frozenset[str]] = frozenset({
     "server_tcpi_rto_at_restore_us", "server_tcpi_unacked_at_restore",
     "client_floor_before_restore_us", "server_floor_before_restore_us",
     "client_tcpi_backoff_at_restore", "server_tcpi_rto_at_set_us", "server_tcpi_backoff_at_restore",
+    # ack_hold arm and forced drops (schema v6): the tc programs' per-trial counters
+    "drop_done", "server_acks_withheld", "server_partial_acks_passed", "ack_hold_expired", "tc_ch_record_len",
+    "server_delack", "server_delack_inherited",
     # bookkeeping
     "server_port", "client_port", "wall_clock_ns", "client_exit_code", "server_exit_code",
 })
@@ -301,6 +317,18 @@ class Migration(NamedTuple):
 _RECOVERY_ARM_CHECK_V3: Final[str] = "CHECK (recovery_arm IN ('base','rto_low'))"
 _RECOVERY_ARM_CHECK_V5: Final[str] = "CHECK (recovery_arm IN ('base','rto_low','tlp_floor_c','tlp_floor_cs'))"
 
+
+_V6_TRIAL_DECLS: Final[tuple[tuple[str, str], ...]] = (
+    ("drop_target", "TEXT"), ("drop_done", "INTEGER"), ("server_acks_withheld", "INTEGER"),
+    ("server_partial_acks_passed", "INTEGER"), ("ack_hold_expired", "INTEGER"), ("tc_ch_record_len", "INTEGER"),
+    ("server_delack", "INTEGER"), ("server_delack_inherited", "INTEGER"),
+)
+assert tuple(name for name, _ in _V6_TRIAL_DECLS) == V6_TRIAL_COLUMNS
+
+_RECOVERY_ARM_CHECK_V6: Final[str] = (
+    "CHECK (recovery_arm IN ('base','rto_low','tlp_floor_c','tlp_floor_cs','ack_hold','delack_srv'))"
+)
+
 MIGRATIONS: Final[Mapping[int, Migration]] = MappingProxyType({
     3: Migration(
         from_version=3,
@@ -312,6 +340,12 @@ MIGRATIONS: Final[Mapping[int, Migration]] = MappingProxyType({
         added_columns=MappingProxyType({"trials": frozenset(V5_TRIAL_COLUMNS)}),
         statements=tuple(f"ALTER TABLE trials ADD COLUMN {name} {decl}" for name, decl in _V5_TRIAL_DECLS),
         check_rewrite=(_RECOVERY_ARM_CHECK_V3, _RECOVERY_ARM_CHECK_V5),
+    ),
+    5: Migration(
+        from_version=5,
+        added_columns=MappingProxyType({"trials": frozenset(V6_TRIAL_COLUMNS)}),
+        statements=tuple(f"ALTER TABLE trials ADD COLUMN {name} {decl}" for name, decl in _V6_TRIAL_DECLS),
+        check_rewrite=(_RECOVERY_ARM_CHECK_V5, _RECOVERY_ARM_CHECK_V6),
     ),
 })
 """Registered schema migrations keyed by the version they upgrade FROM.  Only additive, nullable
@@ -1219,6 +1253,19 @@ class ResultRepository:
         missing = self._absent.get("trials", frozenset())
         return "".join(f", NULL AS {m}" if m in missing else f", {m}" for m in selected)
 
+    def _ordinary_trials(self) -> str:
+        """`` AND <not a forced-drop trial>`` -- or nothing on a database without ``drop_target``.
+
+        Forced-drop cells (DESIGN §13.40) are 0 %-loss profiles whose condition key (latency, loss,
+        ...) is the same as the ordinary 0 % cell's; pooled, one deliberate drop per trial would
+        land in the clean-link distribution.  Every condition-keyed reader excludes them; the
+        mechanism analysis reads them through :meth:`fetch_trials`.
+        """
+        _ = self._connection
+        if "drop_target" in self._absent.get("trials", frozenset()):
+            return ""
+        return f" AND (drop_target IS NULL OR drop_target = '{FORCED_DROP_NONE}')"
+
     def fetch_metric_rows(self, run_id: int, metrics: Sequence[str]) -> list[MetricRow]:
         """Per-trial rows for the analysis layer, **excluding warm-ups and failures**.
 
@@ -1230,7 +1277,8 @@ class ResultRepository:
         extra = self._metric_select(selected)
         sql = (
             "SELECT latency_ms, loss_pct, jitter_ms, kex_group, cert_profile, chain_depth" + extra +
-            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1 ORDER BY trial_id"
+            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1" + self._ordinary_trials() +
+            " ORDER BY trial_id"
         )
         rows = self._query(sql, (run_id,))
         return [
@@ -1257,7 +1305,8 @@ class ResultRepository:
         extra = self._metric_select(selected)
         sql = (
             "SELECT recovery_arm, latency_ms, loss_pct, cert_profile" + extra +
-            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1 ORDER BY trial_id"
+            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1" + self._ordinary_trials() +
+            " ORDER BY trial_id"
         )
         rows = self._query(sql, (run_id,))
         return [
@@ -1282,7 +1331,8 @@ class ResultRepository:
         extra = self._metric_select(selected)
         sql = (
             "SELECT mtu, kex_group, latency_ms, loss_pct" + extra +
-            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1 ORDER BY trial_id"
+            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1" + self._ordinary_trials() +
+            " ORDER BY trial_id"
         )
         rows = self._query(sql, (run_id,))
         return [
@@ -1365,7 +1415,9 @@ __all__ = [
     "METRIC_COLUMNS",
     "RUN_STATUSES",
     "SCHEMA_VERSION",
+    "FORCED_DROP_NONE",
     "V5_TRIAL_COLUMNS",
+    "V6_TRIAL_COLUMNS",
     "ArmMetricRow",
     "BoundaryMetricRow",
     "Condition",

@@ -659,9 +659,9 @@ def test_migrate_db_upgrades_a_v3_database_explicitly(tmp_path: Path, capsys: py
 
     db = write_v3_database(tmp_path / "old.db")
     assert cli.main(["migrate-db", "--db", str(db), "--dry-run"]) == 0
-    assert "schema version 3, would migrate to 5" in capsys.readouterr().out
+    assert "schema version 3, would migrate to 6" in capsys.readouterr().out
     assert cli.main(["migrate-db", "--db", str(db)]) == 0
-    assert "schema version 3 -> 5" in capsys.readouterr().out
+    assert "schema version 3 -> 6" in capsys.readouterr().out
     assert cli.main(["migrate-db", "--db", str(db)]) == 0
     assert "nothing to do" in capsys.readouterr().out
     assert cli.main(["migrate-db", "--db", str(tmp_path / "absent.db")]) == 2
@@ -871,9 +871,10 @@ class _StubExecutor:
     def __init__(self, repository: Any, trial_runner_factory: Any, namespace_factory: Any, netem_factory: Any,
                  rtt_verifier_factory: Any, *, config: Any, environment: Any, pcap_dir: Path, progress: Any = None,
                  max_consecutive_config_failures: int = 3, capture_failure_abort_fraction: float = 0.05,
-                 on_trial_stored: Any = None) -> None:
+                 on_trial_stored: Any = None, tc_factory: Any = None) -> None:
         self.repository = repository
         self.factories = (trial_runner_factory, namespace_factory, netem_factory, rtt_verifier_factory)
+        self.tc_factory = tc_factory
         self.config = config
         self.environment = environment
         self.pcap_dir = Path(pcap_dir)

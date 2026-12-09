@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS trials (
   kex_group TEXT NOT NULL,                    -- CONFIG name: classical|hybrid|pq_only (spec column; see decisions)
   kex_group_name TEXT, kex_codepoint INTEGER, -- + negotiated IANA name / codepoint
   cert_profile TEXT NOT NULL, chain_depth INTEGER NOT NULL,
-  recovery_arm TEXT NOT NULL DEFAULT 'base' CHECK (recovery_arm IN ('base','rto_low','tlp_floor_c','tlp_floor_cs')),  -- + schema v3: comparative recovery arm; v5: the tlp_floor arms
+  recovery_arm TEXT NOT NULL DEFAULT 'base' CHECK (recovery_arm IN ('base','rto_low','tlp_floor_c','tlp_floor_cs','ack_hold','delack_srv')),  -- + schema v3: comparative recovery arm; v5: the tlp_floor arms; v6: ack_hold, delack_srv
   repetition_index INTEGER NOT NULL, is_warmup INTEGER NOT NULL CHECK (is_warmup IN (0,1)),
   tcp_connect_ns INTEGER, handshake_ns INTEGER, total_ns INTEGER,          -- client-side
   server_handshake_ns INTEGER, server_total_ns INTEGER,                     -- +
@@ -117,6 +117,19 @@ CREATE TABLE IF NOT EXISTS trials (
   client_floor_before_restore_us INTEGER, server_floor_before_restore_us INTEGER,
   client_tcpi_backoff_at_restore INTEGER, server_tcpi_rto_at_set_us INTEGER, server_tcpi_backoff_at_restore INTEGER,
   client_sysctls TEXT, server_sysctls TEXT,
+  -- + schema v6: the ack_hold arm and the forced-drop cells (DESIGN.md §13.40), APPENDED after v5.
+  -- drop_target: the profile's deterministic forced drop (none|ch_seg1|ch_seg2|srv_tail; part of
+  -- profile_id when not none).  The rest are the tc programs' per-trial counters, NULL when the sweep
+  -- attached no tc programs: drop_done = forced drops performed (0/1); server_acks_withheld = pure
+  -- partial ACKs of the ClientHello the server's veth withheld (ack_hold arm; at most 1 per
+  -- connection); server_partial_acks_passed = partial ACKs seen and let through (bound reached, SACK,
+  -- window expired; counted on the ack_hold arm only); ack_hold_expired = of those, passed because the
+  -- 200 ms hold window had elapsed; tc_ch_record_len = the ClientHello record length the server-side
+  -- program parsed from the 5-byte TLS header (NULL = it saw no record head).  server_delack /
+  -- server_delack_inherited: delack_srv only -- the accepted socket ran in delayed-ACK mode / had
+  -- already inherited it from the listener.
+  drop_target TEXT, drop_done INTEGER, server_acks_withheld INTEGER, server_partial_acks_passed INTEGER,
+  ack_hold_expired INTEGER, tc_ch_record_len INTEGER, server_delack INTEGER, server_delack_inherited INTEGER,
   UNIQUE (run_id, profile_id, kex_group, cert_profile, chain_depth, recovery_arm, repetition_index)  -- recovery_arm since schema v3
 );
 CREATE INDEX IF NOT EXISTS idx_trials_condition ON trials (run_id, profile_id, kex_group, cert_profile, recovery_arm);

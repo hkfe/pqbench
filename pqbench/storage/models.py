@@ -220,7 +220,7 @@ class Trial:
     _BOOL_FIELDS: ClassVar[frozenset[str]] = frozenset(
         {"is_warmup", "success", "capture_ok", "server_flight_aligned", "hello_retry_request",
          "recovery_late_set", "ch_head_lost", "ch_tail_lost", "sf_head_lost", "sf_tail_lost",
-         "syn_phase_loss"}
+         "syn_phase_loss", "server_delack", "server_delack_inherited"}
     )
     _JSON_FIELDS: ClassVar[frozenset[str]] = frozenset({"capture_issues", "offered_groups"})
     _STR_FIELDS: ClassVar[frozenset[str]] = frozenset(
@@ -369,6 +369,15 @@ class Trial:
     #: per-namespace sysctl overrides read back for the block (JSON object text); NULL = none set
     client_sysctls: str | None = None
     server_sysctls: str | None = None
+    # schema v6: the ack_hold arm and the forced-drop cells (DESIGN.md §13.40); see schema.sql.
+    drop_target: str | None = None
+    drop_done: int | None = None
+    server_acks_withheld: int | None = None
+    server_partial_acks_passed: int | None = None
+    ack_hold_expired: int | None = None
+    tc_ch_record_len: int | None = None
+    server_delack: bool | None = None
+    server_delack_inherited: bool | None = None
 
     def __post_init__(self) -> None:
         _coerce_fields(self, bool_fields=self._BOOL_FIELDS, json_fields=self._JSON_FIELDS,
