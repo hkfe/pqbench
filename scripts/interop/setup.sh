@@ -52,6 +52,7 @@ fi
     echo "python3: $(python3 --version 2>&1)"
     command -v go >/dev/null && echo "go: $(go version)"
     command -v gnutls-serv >/dev/null && echo "gnutls-serv: $(gnutls-serv --version | head -1) (libgnutls $(dpkg-query -W -f='${Version}' 'libgnutls30*' 2>/dev/null | head -1))"
-    command -v nginx >/dev/null && echo "nginx: $(nginx -v 2>&1) ($(nginx -V 2>&1 | grep -o 'built with OpenSSL [^ ]*' || true); runtime $(dpkg-query -W -f='${Version}' libssl3t64 2>/dev/null || true))"
+    command -v nginx >/dev/null && echo "nginx: $(nginx -v 2>&1) ($(nginx -V 2>&1 | grep -o 'built with OpenSSL [^ ]*' || true); runtime $(dpkg-query -W -f='${Version}' libssl3t64 2>/dev/null || true); libnginx-mod-stream $(dpkg-query -W -f='${Version}' libnginx-mod-stream 2>/dev/null || echo absent))"
+    command -v tcpdump >/dev/null && echo "tcpdump: $(tcpdump --version 2>&1 | head -1)"
     echo "pqbench-core: $("$CORE" --version) / $("$CORE" list-groups | python3 -c 'import json,sys; j=json.load(sys.stdin); print("rustls", j["rustls_version"], j["provider_name"], j["provider_version"])')"
 } | tee "$WORK/versions.txt"
