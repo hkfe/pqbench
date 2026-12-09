@@ -2192,3 +2192,108 @@ depend on it, so I7 writes it from the storage contract).
       available) upgrades it in one transaction. A migrated file is column-for-column identical to a
       fresh v4 schema (tested). Migrated rows read NULL: their pcaps cannot be re-analysed safely
       (HANDOFF §8, `pcap_path` lies across databases).
+39. **The TLP-only floor: two more recovery arms, `tlp_floor_c` and `tlp_floor_cs`** (Spec 2 of
+    `docs/swarm/WAVE1-IDEATION.md`; built and smoke-tested, no sweep has run it). `base` and `rto_low`
+    are unchanged: their argv, socket syscalls and byte streams are what they were. `RecoveryArm::
+    lowers_rto_floor()` (true for `rto_low` only) now gates every pre-SYN path, so the new arms connect
+    with the control's `TcpStream::connect_timeout` and touch no listening socket.
+    * **The kernel claim, checked against the source at upstream tag `v7.0`** (the VM runs
+      `7.0.0-38-generic`). One per-socket value, `icsk_rto_min` (`TCP_RTO_MIN_US`), is read by two
+      timers at different moments:
+      - **RTO.** `net/ipv4/tcp_input.c:tcp_rtt_estimator` (called from `tcp_ack_update_rtt`, then
+        `tcp_set_rto`) on the FIRST RTT sample sets `mdev_us = 2m` and `rttvar_us = max(mdev_us,
+        tcp_rto_min_us(sk))`, and `include/net/tcp.h:__tcp_set_rto` gives `RTO = srtt/8 + rttvar_us`.
+        For the client that sample is the SYN/SYN-ACK, taken before `connect()` returns; for the
+        server, the handshake's final ACK, before `accept()` returns. Afterwards `rttvar_us` only moves
+        a quarter of the way toward `mdev_max_us` once per RTT window, and `mdev_max_us` is reset to
+        the LIVE `tcp_rto_min_us(sk)` at each window rollover. So the floor is "latched" at the SYN
+        sample in the sense that matters for one round trip: a floor lowered after `connect()` leaves
+        `tcpi_rto` at its base value for the ClientHello flight. It is NOT latched forever: a window
+        rollover that happens while the floor is low lets the NEXT rollover take one quarter-step
+        toward it (below).
+      - **TLP.** `net/ipv4/tcp_output.c:tcp_schedule_loss_probe` recomputes the probe timeout every
+        time it arms it: `srtt_us >> 2` (= 2·SRTT) plus `tcp_rto_min_us(sk)` when `packets_out == 1`,
+        plus `TCP_TIMEOUT_MIN_US` (2 ms) otherwise, then `min(that, time to the RTO)`. The floor is
+        read LIVE. This is upstream `1c2709cfff1d` ("tcp: fix excessive TLP and RACK timeouts from HZ
+        rounding", Oct 2023), first in v6.6; v6.5 added the constant `TCP_RTO_MIN` (checked in both
+        tags). The spec's "6.7" is off by one.
+      - **TCP_RTO_MIN_US** itself is upstream `f38805c5d26f` ("tcp: support TCP_RTO_MIN_US for
+        set/getsockopt use", Mar 2025): absent from the v6.14 uapi `linux/tcp.h`, present in v6.15's.
+        The repo said 6.11 (`rto.rs`), which was wrong; corrected. `net/ipv4/tcp.c:do_tcp_setsockopt`
+        refuses a value outside `[TCP_TIMEOUT_MIN, TCP_RTO_MIN]` jiffies with `EINVAL`.
+      - Consequence: only the single-packet probe moves. A hybrid hello is 2 segments; with both
+        outstanding the PTO is 2·SRTT + 2 ms whatever the floor. The floor binds when exactly one
+        hello segment is outstanding: the classical 1-segment hello, or a hybrid hello whose head was
+        ACKed and whose tail was lost (the tail-loss case §13.38 classifies as `rto` on `base`, where
+        2·SRTT + 200 ms is never earlier than the re-armed RTO). There the probe moves to ~2·SRTT +
+        8 ms and should be classified `tlp` by `ch_recovery_mode`.
+    * **Scope of the floor.** Client (`tlp_floor_c`, `tlp_floor_cs`): `rto::apply_late` after
+      `connect()` returns and before the first TLS byte (it reuses `set_rto_min_us` /
+      `read_rto_min_us`; `EINVAL` below 8 ms retries at 8 ms; any other failure, including
+      `ENOPROTOOPT`, fails the trial as `config`, exit 2, exactly like `rto_low`). `tlp_floor.rs::
+      FloorStream`, a pass-through layer between rustls and the transport (installed on these arms
+      only), restores the default on the first `read()` that returns server bytes. Server
+      (`tlp_floor_cs` only): set on the accepted socket, restored on the first read after the server
+      wrote its flight that finds `tcpi_unacked == 0`. The extra condition matters: rustls's client
+      sends its compatibility CCS on the ServerHello, before the certificate has arrived, so "first
+      client bytes after the flight" can arrive with the flight half-unacknowledged; the client's
+      Finished cannot. A floor still installed at handshake end (failure) is restored there
+      (`restore_trigger = handshake_end`). `rto::restore` is idempotent, so the existing
+      handshake-end restore is a no-op on these arms.
+    * **Evidence per trial (core JSON v3, `tlp_floor` block; database schema v5).** At set and at
+      restore: `tcpi_rto`, `tcpi_rttvar`, `tcpi_rtt`, `tcpi_backoff`, `tcpi_unacked`; the floor read back
+      at set (`client_/server_rto_min_us`), just before the restore and after it
+      (`*_rto_min_restored_us`); restore time and trigger. Stored: `client_tcpi_rto_at_set_us`,
+      `client_tcpi_rto_at_restore_us` (the H2 decoupling signature), `client_tcpi_rttvar_at_restore_us`,
+      `client_floor_window_ns` (restore minus first write), `server_tcpi_rto_at_restore_us`,
+      `server_tcpi_unacked_at_restore`, `*_floor_restore_trigger`. Caveat: `tcpi_rttvar` is
+      `mdev_us >> 2` (`net/ipv4/tcp.c:tcp_get_info`), not the floored `rttvar_us`, so it does not show
+      the floor; `tcpi_rto` does.
+    * **Ablation and safety knobs: per-namespace sysctl overrides.** `client_sysctls` /
+      `server_sysctls` in the sweep YAML (closed allowlist `netns.SYSCTL_OVERRIDE_KEYS`:
+      `net.ipv4.tcp_early_retrans`, `tcp_dsack`, `tcp_sack`, `tcp_recovery`) are written into the
+      namespace at the start of EVERY profile block and read back; a mismatch aborts the sweep, and the
+      read-back is stored on every trial of the block as JSON (`trials.client_sysctls` /
+      `server_sysctls`, NULL when none was set). In the canonical config JSON only when set, so every
+      older config hashes byte-identically. `tcp_early_retrans=0` disables TLP:
+      `tcp_schedule_loss_probe` returns false unless it is 3 or 4 (default 3,
+      `Documentation/networking/ip-sysctl.rst`).
+    * **Schema v5 and its migration.** The `recovery_arm` CHECK admits the two arms and 12 nullable
+      columns are appended after the v4 ones. SQLite cannot alter a CHECK, so `MIGRATIONS[4]` adds the
+      columns and then rebuilds `trials` from its LIVE definition with the CHECK text substituted
+      (`Migration.check_rewrite`): rows copied with their `trial_id`, indexes recreated from their
+      stored SQL, foreign keys off around the transaction and `PRAGMA foreign_key_check` before the
+      stamp, all in one transaction. A v3 file migrates through both steps at once. Explicit only
+      (`pqbench migrate-db`), as for v4; a v4 file opens read-only (its first-flight rows are still
+      served). `check_schema` now infers the from-version of a never-stamped file from exactly which
+      columns it lacks. The tail-guard PR (#3) needs the same kind of step; whichever merges second
+      renumbers (v6, §13.40) and rewrites the CHECK from the first one's text.
+    * **Smoke test (Lima VM, not data).** Throwaway DBs in `/tmp`, hybrid, RSA-2048 depth 2, +307 B,
+      4 arms × 10 measured, 0 % loss. At **0 ms RTT** (no netem delay): client `tcpi_rto` at handshake
+      end `base` 201 ms, `rto_low` 9 ms (= RTT + 8 ms + 1 jiffy), and `tlp_floor_c`'s `tcpi_rto` at
+      restore 201 ms on all 10 trials (at set 200-201 ms): the decoupling the spec claims, directly.
+      Floors read back 8,000 → 200,000 µs on every late-floor trial, triggers `first_server_bytes` /
+      `client_flight`, `server_tcpi_unacked_at_restore = 0` on all `tlp_floor_cs` trials, 0
+      retransmits, 0 D-SACKs, identical `client_hello_bytes` (1,749) and `bytes_c2s` (1,813) in all
+      four arms. One `tlp_floor_cs` trial ended with client RTO 153 ms (restore 201 ms): the
+      quarter-step leak above, (201 − 8)/4 ≈ 48 ms. At 20 and 100 ms the VM's netem was not usable
+      that day (`ping` across a bare veth pair with 10 ms netem each way: 37–219 ms; not caused by
+      this branch, reproduced with raw `ip`/`tc`), so `rto_low`'s RTO there was dominated by
+      `mdev` and the smoke only shows `tlp_floor_c` at restore ≈ at set (302/302 ms at 20 ms, 486/504
+      at 100 ms). Those cells must be re-checked once the emulation is healthy.
+    * **Two corrections to the spec, carried into `sweep-tlpfloor.yaml`.** (1) `rto_low`'s RTO is
+      `m + max(2m, 8 ms)`, measured 64 / 152 / 304 / 604 ms at 20 / 50 / 100 / 200 ms
+      (`docs/RESULTS-ARMS.md` §1.4), not "RTT + 8-12 ms" (true at 0 ms only). At ≥ 100 ms it equals
+      `base`, so H2's contrast with `rto_low` is informative at 20 and 50 ms only. (2) The VM kernel is
+      `CONFIG_HZ=1000` (`/boot/config-7.0.0-38-generic`), not 250: the quantisation the data/ values
+      carry (4 ms) is 1 ms here, 8 ms is 8 jiffies, and the kernel's lowest floor is 2 ms. Main's
+      `rto::tests::rto_min_us_round_trips_on_a_connected_socket` asserts HZ=250 ("one jiffy is EINVAL"
+      at 4 ms) and fails on this VM; it is unchanged here (pre-existing, not this arm's).
+    * **Side effect, disclosed.** `net/ipv4/tcp_output.c:tcp_delack_max` is `min(icsk_delack_max,
+      rto_min − 1 jiffy)` (upstream `bbf80d713fe7`), so while the floor is low the socket's own
+      delayed-ACK ceiling drops too (7 ms at HZ=1000, 4 ms at HZ=250). The client has received no data
+      in its window; the server's window ends when its flight is ACKed.
+    * **Not built (gaps named in `sweep-tlpfloor.yaml`).** The spec's server-pingpong cell (60 ms server
+      think time) and the deterministic seg2-drop cell need harness features that do not exist; nstat
+      `TCPLossProbes` and `tcpi_snd_ssthresh` are not recorded (`tcpi_total_retrans` includes TLP
+      retransmissions, so a spurious probe still shows).
