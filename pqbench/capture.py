@@ -66,6 +66,13 @@ __all__ = [
     "DLT_EN10MB",
     "DLT_LINUX_SLL",
     "DLT_LINUX_SLL2",
+    "FIRST_FLIGHT_COLUMNS",
+    "FirstFlightSummary",
+    "FlightAttribution",
+    "RECOVERY_MODES",
+    "SynPhase",
+    "attribute_first_flights",
+    "classify_recovery",
     "DROPPED_RE",
     "DecodeCounters",
     "Flight",
@@ -695,6 +702,10 @@ class ByteRangeSet:
         """Highest relative sequence number seen so far (exclusive)."""
         return self._ranges[-1][1] if self._ranges else 0
 
+    def covers(self, start: int, end: int) -> bool:
+        """Whether every byte of ``[start, end)`` is in the set."""
+        return any(s <= start and end <= e for s, e in self._ranges)
+
 
 @dataclass(frozen=True, slots=True)
 class CapturedPacket:
@@ -1236,6 +1247,332 @@ class TlsRecordScanner:
         )
 
 
+# --------------------------------------------------------------------------- first-flight loss attribution
+#
+# DESIGN.md §13.36.  The tap is post-qdisc on the client veth, so a frame netem dropped NEVER appears
+# in the pcap -- in either direction -- and its repair appears exactly once.  A first-pass hole is
+# therefore not visible as "a frame sent twice"; it is visible as a segment that turns up LATE:
+#
+# * out of order (a higher-sequence segment of the same flight was seen first: netem without jitter
+#   preserves order, so the lower one's original must have been dropped), or
+# * in order but after a gap no back-to-back burst can explain (the tail case: nothing after it to
+#   betray the hole, only the timer that repaired it).
+#
+# Timing references, all on the tap's own clock: a c2s frame is stamped half an RTT after the client
+# sent it, an s2c frame when it reaches the client.  So "the peer reacts to a frame the tap saw at t"
+# shows up at about t + RTT/2 in either direction.
+
+RECOVERY_FAST: Final[str] = "fast"
+"""The first repair came within ~1.6 RTT of the original: SACK/RACK (or dup-ACK) fast recovery."""
+RECOVERY_TLP: Final[str] = "tlp"
+"""Later than fast recovery but well short of the socket's RTO: a tail loss probe (2·SRTT + 2 jiffies)."""
+RECOVERY_RTO: Final[str] = "rto"
+"""At least ¾ of the socket's retransmission timeout after the original: the RTO fired."""
+RECOVERY_UNKNOWN: Final[str] = "unknown"
+"""A hole was found but there was no timing reference (no RTT, no surviving original) to classify it."""
+RECOVERY_MODES: Final[frozenset[str]] = frozenset({RECOVERY_FAST, RECOVERY_TLP, RECOVERY_RTO, RECOVERY_UNKNOWN})
+
+FAST_RECOVERY_RTT_FACTOR: Final[float] = 1.6
+"""Fast recovery repairs a hole one RTT (the SACK's round trip) plus RACK's reordering window
+(min_rtt/4) after the original: ~1.25 RTT measured; 1.6 leaves headroom without reaching TLP (>= 2 RTT)."""
+FAST_RECOVERY_SLACK_NS: Final[int] = 2_000_000
+"""Absolute slack on the fast threshold so scheduling noise at a ~0 ms RTT is not read as a TLP
+(Linux's TLP adds at least TCP_TIMEOUT_MIN = 2 jiffies = 8 ms at HZ=250, so 2 ms stays clear of it)."""
+RTO_FRACTION: Final[float] = 0.75
+"""A repair at least this fraction of the socket's RTO after the original is classed as a timeout."""
+LINUX_RTO_MIN_NS: Final[int] = 200_000_000
+"""TCP_RTO_MIN: the RTO reference when the socket's own ``tcpi_rto`` is unknown is RTT + 200 ms."""
+BURST_GAP_MIN_NS: Final[int] = 2_000_000
+"""Smallest gap between consecutive in-order segments read as "not the same burst"; the actual
+threshold is max(this, RTT/2) -- far above back-to-back spacing, far below any timer (TLP >= 2 RTT + 8 ms)."""
+ANCHOR_SLACK_NS: Final[Mapping[str, int]] = MappingProxyType({C2S: 5_000_000, S2C: 25_000_000})
+"""Extra allowance between the anchor event and a flight's first original: the client writes its
+ClientHello right after connect() returns (sub-ms); the server must first run the key exchange and sign."""
+SYN_RTO_INIT_NS: Final[int] = 1_000_000_000
+"""TCP_TIMEOUT_INIT: the SYN / SYN-ACK retransmission timer.  A connect() that took more than half
+of it beyond the RTT lost something in the SYN exchange, even when the pcap cannot show it."""
+DEFAULT_INITCWND: Final[int] = 10
+
+
+def classify_recovery(delay_ns: int | None, rtt_ns: int | None, rto_ns: int | None = None) -> str | None:
+    """Classify a first retransmission by how long after its (lost) original it appeared.
+
+    ``delay_ns`` is that gap on the tap's clock, ``rtt_ns`` the trial's RTT (SYN RTT when clean),
+    ``rto_ns`` the sending socket's ``tcpi_rto`` (RTT + 200 ms when unknown).  Returns ``None`` when
+    there is no delay to classify and :data:`RECOVERY_UNKNOWN` when there is no RTT to compare it to.
+    """
+    if delay_ns is None:
+        return None
+    if rtt_ns is None or rtt_ns < 0:
+        return RECOVERY_UNKNOWN
+    if delay_ns <= FAST_RECOVERY_RTT_FACTOR * rtt_ns + FAST_RECOVERY_SLACK_NS:
+        return RECOVERY_FAST
+    reference = rto_ns if rto_ns else rtt_ns + LINUX_RTO_MIN_NS
+    if delay_ns >= RTO_FRACTION * reference:
+        return RECOVERY_RTO
+    return RECOVERY_TLP
+
+
+@dataclass(frozen=True, slots=True)
+class FlightAttribution:
+    """Which segments of one first flight were lost on the first pass, and how the first hole was repaired.
+
+    ``segments`` is the flight's data-segment count (segment boundaries are the start sequence numbers
+    observed on the wire), ``lost`` the 0-based indices of the segments whose original never reached
+    the tap, ``first_retx_delay_ns`` the gap between the earliest repair and the time its original
+    would have been seen (``None`` when nothing was lost or there was no reference).
+    """
+
+    direction: str
+    segments: int
+    lost: tuple[int, ...]
+    first_retx_delay_ns: int | None
+
+    @property
+    def lost_count(self) -> int:
+        """Number of first-pass holes."""
+        return len(self.lost)
+
+    @property
+    def head_lost(self) -> bool:
+        """The flight's first segment was lost (repairable by SACK/RACK when a later one arrives)."""
+        return 0 in self.lost
+
+    @property
+    def tail_lost(self) -> bool:
+        """The flight's LAST segment was lost (nothing after it to trigger SACK: a timer must repair it)."""
+        return self.segments > 0 and (self.segments - 1) in self.lost
+
+    def recovery_mode(self, rtt_ns: int | None, rto_ns: int | None = None) -> str | None:
+        """:func:`classify_recovery` of the first repair; ``None`` when nothing was lost."""
+        if not self.lost:
+            return None
+        if self.first_retx_delay_ns is None:
+            return RECOVERY_UNKNOWN
+        return classify_recovery(self.first_retx_delay_ns, rtt_ns, rto_ns)
+
+
+@dataclass(frozen=True, slots=True)
+class SynPhase:
+    """What the tap shows of the SYN exchange.
+
+    ``syn_retransmits`` / ``synack_retransmits`` count the extra SYNs / SYN-ACKs that reached the tap
+    (a client SYN netem dropped is invisible: only its repair, one second later, is captured).
+    ``syn_rtt_ns`` is 2 x (SYN-ACK arrival - SYN at the tap) -- the tap sees a c2s frame half an RTT
+    after it was sent -- and ``None`` when either was repeated, because then the pair is ambiguous.
+    """
+
+    syn_retransmits: int
+    synack_retransmits: int
+    syn_rtt_ns: int | None
+
+    def lost(self, tcp_connect_ns: int | None = None, rtt_ns: int | None = None) -> bool | None:
+        """Whether the SYN exchange lost a packet.
+
+        ``True`` on any visible repeat, or when ``tcp_connect_ns`` (the client's own connect() time)
+        exceeds the RTT by more than half the 1 s SYN timer -- the signature of a client SYN dropped
+        before the tap.  ``False`` when the connect time rules that out; ``None`` when it is unknown
+        and nothing was visibly repeated (a hidden SYN drop cannot be excluded from the pcap alone).
+        """
+        if self.syn_retransmits or self.synack_retransmits:
+            return True
+        if tcp_connect_ns is None:
+            return None
+        reference = self.syn_rtt_ns if self.syn_rtt_ns is not None else (rtt_ns or 0)
+        return tcp_connect_ns - reference > SYN_RTO_INIT_NS // 2
+
+
+@dataclass(frozen=True, slots=True)
+class FirstFlightSummary:
+    """Per-trial loss attribution of the ClientHello flight, the server's first flight and the SYN exchange."""
+
+    client: FlightAttribution | None
+    server: FlightAttribution | None
+    syn: SynPhase
+    rtt_ns: int | None
+    """The RTT the classification uses: the clean SYN RTT, else the caller's hint, else ``None``."""
+
+    def row_dict(self, *, client_rto_us: int | None = None, server_rto_us: int | None = None,
+                 tcp_connect_ns: int | None = None) -> dict[str, Any]:
+        """The schema-v4 ``trials`` columns (DESIGN.md §13.36), keyed by column name.
+
+        ``client_rto_us`` / ``server_rto_us`` are each socket's ``tcpi_rto`` (the client repairs the
+        ClientHello, the server its own flight); ``tcp_connect_ns`` is the client's connect() time,
+        the only witness of a client SYN dropped before the tap.
+        """
+        out: dict[str, Any] = {}
+        for prefix, flight, rto_us in (("ch", self.client, client_rto_us), ("sf", self.server, server_rto_us)):
+            if flight is None:
+                out.update({f"{prefix}_{k}": None for k in (
+                    "segments", "lost_segments", "lost_count", "head_lost", "tail_lost",
+                    "recovery_mode", "recovery_delay_us")})
+                continue
+            out[f"{prefix}_segments"] = flight.segments
+            out[f"{prefix}_lost_segments"] = "[" + ",".join(str(i) for i in flight.lost) + "]"
+            out[f"{prefix}_lost_count"] = flight.lost_count
+            out[f"{prefix}_head_lost"] = flight.head_lost
+            out[f"{prefix}_tail_lost"] = flight.tail_lost
+            out[f"{prefix}_recovery_mode"] = flight.recovery_mode(
+                self.rtt_ns, rto_us * 1000 if rto_us else None)
+            out[f"{prefix}_recovery_delay_us"] = (
+                flight.first_retx_delay_ns // 1000 if flight.lost and flight.first_retx_delay_ns is not None else None)
+        out["syn_retransmits"] = self.syn.syn_retransmits
+        out["synack_retransmits"] = self.syn.synack_retransmits
+        out["syn_phase_loss"] = self.syn.lost(tcp_connect_ns, self.rtt_ns)
+        out["syn_rtt_us"] = self.syn.syn_rtt_ns // 1000 if self.syn.syn_rtt_ns is not None else None
+        return out
+
+
+FIRST_FLIGHT_COLUMNS: Final[tuple[str, ...]] = tuple(
+    FirstFlightSummary(None, None, SynPhase(0, 0, None), None).row_dict()
+)
+"""Every column :meth:`FirstFlightSummary.row_dict` emits (the schema-v4 ``trials`` additions)."""
+
+
+def _is_syn(p: CapturedPacket) -> bool:
+    return bool(p.tcp_flags & dpkt.tcp.TH_SYN)
+
+
+def _is_ack(p: CapturedPacket) -> bool:
+    return bool(p.tcp_flags & dpkt.tcp.TH_ACK)
+
+
+def _syn_phase(packets: Sequence[CapturedPacket]) -> SynPhase:
+    syns = [p for p in packets if p.direction == C2S and _is_syn(p) and not _is_ack(p)]
+    synacks = [p for p in packets if p.direction == S2C and _is_syn(p) and _is_ack(p)]
+    syn_rtt: int | None = None
+    if len(syns) == 1 and len(synacks) == 1 and synacks[0].timestamp_ns >= syns[0].timestamp_ns:
+        syn_rtt = 2 * (synacks[0].timestamp_ns - syns[0].timestamp_ns)
+    return SynPhase(max(0, len(syns) - 1), max(0, len(synacks) - 1), syn_rtt)
+
+
+def _attribute_flight(
+    packets: Sequence[CapturedPacket],
+    direction: str,
+    end: int,
+    *,
+    anchor_ns: int | None,
+    rtt_ns: int | None,
+    initcwnd: int,
+) -> tuple[FlightAttribution | None, int | None]:
+    """Attribute first-pass holes in ``direction``'s flight covering relative bytes ``[1, end)``.
+
+    Returns the attribution (``None`` when the flight's bytes were never fully observed from byte 1)
+    and the tap time at which the flight became complete (``None`` likewise).  ``anchor_ns`` is the
+    tap time at which the flight's first original is expected (``None``: no anchor check).
+    """
+    frames = [p for p in packets if p.direction == direction and p.payload_len and 1 <= p.rel_seq < end]
+    if not frames:
+        return None, None
+    starts = sorted({p.rel_seq for p in frames})
+    if starts[0] != 1:
+        return None, None
+    first_ts: list[int] = []
+    for start in starts:
+        covering = [p.timestamp_ns for p in frames if p.rel_seq <= start < p.rel_seq + p.payload_len]
+        first_ts.append(min(covering))
+    # every byte must have been seen for the flight to be complete
+    seen = ByteRangeSet()
+    for p in frames:
+        seen.add(p.rel_seq, min(end, p.rel_seq + p.payload_len))
+    if not seen.covers(1, end):
+        return None, None
+    gap_ns = max(BURST_GAP_MIN_NS, (rtt_ns or 0) // 2)
+    half_rtt = (rtt_ns or 0) // 2
+    peer = S2C if direction == C2S else C2S
+    peer_acks = [p.timestamp_ns for p in packets if p.direction == peer and _is_ack(p)]
+    n = len(starts)
+    late = [False] * n
+    for i in range(n):
+        overtaken_by = min((first_ts[j] for j in range(i + 1, n)), default=None)
+        if overtaken_by is not None and overtaken_by < first_ts[i]:
+            # A later segment beat it to the tap.  A repair needs the peer's SACK to make a round trip
+            # first, so anything less than half an RTT behind is reordering (netem jitter), not loss.
+            if first_ts[i] - overtaken_by > half_rtt:
+                late[i] = True  # its original was dropped
+            continue
+        prev = next((j for j in range(i - 1, -1, -1) if not late[j]), None)
+        if prev is None:
+            if anchor_ns is not None and first_ts[i] > anchor_ns + gap_ns + ANCHOR_SLACK_NS[direction]:
+                late[i] = True
+            continue
+        if first_ts[i] - first_ts[prev] <= gap_ns:
+            continue
+        if i >= initcwnd and any(
+            first_ts[prev] < a < first_ts[i] and first_ts[i] - a <= half_rtt + gap_ns for a in peer_acks
+        ):
+            continue  # cwnd-limited: a new burst clocked out by the peer's ACK, not a repair
+        late[i] = True
+    lost = tuple(i for i in range(n) if late[i])
+    delay: int | None = None
+    if lost:
+        k = min(lost, key=lambda i: first_ts[i])
+        below = next((j for j in range(k - 1, -1, -1) if not late[j]), None)
+        above = next((j for j in range(k + 1, n) if not late[j]), None)
+        if below is not None:
+            reference: int | None = first_ts[below]
+        elif above is not None:
+            reference = first_ts[above]
+        elif anchor_ns is not None:
+            reference = anchor_ns
+        else:
+            reference = None
+        if reference is not None:
+            delay = max(0, first_ts[k] - reference)
+    return FlightAttribution(direction, n, lost, delay), max(first_ts)
+
+
+def attribute_first_flights(
+    packets: Sequence[CapturedPacket],
+    *,
+    client_hello_bytes: int | None,
+    rtt_hint_ns: int | None = None,
+    initcwnd: int = DEFAULT_INITCWND,
+) -> FirstFlightSummary:
+    """Per-trial first-flight loss attribution from one flow's classified frames (DESIGN.md §13.36).
+
+    ``client_hello_bytes`` is the ClientHello record's wire length (the client flight is relative bytes
+    ``[1, 1 + client_hello_bytes)``); without it the client flight ends at the c2s high-water mark when
+    the first server data arrives.  The server flight is every s2c byte seen before the client's
+    second flight (its Finished) starts.  ``rtt_hint_ns`` (the configured RTT) stands in for the SYN
+    RTT when the SYN exchange was repeated.  ``initcwnd`` bounds the first burst of a large server
+    flight: a later segment clocked out by an ACK is a new burst, not a repair.
+    """
+    syn = _syn_phase(packets)
+    rtt_ns = syn.syn_rtt_ns if syn.syn_rtt_ns is not None else rtt_hint_ns
+    half_rtt = rtt_ns // 2 if rtt_ns is not None else None
+
+    data = [p for p in packets if p.payload_len and p.rel_seq >= 1]
+    if client_hello_bytes:
+        ch_end: int | None = 1 + client_hello_bytes
+    else:
+        first_s2c = next((p.timestamp_ns for p in data if p.direction == S2C), None)
+        ends = [p.rel_seq + p.payload_len for p in data
+                if p.direction == C2S and (first_s2c is None or p.timestamp_ns < first_s2c)]
+        ch_end = max(ends) if ends else None
+
+    client: FlightAttribution | None = None
+    ch_complete_ns: int | None = None
+    if ch_end is not None:
+        first_ch = next((p.timestamp_ns for p in data if p.direction == C2S and p.rel_seq < ch_end), None)
+        synacks = [p.timestamp_ns for p in packets if p.direction == S2C and _is_syn(p) and _is_ack(p)
+                   and (first_ch is None or p.timestamp_ns <= first_ch)]
+        anchor = synacks[-1] + half_rtt if (synacks and half_rtt is not None) else None
+        client, ch_complete_ns = _attribute_flight(
+            packets, C2S, ch_end, anchor_ns=anchor, rtt_ns=rtt_ns, initcwnd=initcwnd)
+
+    server: FlightAttribution | None = None
+    second_c2s = next((p.timestamp_ns for p in data
+                       if p.direction == C2S and ch_end is not None and p.rel_seq + p.payload_len > ch_end), None)
+    sf_ends = [p.rel_seq + p.payload_len for p in data
+               if p.direction == S2C and (second_c2s is None or p.timestamp_ns < second_c2s)]
+    if sf_ends:
+        anchor = ch_complete_ns + half_rtt if (ch_complete_ns is not None and half_rtt is not None) else None
+        server, _ = _attribute_flight(
+            packets, S2C, max(sf_ends), anchor_ns=anchor, rtt_ns=rtt_ns, initcwnd=initcwnd)
+    return FirstFlightSummary(client, server, syn, rtt_ns)
+
+
 # --------------------------------------------------------------------------- summary
 
 ANOMALY_CODES: Final[frozenset[str]] = frozenset(
@@ -1318,6 +1655,8 @@ class CaptureSummary:
     truncated_tail: bool
     anomalies: tuple[str, ...]
     packets: tuple[CapturedPacket, ...] = field(repr=False)
+    first_flights: FirstFlightSummary | None = None
+    """Per-trial first-flight loss attribution (schema v4; DESIGN.md §13.36)."""
 
     @property
     def capture_ok(self) -> bool:
@@ -1373,11 +1712,14 @@ class PcapAnalyzer:
         self.mtu = mtu
         self._log = logging.getLogger(_LOG_NAME)
 
-    def analyze(self, pcap_path: Path, server_port: int, *, client_port: int | None = None) -> CaptureSummary:
+    def analyze(self, pcap_path: Path, server_port: int, *, client_port: int | None = None,
+                rtt_hint_ns: int | None = None, initcwnd: int = DEFAULT_INITCWND) -> CaptureSummary:
         """Read, decode, classify and cross-check ``pcap_path`` for the flow to ``server_port``.
 
         ``client_port`` (the Rust client's reported local port) pins the flow when
         given; otherwise it is learned from the first SYN towards ``server_port``.
+        ``rtt_hint_ns`` (the configured RTT) and ``initcwnd`` feed the first-flight loss
+        attribution (:func:`attribute_first_flights`) when the SYN RTT is unusable.
         """
         path = Path(pcap_path)
         try:
@@ -1429,6 +1771,8 @@ class PcapAnalyzer:
             truncated_tail=truncated_tail,
             anomalies=anomalies,
             packets=flow.packets,
+            first_flights=attribute_first_flights(
+                flow.packets, client_hello_bytes=tls.client_hello_bytes, rtt_hint_ns=rtt_hint_ns, initcwnd=initcwnd),
         )
 
     def _anomalies(
