@@ -167,9 +167,15 @@ def server_defs(work: Path, enabled: set[str] | None) -> list[Server]:
         Server("go", PORT_BASE + 3, "Go crypto/tls, defaults",
                [str(work / "bin/goserver"), "-addr", f"127.0.0.1:{PORT_BASE + 3}", "-cert",
                 str(cert), "-key", str(key)]),
+        Server("go-tls12", PORT_BASE + 11, "Go crypto/tls, TLS 1.2 ONLY (MaxVersion)",
+               [str(work / "bin/goserver"), "-addr", f"127.0.0.1:{PORT_BASE + 11}", "-cert",
+                str(cert), "-key", str(key), "-tls12"]),
         Server("gnutls", PORT_BASE + 4, "gnutls-serv, default priority",
                ["gnutls-serv", "--port", str(PORT_BASE + 4), "--x509certfile", str(cert),
                 "--x509keyfile", str(key), "--noticket"]),
+        Server("gnutls-tls12", PORT_BASE + 12, "gnutls-serv, TLS 1.2 ONLY (NORMAL:-VERS-TLS1.3)",
+               ["gnutls-serv", "--port", str(PORT_BASE + 12), "--x509certfile", str(cert),
+                "--x509keyfile", str(key), "--noticket", "--priority", "NORMAL:-VERS-TLS1.3"]),
         Server("nginx", PORT_BASE + 5, "nginx http (OpenSSL), TLS 1.2+1.3 defaults; enforces ALPN",
                []),
         Server("nginx-stream", PORT_BASE + 10,
@@ -187,7 +193,7 @@ def server_defs(work: Path, enabled: set[str] | None) -> list[Server]:
     for s in defs:
         if enabled and s.name not in enabled:
             continue
-        if s.name == "gnutls" and not shutil.which("gnutls-serv"):
+        if s.name.startswith("gnutls") and not shutil.which("gnutls-serv"):
             print("skip gnutls: gnutls-serv not installed", file=sys.stderr)
             continue
         if s.name == "nginx":
@@ -200,7 +206,7 @@ def server_defs(work: Path, enabled: set[str] | None) -> list[Server]:
                 print("skip nginx-stream: nginx or libnginx-mod-stream missing", file=sys.stderr)
                 continue
             s.cmd = nginx_cmd(work, s.port, cert, key, stream=True)
-        if s.name == "go" and not (work / "bin/goserver").exists():
+        if s.name.startswith("go") and not (work / "bin/goserver").exists():
             print("skip go: run setup.sh first", file=sys.stderr)
             continue
         out.append(s)

@@ -1,6 +1,6 @@
 // Command goserver is a minimal Go crypto/tls server for the interop matrix (docs/INTEROP.md).
 //
-// It uses crypto/tls defaults (TLS 1.2 and 1.3, the default curve preferences of the Go
+// It uses crypto/tls defaults (TLS 1.2 and 1.3, or TLS 1.2 only with -tls12; the default curve preferences of the Go
 // release it is built with) and logs every handshake outcome on stderr, one line per
 // connection, so the matrix can attach the server's own reason to each probe.
 package main
@@ -20,6 +20,7 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:4436", "listen address")
 	cert := flag.String("cert", "", "PEM certificate chain")
 	key := flag.String("key", "", "PEM private key")
+	tls12 := flag.Bool("tls12", false, "TLS 1.2 only (MaxVersion = TLS 1.2)")
 	flag.Parse()
 
 	pair, err := tls.LoadX509KeyPair(*cert, *key)
@@ -29,6 +30,9 @@ func main() {
 	cfg := &tls.Config{
 		Certificates:           []tls.Certificate{pair},
 		SessionTicketsDisabled: true,
+	}
+	if *tls12 {
+		cfg.MaxVersion = tls.VersionTLS12
 	}
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
