@@ -2234,17 +2234,25 @@ depend on it, so I7 writes it from the storage contract).
     * **The fix: the timer keeper.** One process per online CPU, pinned with `sched_setaffinity`,
       timer slack 1 ns, sleeping 1 ms in a loop (`python -m pqbench.timing keep`). A CPU that wakes
       runs every hrtimer that has already expired, so netem's timer is at most ~1 ms late instead of
-      ~5. Measured over 1..200 ms: offset +0.0..+0.3 ms, six repeats at 50 ms all +0.25..+0.4 ms. The keeper bounds the median, not host-side stalls: two of the six repeats still had
-      outliers (one p90 +17.8 ms, max 131 ms) that no guest setting addresses; the per-block RTT
-      verification keeps catching those.
+      ~5. Measured over 1..200 ms: offset +0.0..+0.3 ms, six repeats at 50 ms all +0.25..+0.4 ms.
+      The keeper bounds the median, not host-side stalls: two of the six repeats still had a tail
+      (p90 52.1 and 67.8 ms at 50 ms, max 131 ms) that no guest setting addresses. That tail feeds
+      `rttvar` just as the offset did, and the per-block verification gates on the median only, so it
+      is recorded rather than gated: every block's `profile_verifications` row keeps `rtt_p95_ms`,
+      `rtt_max_ms` and `rtt_mdev_ms`, and the sweep's log line for each block now prints p95 and max
+      next to the median. Compare those across runs before pooling them.
       Cost: ~3 % of guest CPU; pq_only handshake compute at 0 ms RTT unchanged (median 0.63 ms with
       the keeper vs 0.99 ms idle, noisy). SCHED_IDLE spinners fix the offset equally but double the
       handshake compute (median 1.97 ms) by competing for host cores, so they were rejected; so was
       kernel `idle=poll` (same cost, and a permanent VM reconfiguration).
     * **When it runs.** `sweep`/`smoke --timer-keeper auto` (the default) measures the median
-      overshoot of 20 idle 25 ms sleeps before the run and engages the keeper iff it exceeds 0.5 ms
-      (bare metal and WSL2 overshoot by tens of µs, so their behaviour is unchanged); `on`/`off`
-      force it. The keeper surrounds the whole executor (every block's RTT verification included)
+      overshoot of 20 idle 25 ms sleeps before the run and engages the keeper if it exceeds 0.5 ms
+      **or** the host is a Lima guest (`systemctl is-active lima-guestagent` = `active`). The Lima
+      rule is there because `auto` decides once, at start: a guest kept busy by another workload
+      idles less, measures a low overshoot, and would otherwise run the whole sweep without the
+      keeper. Bare metal and WSL2 are *expected* to overshoot by tens of µs and so to stay
+      unchanged, but that is not yet measured: the first such run's `idle_overshoot_median` note
+      will confirm or refute it. `on`/`off` force it. The keeper surrounds the whole executor (every block's RTT verification included)
       and is reaped on exit (children also get `PR_SET_PDEATHSIG`, so a SIGKILLed sweep leaves no
       sleepers behind). A keeper that fails to start closes the new run as `aborted`. A **resumed run
       keeps its regime**: `auto` follows the stored `timer_keeper=` note (a run with none predates the
@@ -2276,6 +2284,7 @@ depend on it, so I7 writes it from the storage contract).
       the run` line when steps are timestamped between the two snapshots (by timestamp, so journal
       rotation cannot hide one). A `Clock change detected` within 2 s of a SyncTime is the same step
       and is counted once. A journal the user may not read (journalctl's "not seeing messages" hint),
+      a journalctl built without PCRE2 (it rejects `--grep` with "pattern matching" in the error),
       a timeout or a missing binary all count as unreadable. Nothing stops or reconfigures the guest agent; on
       2026-12-09 this boot had a single SyncTime, at boot. The decision logic is pure and unit-tested
       (`tests/test_timing.py`).
