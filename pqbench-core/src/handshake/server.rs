@@ -14,7 +14,7 @@ use crate::config::{HandshakeConfig, build_server_config};
 use crate::counting::CountingStream;
 use crate::error::PqbenchError;
 use crate::result::{Role, TrialResult, ns, unix_now_ns};
-use crate::rto::{self, RecoveryArm};
+use crate::rto;
 use crate::tcpinfo::{read_tcp_info, wait_readable};
 use crate::transport::Transport;
 
@@ -79,9 +79,9 @@ impl Handshaker for ServerHandshaker {
         let local = listener.local_addr()?;
         // The `rto_low` arm installs its floor on the LISTENING socket, BEFORE accept: accepted
         // sockets inherit it, and only then is the floor already in place when Linux takes the
-        // connection's first RTT sample off the SYN/SYN-ACK exchange (see `rto`). `base` touches
-        // nothing here.
-        if self.config.recovery_arm != RecoveryArm::Base {
+        // connection's first RTT sample off the SYN/SYN-ACK exchange (see `rto`). `base` and
+        // `tail_guard` touch nothing here.
+        if self.config.recovery_arm.lowers_rto_floor() {
             result.recovery = rto::apply(
                 listener.as_raw_fd(),
                 self.config.recovery_arm,
@@ -126,8 +126,9 @@ impl Handshaker for ServerHandshaker {
         // the one the claim is actually about -- and record the floor IT reports. Normally the
         // value was inherited from the listener and this is just a read; `late_set` records the
         // case where it was not. On `base` this is one read-only getsockopt. Restored in step 5.
-        if self.config.recovery_arm == RecoveryArm::Base {
-            result.recovery = rto::apply(fd, RecoveryArm::Base, self.config.rto_min_us);
+        // `tail_guard` is a client-side intervention: the server runs the control's socket code.
+        if !self.config.recovery_arm.lowers_rto_floor() {
+            result.recovery = rto::apply(fd, self.config.recovery_arm, self.config.rto_min_us);
         } else {
             rto::confirm(fd, &mut result.recovery);
         }

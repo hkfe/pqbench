@@ -11,6 +11,7 @@ mod handshake;
 mod mlkem512;
 mod result;
 mod rto;
+mod tail_guard;
 mod tcpinfo;
 mod transport;
 
@@ -27,6 +28,7 @@ use crate::error::PqbenchError;
 use crate::handshake::{ClientHandshaker, Handshaker, ServerHandshaker};
 use crate::result::{Role, TrialResult};
 use crate::rto::{DEFAULT_RTO_MIN_US, RecoveryArm};
+use crate::tail_guard::GuardVariant;
 use crate::transport::TcpTransport;
 
 #[derive(Parser, Debug)]
@@ -69,8 +71,10 @@ struct ServerArgs {
     /// Recorded in the result (the server does not need it).
     #[arg(long, default_value = DEFAULT_SNI)]
     sni: String,
-    /// Comparative recovery arm: `base` (control, the socket is left alone) or `rto_low`
-    /// (lower TCP_RTO_MIN_US for the handshake only, then restore the default).
+    /// Comparative recovery arm: `base` (control, the socket is left alone), `rto_low`
+    /// (lower TCP_RTO_MIN_US for the handshake only, then restore the default), `tail_guard`
+    /// (the client follows its ClientHello with a dummy CCS in its own segment) or
+    /// `tail_guard_rto_low` (both).
     #[arg(long, value_enum, default_value_t = RecoveryArm::Base)]
     recovery_arm: RecoveryArm,
     /// The TCP_RTO_MIN_US floor the `rto_low` arm installs, in microseconds (ignored by `base`).
@@ -97,8 +101,10 @@ struct ClientArgs {
     /// Whole-trial budget: connect + handshake + close (must be >= 1).
     #[arg(long, default_value_t = 15_000, value_parser = clap::value_parser!(u64).range(1..))]
     timeout_ms: u64,
-    /// Comparative recovery arm: `base` (control, the socket is left alone) or `rto_low`
-    /// (lower TCP_RTO_MIN_US for the handshake only, then restore the default).
+    /// Comparative recovery arm: `base` (control, the socket is left alone), `rto_low`
+    /// (lower TCP_RTO_MIN_US for the handshake only, then restore the default), `tail_guard`
+    /// (the client follows its ClientHello with a dummy CCS in its own segment) or
+    /// `tail_guard_rto_low` (both).
     #[arg(long, value_enum, default_value_t = RecoveryArm::Base)]
     recovery_arm: RecoveryArm,
     /// The TCP_RTO_MIN_US floor the `rto_low` arm installs, in microseconds (ignored by `base`).
@@ -114,6 +120,10 @@ struct ClientArgs {
     /// Chrome's second (X25519) key share (DESIGN.md §13.37).
     #[arg(long, default_value_t = false)]
     fallback_x25519: bool,
+    /// The guard the `tail_guard*` arms send after the ClientHello: `guard_ccs` (one 6-byte CCS
+    /// segment) or `guard_ccs_x2` (two). Ignored by `base` / `rto_low` (DESIGN.md §13.38).
+    #[arg(long, value_enum, default_value_t = GuardVariant::GuardCcs)]
+    tail_guard_variant: GuardVariant,
 }
 
 #[derive(Args, Debug)]
@@ -198,6 +208,7 @@ fn main() {
                     rto_min_us: a.rto_min_us,
                     client_hello_extra: 0,
                     fallback_x25519: false,
+                    tail_guard_variant: GuardVariant::default(),
                 },
                 cert_dir: a.cert_dir,
                 transport: Box::new(TcpTransport),
@@ -220,6 +231,7 @@ fn main() {
                     rto_min_us: a.rto_min_us,
                     client_hello_extra: a.client_hello_extra,
                     fallback_x25519: a.fallback_x25519,
+                    tail_guard_variant: a.tail_guard_variant,
                 },
                 ca: a.ca,
                 transport: Box::new(TcpTransport),
@@ -399,6 +411,7 @@ mod tests {
                 rto_min_us: DEFAULT_RTO_MIN_US,
                 client_hello_extra: 0,
                 fallback_x25519: false,
+                tail_guard_variant: GuardVariant::default(),
             },
             ca: PathBuf::from("/nonexistent/pqbench/ca.pem"),
             transport: Box::new(Stub),
@@ -486,6 +499,7 @@ mod tests {
                         rto_min_us: a.rto_min_us,
                         client_hello_extra: a.client_hello_extra,
                         fallback_x25519: a.fallback_x25519,
+                        tail_guard_variant: a.tail_guard_variant,
                     },
                     ca: a.ca,
                     transport: Box::new(TcpTransport),
@@ -558,6 +572,86 @@ mod tests {
                 2,
                 "--rto-min-us {bad} must be a usage error"
             );
+        }
+    }
+
+    /// The tail-guard arms and `--tail-guard-variant`: underscore spellings only, the variant
+    /// defaults to `guard_ccs`, and both land on the `HandshakeConfig`.
+    #[test]
+    fn cli_tail_guard_plumbing() {
+        let base = [
+            "pqbench-core",
+            "client",
+            "--connect",
+            "10.0.0.2:4433",
+            "--kex",
+            "hybrid",
+            "--ca",
+            "/x/ca.pem",
+        ];
+        let parse = |extra: &[&str]| {
+            let mut argv = base.to_vec();
+            argv.extend_from_slice(extra);
+            Cli::try_parse_from(argv)
+        };
+        match parse(&[]).unwrap().cmd {
+            Cmd::Client(a) => assert_eq!(a.tail_guard_variant, GuardVariant::GuardCcs),
+            _ => panic!(),
+        }
+        for (arm, want) in [
+            ("tail_guard", RecoveryArm::TailGuard),
+            ("tail_guard_rto_low", RecoveryArm::TailGuardRtoLow),
+        ] {
+            match parse(&[
+                "--recovery-arm",
+                arm,
+                "--tail-guard-variant",
+                "guard_ccs_x2",
+            ])
+            .unwrap()
+            .cmd
+            {
+                Cmd::Client(a) => {
+                    assert_eq!(a.recovery_arm, want);
+                    assert_eq!(a.tail_guard_variant, GuardVariant::GuardCcsX2);
+                    let cfg = HandshakeConfig {
+                        kex: a.kex,
+                        sni: a.sni.clone(),
+                        timeout: Duration::from_millis(a.timeout_ms),
+                        recovery_arm: a.recovery_arm,
+                        rto_min_us: a.rto_min_us,
+                        client_hello_extra: a.client_hello_extra,
+                        fallback_x25519: a.fallback_x25519,
+                        tail_guard_variant: a.tail_guard_variant,
+                    };
+                    assert!(cfg.recovery_arm.sends_tail_guard());
+                    assert_eq!(cfg.tail_guard_variant, GuardVariant::GuardCcsX2);
+                }
+                _ => panic!(),
+            }
+        }
+        // the server accepts the arm too (both peers always run the same arm)
+        let cli = Cli::try_parse_from([
+            "pqbench-core",
+            "server",
+            "--bind",
+            "10.0.0.2:0",
+            "--kex",
+            "hybrid",
+            "--cert-dir",
+            "/certs",
+            "--recovery-arm",
+            "tail_guard",
+        ])
+        .unwrap();
+        assert!(matches!(cli.cmd, Cmd::Server(a) if a.recovery_arm == RecoveryArm::TailGuard));
+        for bad in [
+            ["--recovery-arm", "tail-guard"],
+            ["--recovery-arm", "tail_guard+rto_low"],
+            ["--tail-guard-variant", "guard-ccs"],
+            ["--tail-guard-variant", "ccs"],
+        ] {
+            assert!(parse(&bad).is_err(), "{bad:?} must be rejected");
         }
     }
 

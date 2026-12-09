@@ -4,6 +4,7 @@
 use crate::config::KeyExchangeConfig;
 use crate::error::PqbenchError;
 use crate::rto::RecoveryInfo;
+use crate::tail_guard::GuardInfo;
 use crate::tcpinfo::TcpInfoSummary;
 
 /// Version strings baked in by `build.rs` from `Cargo.lock`.
@@ -20,8 +21,11 @@ pub const PQBENCH_CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// (`crate::rto::RecoveryInfo`: the arm plus every `TCP_RTO_MIN_US` value read back off the
 /// socket) and four new `tcp_info` counters (`dsack_dups`, `total_rto`, `total_rto_time_ms`,
 /// `total_rto_recoveries`) without which a lower RTO floor cannot be told apart from a lower
-/// floor that merely manufactures spurious retransmissions.
-pub const SCHEMA_VERSION: u32 = 2;
+/// floor that merely manufactures spurious retransmissions; 3 = the tail guard — `tail_guard`
+/// (`crate::tail_guard::GuardInfo`: guard records / bytes written, the `MSG_EOR` read-back and
+/// rustls's suppressed compatibility CCS; `null` on the server and on every arm without a guard)
+/// and the `tail_guard` / `tail_guard_rto_low` values of `recovery.arm`.
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// The key-exchange group the two peers agreed on.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -94,6 +98,8 @@ pub struct TrialResult {
     pub tcp_info: Option<TcpInfoSummary>,
     /// Which recovery arm ran and what the socket's RTO floor actually was (schema v2).
     pub recovery: RecoveryInfo,
+    /// What the tail guard did (schema v3); `None` on the server and on arms without a guard.
+    pub tail_guard: Option<GuardInfo>,
     pub timestamps: Timestamps,
     pub transport: String,
     pub rustls_version: String,
@@ -142,6 +148,7 @@ impl TrialResult {
             post_handshake_bytes_written: 0,
             tcp_info: None,
             recovery: RecoveryInfo::base(),
+            tail_guard: None,
             timestamps: Timestamps {
                 epoch_start_ns,
                 ..Timestamps::default()
@@ -229,6 +236,7 @@ mod tests {
         "post_handshake_bytes_written",
         "tcp_info",
         "recovery",
+        "tail_guard",
         "timestamps",
         "transport",
         "rustls_version",
@@ -268,6 +276,10 @@ mod tests {
         assert!(v["recovery"]["requested_us"].is_null());
         assert!(v["recovery"]["applied_us"].is_null());
         assert!(v["recovery"]["error"].is_null());
+        assert!(
+            v["tail_guard"].is_null(),
+            "no guard unless the arm sends one"
+        );
         assert_eq!(v["timestamps"]["epoch_start_ns"], 42);
         assert!(v["timestamps"]["ready_ns"].is_null());
         assert_eq!(v["read_calls"], 0);

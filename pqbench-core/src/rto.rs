@@ -113,15 +113,38 @@ pub enum RecoveryArm {
     /// Intervention: lower `TCP_RTO_MIN_US` for the handshake, then put the default back.
     #[value(name = "rto_low")]
     RtoLow,
+    /// Intervention: the client follows its ClientHello with a dummy TLS 1.3 `change_cipher_spec`
+    /// record in its OWN TCP segment (the "tail guard", [`crate::tail_guard`]); the RTO floor is
+    /// left exactly as on [`RecoveryArm::Base`].
+    #[value(name = "tail_guard")]
+    TailGuard,
+    /// Both interventions at once: the tail guard AND the lowered `TCP_RTO_MIN_US` floor.
+    #[value(name = "tail_guard_rto_low")]
+    TailGuardRtoLow,
 }
 
 impl RecoveryArm {
-    /// The arm name as it appears in JSON, the CLI and the database: `base` | `rto_low`.
+    /// The arm name as it appears in JSON, the CLI and the database:
+    /// `base` | `rto_low` | `tail_guard` | `tail_guard_rto_low`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Base => "base",
             Self::RtoLow => "rto_low",
+            Self::TailGuard => "tail_guard",
+            Self::TailGuardRtoLow => "tail_guard_rto_low",
         }
+    }
+
+    /// Whether this arm installs the lowered `TCP_RTO_MIN_US` floor. Every RTO code path in this
+    /// module and in the handshakers branches on THIS, so an arm that does not lower the floor
+    /// (`base`, `tail_guard`) runs the control's socket code byte for byte.
+    pub fn lowers_rto_floor(self) -> bool {
+        matches!(self, Self::RtoLow | Self::TailGuardRtoLow)
+    }
+
+    /// Whether the client sends the tail guard ([`crate::tail_guard`]) after its ClientHello.
+    pub fn sends_tail_guard(self) -> bool {
+        matches!(self, Self::TailGuard | Self::TailGuardRtoLow)
     }
 }
 
@@ -130,7 +153,8 @@ impl RecoveryArm {
 pub struct RecoveryInfo {
     /// The arm this trial ran.
     pub arm: RecoveryArm,
-    /// The floor the CLI asked for; `None` on [`RecoveryArm::Base`], which asks for nothing.
+    /// The floor the CLI asked for; `None` on an arm that does not lower the floor
+    /// ([`RecoveryArm::lowers_rto_floor`]), which asks for nothing.
     pub requested_us: Option<u32>,
     /// `getsockopt(TCP_RTO_MIN_US)` BEFORE anything was written: the kernel default (200 000 on
     /// a stock Linux, i.e. `TCP_RTO_MIN = HZ/5`).
@@ -159,7 +183,7 @@ impl RecoveryInfo {
 
     /// True when the arm asked for a floor and the kernel did not give it one.
     pub fn failed(&self) -> bool {
-        self.arm != RecoveryArm::Base && (self.error.is_some() || self.applied_us.is_none())
+        self.arm.lowers_rto_floor() && (self.error.is_some() || self.applied_us.is_none())
     }
 }
 
@@ -230,7 +254,7 @@ pub fn apply(fd: RawFd, arm: RecoveryArm, requested_us: u32) -> RecoveryInfo {
         default_us: read_rto_min_us(fd),
         ..RecoveryInfo::default()
     };
-    if arm == RecoveryArm::Base {
+    if !arm.lowers_rto_floor() {
         info.applied_us = info.default_us;
         return info;
     }
@@ -289,14 +313,17 @@ pub fn confirm(fd: RawFd, info: &mut RecoveryInfo) {
 /// Create a socket with the `rto_low` floor ALREADY installed and connect it, so the SYN/SYN-ACK
 /// RTT sample is taken under the low floor (see the module docs).
 ///
-/// Only [`RecoveryArm::RtoLow`] uses this; [`RecoveryArm::Base`] keeps `TcpStream::connect_timeout`
-/// untouched, so the control path is byte-for-byte the code that ran before the arms existed.
+/// Only the arms that lower the floor ([`RecoveryArm::lowers_rto_floor`]) use this; the others keep
+/// `TcpStream::connect_timeout` untouched, so the control path is byte-for-byte the code that ran
+/// before the arms existed. `arm` is recorded in the returned [`RecoveryInfo`]; passing an arm that
+/// does not lower the floor is a caller bug and installs nothing.
 /// A `setsockopt` failure comes back in the [`RecoveryInfo`] (so the caller fails the trial with a
 /// configuration error), never as an `Err` — `Err` is reserved for real socket and connect failures.
 /// The returned stream is blocking, exactly like `connect_timeout`'s.
 pub fn connect_with_floor(
     addr: &std::net::SocketAddr,
     timeout: std::time::Duration,
+    arm: RecoveryArm,
     rto_min_us: u32,
 ) -> std::io::Result<(std::net::TcpStream, RecoveryInfo)> {
     use std::os::fd::FromRawFd;
@@ -326,7 +353,7 @@ pub fn connect_with_floor(
         set_nonblocking(fd, true)?;
     }
 
-    let info = apply(fd, RecoveryArm::RtoLow, rto_min_us);
+    let info = apply(fd, arm, rto_min_us);
     if info.failed() {
         return Ok((stream, info));
     }
@@ -491,9 +518,9 @@ fn set_nonblocking(fd: RawFd, on: bool) -> std::io::Result<()> {
 
 /// Put the floor `apply` found back, so nothing downstream of the handshake (the close, and
 /// any future use of this socket) runs with the intervention still installed. A no-op on
-/// [`RecoveryArm::Base`], which never changed anything.
+/// an arm that does not lower the floor, which never changed anything.
 pub fn restore(fd: RawFd, info: &mut RecoveryInfo) {
-    if info.arm == RecoveryArm::Base {
+    if !info.arm.lowers_rto_floor() {
         return;
     }
     let Some(default_us) = info.default_us else {
@@ -588,14 +615,21 @@ mod tests {
         let fd = client.as_raw_fd();
         let before = read_rto_min_us(fd);
 
-        let mut info = apply(fd, RecoveryArm::Base, DEFAULT_RTO_MIN_US);
-        assert_eq!(info.requested_us, None);
-        assert_eq!(info.default_us, before);
-        assert_eq!(info.applied_us, before);
-        assert!(!info.failed());
-        restore(fd, &mut info);
-        assert_eq!(info.restored_us, None, "base never restores: it never set");
-        assert_eq!(read_rto_min_us(fd), before);
+        // `tail_guard` does not touch the RTO floor either: its RTO path IS the control's.
+        for arm in [RecoveryArm::Base, RecoveryArm::TailGuard] {
+            let mut info = apply(fd, arm, DEFAULT_RTO_MIN_US);
+            assert_eq!(info.arm, arm);
+            assert_eq!(info.requested_us, None);
+            assert_eq!(info.default_us, before);
+            assert_eq!(info.applied_us, before);
+            assert!(!info.failed());
+            restore(fd, &mut info);
+            assert_eq!(
+                info.restored_us, None,
+                "{arm:?} never restores: it never set"
+            );
+            assert_eq!(read_rto_min_us(fd), before);
+        }
     }
 
     /// A floor the kernel refuses must surface as an error, never as a silently unchanged
@@ -675,9 +709,13 @@ mod tests {
             DEFAULT_RTO_MIN_US,
         );
         assert!(!listener_info.failed(), "{:?}", listener_info.error);
-        let (mut client, mut client_info) =
-            connect_with_floor(&addr, std::time::Duration::from_secs(5), DEFAULT_RTO_MIN_US)
-                .unwrap();
+        let (mut client, mut client_info) = connect_with_floor(
+            &addr,
+            std::time::Duration::from_secs(5),
+            RecoveryArm::RtoLow,
+            DEFAULT_RTO_MIN_US,
+        )
+        .unwrap();
         assert!(!client_info.failed(), "{:?}", client_info.error);
         let (mut server, _) = listener.accept().unwrap();
         let mut server_info = listener_info.clone();
@@ -726,9 +764,13 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             drop(listener);
-            let err =
-                connect_with_floor(&addr, std::time::Duration::from_secs(2), DEFAULT_RTO_MIN_US)
-                    .expect_err("a refused connect must be an Err");
+            let err = connect_with_floor(
+                &addr,
+                std::time::Duration::from_secs(2),
+                RecoveryArm::RtoLow,
+                DEFAULT_RTO_MIN_US,
+            )
+            .expect_err("a refused connect must be an Err");
             assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused, "{err}");
         }
         // an unusable floor never reaches connect(): it comes back in the info, not as an Err
@@ -736,6 +778,7 @@ mod tests {
         let (stream, info) = connect_with_floor(
             &listener.local_addr().unwrap(),
             std::time::Duration::from_secs(2),
+            RecoveryArm::RtoLow,
             1,
         )
         .unwrap();
@@ -794,7 +837,20 @@ mod tests {
         assert_eq!(RecoveryArm::default(), RecoveryArm::Base);
         assert_eq!(RecoveryArm::Base.as_str(), "base");
         assert_eq!(RecoveryArm::RtoLow.as_str(), "rto_low");
-        for arm in [RecoveryArm::Base, RecoveryArm::RtoLow] {
+        assert_eq!(RecoveryArm::TailGuard.as_str(), "tail_guard");
+        assert_eq!(RecoveryArm::TailGuardRtoLow.as_str(), "tail_guard_rto_low");
+        // the two components of each arm: the control is neither, and the composite is both
+        let parts = |a: RecoveryArm| (a.lowers_rto_floor(), a.sends_tail_guard());
+        assert_eq!(parts(RecoveryArm::Base), (false, false));
+        assert_eq!(parts(RecoveryArm::RtoLow), (true, false));
+        assert_eq!(parts(RecoveryArm::TailGuard), (false, true));
+        assert_eq!(parts(RecoveryArm::TailGuardRtoLow), (true, true));
+        for arm in [
+            RecoveryArm::Base,
+            RecoveryArm::RtoLow,
+            RecoveryArm::TailGuard,
+            RecoveryArm::TailGuardRtoLow,
+        ] {
             let json = serde_json::to_string(&arm).unwrap();
             assert_eq!(json, format!("\"{}\"", arm.as_str()));
             assert_eq!(

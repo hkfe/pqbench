@@ -18,7 +18,7 @@ use serde_json::Value;
 const BIN: &str = env!("CARGO_BIN_EXE_pqbench-core");
 const SNI: &str = "pqbench.local";
 /// Must track `result::SCHEMA_VERSION` (an integration test cannot import the bin crate).
-const SCHEMA_VERSION: u32 = 2;
+const SCHEMA_VERSION: u32 = 3;
 /// Linux `TCP_RTO_MIN` = HZ/5; also `net.ipv4.tcp_rto_min_us`'s default.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const DEFAULT_RTO_MIN_US: u32 = 200_000;
@@ -1228,4 +1228,95 @@ fn rsa2048_chain_handshakes() {
         u(&client["server_flight_bytes"]) > u(&ecdsa["server_flight_bytes"]) + 800,
         "{client}"
     );
+}
+
+/// DESIGN.md §13.38: the tail-guard arms handshake over loopback; the client records the guard it
+/// sent, rustls's own compatibility CCS is suppressed (so a rustls server, which accepts at most two
+/// CCS records, survives `guard_ccs_x2`), `client_hello_bytes` still means the ClientHello, and the
+/// stream grows by exactly 0 (`guard_ccs`: the CCS only moves) or 6 bytes (`guard_ccs_x2`).
+/// The browser-size hybrid hello (Chrome layout + padding) is the configuration the arm targets.
+#[test]
+fn tail_guard_arms_handshake_over_loopback() {
+    let dir = scratch("guard");
+    let manifest = gen_certs(&dir);
+    let cert_dir = dir.join(
+        manifest["profiles"]["ecdsa_p256"]["depths"]["1"]["dir"]
+            .as_str()
+            .unwrap(),
+    );
+    let browser = ["--fallback-x25519", "--client-hello-extra", "300"];
+    let (base, _) = handshake_json("hybrid", &cert_dir, &browser);
+    assert!(base["tail_guard"].is_null(), "base sends no guard: {base}");
+    let base_c2s = u(&base["bytes_client_to_server"]);
+
+    // The composite arm also lowers the RTO floor, which only exists on Linux (DESIGN §13.32).
+    let mut arms = vec!["tail_guard"];
+    if cfg!(target_os = "linux") {
+        arms.push("tail_guard_rto_low");
+    }
+    for arm in arms {
+        for (variant, records) in [("guard_ccs", 1u64), ("guard_ccs_x2", 2)] {
+            let server = spawn_server_with("hybrid", &cert_dir, 10_000, &["--recovery-arm", arm]);
+            let connect = format!("127.0.0.1:{}", server.port);
+            let ca = cert_dir.join("ca.pem");
+            let mut args = vec![
+                "client",
+                "--connect",
+                &connect,
+                "--kex",
+                "hybrid",
+                "--ca",
+                ca.to_str().unwrap(),
+                "--sni",
+                SNI,
+                "--timeout-ms",
+                "10000",
+                "--recovery-arm",
+                arm,
+                "--tail-guard-variant",
+                variant,
+            ];
+            args.extend_from_slice(&browser);
+            let (rc, client, stderr) = run_json(&args);
+            assert_eq!(rc, 0, "{arm}/{variant}: {client} {stderr}");
+            let (src, server_json) = finish_server(server);
+            assert_eq!(src, 0, "{arm}/{variant}: server {server_json}");
+            assert_eq!(server_json["success"], true);
+            assert!(server_json["tail_guard"].is_null(), "server sends no guard");
+            assert_eq!(client["recovery"]["arm"], arm);
+            assert_eq!(server_json["recovery"]["arm"], arm);
+
+            let g = &client["tail_guard"];
+            assert_eq!(g["variant"], variant, "{g}");
+            assert_eq!(u(&g["records_sent"]), records, "{g}");
+            assert_eq!(u(&g["bytes_sent"]), 6 * records, "{g}");
+            assert_eq!(
+                u(&g["compat_ccs_suppressed"]),
+                1,
+                "rustls's CCS dropped: {g}"
+            );
+            assert!(g["error"].is_null(), "{g}");
+            // MSG_EOR is the separation guarantee; it exists (and is required) on Linux only.
+            assert_eq!(g["eor"], cfg!(target_os = "linux"), "{g}");
+            assert_eq!(u(&g["eor_requested_writes"]), 1 + records, "{g}");
+
+            // the hello itself is unchanged by the arm, on both sides of the record layer
+            assert_eq!(client["client_hello_bytes"], base["client_hello_bytes"]);
+            assert_eq!(g["client_hello_bytes"], base["client_hello_bytes"]);
+            // guard_ccs moves the one CCS; guard_ccs_x2 adds one more
+            assert_eq!(
+                u(&client["bytes_client_to_server"]),
+                base_c2s + 6 * (records - 1),
+                "{arm}/{variant}"
+            );
+            assert_eq!(
+                client["bytes_client_to_server"], server_json["bytes_client_to_server"],
+                "both peers count the same stream"
+            );
+            assert_eq!(
+                client["tcp_info"]["total_retrans"],
+                base["tcp_info"]["total_retrans"]
+            );
+        }
+    }
 }
