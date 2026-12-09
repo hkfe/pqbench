@@ -225,7 +225,8 @@ class Trial:
     _JSON_FIELDS: ClassVar[frozenset[str]] = frozenset({"capture_issues", "offered_groups"})
     _STR_FIELDS: ClassVar[frozenset[str]] = frozenset(
         {"profile_id", "kex_group", "cert_profile", "recovery_arm", "pcap_path",
-         "client_floor_restore_trigger", "server_floor_restore_trigger", "client_sysctls", "server_sysctls"}
+         "client_floor_restore_trigger", "server_floor_restore_trigger", "client_sysctls", "server_sysctls",
+         "tail_guard_variant"}
     )
 
     trial_id: int | None = None
@@ -382,6 +383,17 @@ class Trial:
     server_first_partial_ack_us: int | None = None
     drop_seq_rel: int | None = None
     tc_gso_skipped: int | None = None
+    # schema v7: the tail guard (DESIGN.md §13.42); NULL on every arm without a guard
+    tail_guard_variant: str | None = None
+    guard_records_sent: int | None = None
+    guard_bytes_sent: int | None = None
+    guard_eor_writes: int | None = None
+    guard_compat_ccs_suppressed: int | None = None
+    guard_error: str | None = None
+    pre_reply_ccs_records: int | None = None
+    pre_reply_ccs_frames: int | None = None
+    hello_head_ns: int | None = None
+    hello_tail_ns: int | None = None
 
     def __post_init__(self) -> None:
         _coerce_fields(self, bool_fields=self._BOOL_FIELDS, json_fields=self._JSON_FIELDS,

@@ -72,6 +72,7 @@ __all__ = [
     "RECOVERY_MODES",
     "SynPhase",
     "attribute_first_flights",
+    "ccs_run_after_hello",
     "classify_recovery",
     "DROPPED_RE",
     "DecodeCounters",
@@ -95,9 +96,11 @@ __all__ = [
     "TlsRecordScanner",
     "TlsSummary",
     "capture_usable",
+    "hello_timing",
     "parse_client_hello",
     "parse_server_hello",
     "parse_tcpdump_summary",
+    "pre_reply_ccs",
     "reassemble",
     "scan_records",
 ]
@@ -1005,6 +1008,8 @@ class TcpFlowAnalyzer:
 # --------------------------------------------------------------------------- TLS records
 
 TLS_CCS: Final[int] = 20
+_CCS_RECORD_LEN: Final[int] = 6
+"""Wire length of a TLS 1.3 middlebox-compat change_cipher_spec record (5-byte header + 1)."""
 TLS_ALERT: Final[int] = 21
 TLS_HANDSHAKE: Final[int] = 22
 TLS_APPDATA: Final[int] = 23
@@ -1596,6 +1601,8 @@ def attribute_first_flights(
     *,
     client_hello_bytes: int | None,
     rtt_hint_ns: int | None = None,
+    guard_bytes: int | None = None,
+    ccs_bytes: int | None = None,
 ) -> FirstFlightSummary:
     """Per-trial first-flight loss attribution from one flow's classified frames (DESIGN.md §13.38).
 
@@ -1605,19 +1612,44 @@ def attribute_first_flights(
     second flight (its Finished) starts.  ``rtt_hint_ns`` (the configured RTT) stands in for the SYN
     RTT when the SYN exchange was repeated.  A segment clocked out by a peer ACK (cwnd-limited) is a
     new send, not a repair.
+
+    The client's change_cipher_spec records directly after the ClientHello belong to neither flight
+    (DESIGN.md §13.42): the tail guard (``tail_guard`` arms, written right after the hello) and
+    rustls's own compatibility CCS (every other arm), which rustls writes the moment it processes
+    the ServerHello -- i.e. after the server's FIRST segment, so when the server's tail is late
+    (lost, or cwnd-limited) that 6-byte frame reaches the tap in the middle of the server flight.
+    The second flight therefore starts at the first c2s data beyond the hello AND that CCS run which
+    arrives after the first s2c data: in practice the client's Finished, which cannot leave before
+    the whole server flight has arrived.  ``ccs_bytes`` is the run's length read off the client's
+    byte stream (:func:`ccs_run_after_hello`); ``guard_bytes`` is the guard size the client
+    reported, used when the stream could not be read and to keep the guard out of the ClientHello in
+    the fallback without a hello length (the pre-reply high-water mark is trimmed by a guard that
+    rode its own frame(s)).  Both ``None`` (or 0) with a parsed hello: the second flight starts at
+    the first c2s data beyond the hello after the first s2c data.  Both ``None`` (or 0) WITHOUT a
+    parsed hello: a lone 6-byte c2s frame starting at the hello's end after the first s2c data is
+    taken as the compat CCS and skipped (no encrypted record is that short).
     """
     syn = _syn_phase(packets)
     rtt_ns = syn.syn_rtt_ns if syn.syn_rtt_ns is not None else rtt_hint_ns
     half_rtt = rtt_ns // 2 if rtt_ns is not None else None
 
     data = [p for p in packets if p.payload_len and p.rel_seq >= 1]
+    guard = max(0, guard_bytes or 0)
+    skip = max(guard, ccs_bytes or 0)  # the CCS run after the hello: guard and/or rustls's compat CCS
     if client_hello_bytes:
         ch_end: int | None = 1 + client_hello_bytes
     else:
         first_s2c = next((p.timestamp_ns for p in data if p.direction == S2C), None)
-        ends = [p.rel_seq + p.payload_len for p in data
-                if p.direction == C2S and (first_s2c is None or p.timestamp_ns < first_s2c)]
-        ch_end = max(ends) if ends else None
+        pre = [(p.rel_seq, p.rel_seq + p.payload_len) for p in data
+               if p.direction == C2S and (first_s2c is None or p.timestamp_ns < first_s2c)]
+        ch_end = max(b for _, b in pre) if pre else None
+        if ch_end is not None and guard > 0:
+            # The guard rode its own frame(s) (MSG_EOR) right after the hello: trim it off the high-water
+            # mark when a frame ends exactly where it starts and nothing straddles that boundary.  A guard
+            # that netem dropped was not seen before the reply, so the mark is the hello's end already.
+            cut = ch_end - guard
+            if any(b == cut for _, b in pre) and all(a >= cut for a, b in pre if b > cut):
+                ch_end = cut
 
     client: FlightAttribution | None = None
     ch_complete_ns: int | None = None
@@ -1630,12 +1662,25 @@ def attribute_first_flights(
             packets, C2S, ch_end, anchor_ns=anchor, rtt_ns=rtt_ns)
 
     server: FlightAttribution | None = None
-    # The client's second flight is its first data beyond the ClientHello sent AFTER server data
-    # arrived: c2s bytes past ch_end that precede every s2c byte (a middlebox-compat dummy CCS
-    # written right after the ClientHello, PR #3's tail_guard arm) belong to the first flight's tail.
+    # The client's second flight is its first data beyond the ClientHello AND the CCS run after it
+    # (the tail guard, or rustls's compat CCS written on reading the ServerHello) that arrives AFTER
+    # server data: c2s bytes past ch_end that precede every s2c byte belong to the first flight's
+    # tail, and the CCS run is skipped outright, because it can reach the tap mid server flight (a
+    # guard repaired by the client's timer; a compat CCS sent while the server's tail is still lost)
+    # and would cut the server flight short, hiding exactly its tail losses (DESIGN.md §13.42).
     first_s2c_ts = next((p.timestamp_ns for p in data if p.direction == S2C), None)
+    if not client_hello_bytes and skip == 0 and ch_end is not None and first_s2c_ts is not None:
+        # Fallback without a hello length on a guard-less arm: no CCS run could be read off the byte
+        # stream, so a lone 6-byte c2s frame starting exactly at the hello's end and seen after the
+        # server's first data is taken as rustls's compat CCS and skipped.  No encrypted record is that
+        # short (a Finished is >= 53 B), and a CCS coalesced with the Finished rides a longer frame.
+        lone = next((p for p in data if p.direction == C2S and p.timestamp_ns > first_s2c_ts
+                     and p.rel_seq + p.payload_len > ch_end), None)
+        if lone is not None and lone.rel_seq == ch_end and lone.payload_len == _CCS_RECORD_LEN:
+            skip = _CCS_RECORD_LEN
+    second_from = ch_end + skip if ch_end is not None else None
     second_c2s = next((p.timestamp_ns for p in data
-                       if p.direction == C2S and ch_end is not None and p.rel_seq + p.payload_len > ch_end
+                       if p.direction == C2S and second_from is not None and p.rel_seq + p.payload_len > second_from
                        and first_s2c_ts is not None and p.timestamp_ns > first_s2c_ts), None)
     sf_ends = [p.rel_seq + p.payload_len for p in data
                if p.direction == S2C and (second_c2s is None or p.timestamp_ns < second_c2s)]
@@ -1644,6 +1689,114 @@ def attribute_first_flights(
         server, _ = _attribute_flight(
             packets, S2C, max(sf_ends), anchor_ns=anchor, rtt_ns=rtt_ns)
     return FirstFlightSummary(client, server, syn, rtt_ns)
+
+
+def pre_reply_ccs(flow: FlowSummary, client_records: Sequence[TlsRecord]) -> tuple[int, int]:
+    """``(records, frames)``: client CCS records that left BEFORE the server's first data frame.
+
+    The on-the-wire proof of the tail guard (DESIGN.md §13.42).  ``records`` counts the distinct
+    client ``change_cipher_spec`` records whose bytes are covered by c2s data frames captured
+    before the first s2c payload frame; ``frames`` counts those that rode ALONE in such a frame
+    (frame range == record range, i.e. its own TCP segment).  rustls sends its own compatibility
+    CCS only after processing the ServerHello, so on ``base`` both are 0 by construction; on a
+    guard arm they equal the guard count when every guard left as its own segment, and
+    ``records > frames`` means a guard was coalesced into a neighbouring segment.
+
+    The tap is post-qdisc on the client (DESIGN §13.4): a guard netem dropped never appears, and
+    its retransmission leaves after the server has replied, so under loss both numbers are LOWER
+    bounds.  They are exact at 0 % loss, which is why every guard sweep keeps zero-loss cells.
+    """
+    first_reply = min(
+        (p.timestamp_ns for p in flow.packets if p.direction == S2C and p.payload_len > 0),
+        default=None,
+    )
+    # each packet carries its own relative sequence number and payload length, so the frame range is
+    # read off the packet itself (no reliance on c2s_segments being index-aligned with the packets)
+    spans = [
+        (p.rel_seq, p.rel_seq + p.payload_len)
+        for p in flow.packets
+        if p.direction == C2S and p.payload_len > 0 and (first_reply is None or p.timestamp_ns < first_reply)
+    ]
+    records = frames = 0
+    for rec in client_records:
+        if rec.content_type != TLS_CCS or not rec.complete:
+            continue
+        start = rec.offset + 1  # stream offset 0 is relative sequence 1 (the SYN occupies 0)
+        end = start + rec.wire_len
+        covered = ByteRangeSet()
+        for a, b in spans:
+            if a < end and b > start:
+                covered.add(max(a, start), min(b, end))
+        if _covers(covered, start, end):
+            records += 1
+            if (start, end) in spans:
+                frames += 1
+    return records, frames
+
+
+def ccs_run_after_hello(client_records: Sequence[TlsRecord], client_hello_bytes: int | None) -> int:
+    """Bytes of the complete change_cipher_spec records that directly follow the ClientHello.
+
+    In the client's reassembled byte stream, whenever they were sent: the tail guard on the guard
+    arms (DESIGN.md §13.42), rustls's compatibility CCS on every other arm (6 B either way; 12 B for
+    ``guard_ccs_x2``).  :func:`attribute_first_flights` skips this run when it looks for the client's
+    second flight.  0 without a parsed hello length or when the hello is not followed by a CCS.
+    """
+    if not client_hello_bytes:
+        return 0
+    at = client_hello_bytes  # stream offset of the byte right after the hello (offset 0 = relative seq 1)
+    total = 0
+    for rec in sorted(client_records, key=lambda r: r.offset):
+        if rec.offset < at:
+            continue
+        if rec.offset > at or rec.content_type != TLS_CCS or not rec.complete:
+            break
+        total += rec.wire_len
+        at += rec.wire_len
+    return total
+
+
+def hello_timing(flow: FlowSummary, client_hello_bytes: int | None) -> tuple[int | None, int | None]:
+    """``(hello_head_ns, hello_tail_ns)``: when the ClientHello's FIRST and LAST bytes first left the client.
+
+    Both are measured from the first captured SYN-ACK (the client writes the hello as soon as the
+    handshake completes) to the first captured c2s frame whose byte range covers relative sequence 1
+    (the hello's first byte) and relative sequence ``client_hello_bytes`` (its last byte).  This is the
+    ARM-AGNOSTIC tail-loss classifier of DESIGN §13.42 / sweep-guard.yaml S1: the tap is post-qdisc
+    on the client (§13.4), so a frame netem dropped never appears and its retransmission is NOT
+    flagged ``is_retransmit`` (nothing overlapping it was captured first).  What the capture does see
+    on every arm alike is WHEN the byte first got out: one client-egress netem delay after the SYN-ACK
+    on a clean trial (the tap sits after the client's qdisc), at least ~1 RTT later (SACK/RACK) or a
+    full RTO later when that frame was lost -- so the classifier is "later than the zero-loss
+    baseline of the same cell by more than half an RTT" (sweep-guard.yaml S1).  It does
+    not depend on what follows the hello (the guard, or nothing), so the same rule selects the same
+    trials on ``base`` and on the guard arms, and a lost guard alone never moves either number.
+
+    For a one-segment hello the two coincide.  ``None`` when there is no SYN-ACK, no complete
+    ClientHello, or the byte was never captured.
+    """
+    if not client_hello_bytes:
+        return None, None
+    synack = next(
+        (p.timestamp_ns for p in flow.packets if p.direction == S2C and p.tcp_flags & dpkt.tcp.TH_SYN),
+        None,
+    )
+    if synack is None:
+        return None, None
+
+    def first_cover(rel: int) -> int | None:
+        for p in flow.packets:
+            if p.direction == C2S and p.payload_len > 0 and p.rel_seq <= rel < p.rel_seq + p.payload_len:
+                return p.timestamp_ns - synack
+        return None
+
+    return first_cover(1), first_cover(client_hello_bytes)
+
+
+def _covers(ranges: ByteRangeSet, start: int, end: int) -> bool:
+    """Whether ``ranges`` covers every byte of ``[start, end)``."""
+    _, new = ranges.add(start, end)
+    return new == 0
 
 
 # --------------------------------------------------------------------------- summary
@@ -1730,6 +1883,14 @@ class CaptureSummary:
     packets: tuple[CapturedPacket, ...] = field(repr=False)
     first_flights: FirstFlightSummary | None = None
     """Per-trial first-flight loss attribution (schema v4; DESIGN.md §13.38)."""
+    #: client CCS records that left before the server's first data frame, and how many of them
+    #: rode alone in a frame (:func:`pre_reply_ccs`; the tail guard's wire proof, 0/0 on ``base``)
+    pre_reply_ccs_records: int | None = None
+    pre_reply_ccs_frames: int | None = None
+    #: ns from the first SYN-ACK to the first c2s frame covering the ClientHello's first / last byte
+    #: (:func:`hello_timing`; the arm-agnostic tail-loss classifier of sweep-guard.yaml S1)
+    hello_head_ns: int | None = None
+    hello_tail_ns: int | None = None
 
     @property
     def capture_ok(self) -> bool:
@@ -1766,6 +1927,10 @@ class CaptureSummary:
             "syn_mss": self.syn_mss,
             "syn_to_synack_ns": self.syn_to_synack_ns,
             "client_port": self.client_port,
+            "pre_reply_ccs_records": self.pre_reply_ccs_records,
+            "pre_reply_ccs_frames": self.pre_reply_ccs_frames,
+            "hello_head_ns": self.hello_head_ns,
+            "hello_tail_ns": self.hello_tail_ns,
             "capture_ok": self.capture_ok,
             "capture_issues": self.anomalies,
         }
@@ -1786,12 +1951,15 @@ class PcapAnalyzer:
         self._log = logging.getLogger(_LOG_NAME)
 
     def analyze(self, pcap_path: Path, server_port: int, *, client_port: int | None = None,
-                rtt_hint_ns: int | None = None) -> CaptureSummary:
+                rtt_hint_ns: int | None = None, guard_bytes: int | None = None) -> CaptureSummary:
         """Read, decode, classify and cross-check ``pcap_path`` for the flow to ``server_port``.
 
         ``client_port`` (the Rust client's reported local port) pins the flow when
         given; otherwise it is learned from the first SYN towards ``server_port``.
         ``rtt_hint_ns`` (the configured RTT) feeds the first-flight loss attribution (:func:`attribute_first_flights`) when the SYN RTT is unusable.
+        ``guard_bytes`` is the tail-guard size the client reported (``None``: no guard block, e.g. the
+        control arm); the CCS run after the hello is also read off the capture
+        (:func:`ccs_run_after_hello`), on every arm.
         """
         path = Path(pcap_path)
         try:
@@ -1817,10 +1985,14 @@ class PcapAnalyzer:
         server_flight = flow.first_flight(S2C)
         try:
             first_flights: FirstFlightSummary | None = attribute_first_flights(
-                flow.packets, client_hello_bytes=tls.client_hello_bytes, rtt_hint_ns=rtt_hint_ns)
+                flow.packets, client_hello_bytes=tls.client_hello_bytes, rtt_hint_ns=rtt_hint_ns,
+                guard_bytes=guard_bytes,
+                ccs_bytes=ccs_run_after_hello(tls.client_records, tls.client_hello_bytes))
         except Exception:  # noqa: BLE001 - an attribution bug must never cost the trial its capture columns
             self._log.exception("%s: first-flight attribution failed; its columns stay NULL", path.name)
             first_flights = None
+        ccs_records, ccs_frames = pre_reply_ccs(flow, tls.client_records)
+        hello_head_ns, hello_tail_ns = hello_timing(flow, tls.client_hello_bytes)
         return CaptureSummary(
             packet_count_c2s=flow.frames_c2s,
             packet_count_s2c=flow.frames_s2c,
@@ -1850,6 +2022,10 @@ class PcapAnalyzer:
             anomalies=anomalies,
             packets=flow.packets,
             first_flights=first_flights,
+            pre_reply_ccs_records=ccs_records,
+            pre_reply_ccs_frames=ccs_frames,
+            hello_head_ns=hello_head_ns,
+            hello_tail_ns=hello_tail_ns,
         )
 
     def _anomalies(

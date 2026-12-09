@@ -171,7 +171,7 @@ _FINAL_STATUSES: Final[frozenset[str]] = frozenset({"finished", "aborted"})
 """The statuses :meth:`ResultRepository.finish_run` may set; only :meth:`ResultRepository.reopen_run`
 returns a run to ``running`` (otherwise a row could carry ``finished_at`` while still ``running``)."""
 
-SCHEMA_VERSION: Final[int] = 6
+SCHEMA_VERSION: Final[int] = 7
 """Stamped into ``PRAGMA user_version`` by :meth:`ResultRepository.init_schema`.
 
 History: 1 = initial schema; 2 = ``profile_verifications.rtt_quantum_ms`` (the print resolution of
@@ -201,6 +201,12 @@ without migrating.
 also admits ``ack_hold`` and ``delack_srv``, and the :data:`V6_TRIAL_COLUMNS` (APPENDED after the v5
 ones) record each trial's forced drop and the tc programs' counters.  Like v4 -> v5, the v5 -> v6 step
 REBUILDS ``trials`` from its live definition with the widened CHECK, in the same single transaction.
+7 = the tail guard (DESIGN §13.42): the ``trials.recovery_arm`` CHECK also admits ``tail_guard`` and
+the combined ``tail_guard_<arm>`` arms (``rto_low``, ``tlp_floor_c``, ``tlp_floor_cs``, ``ack_hold``,
+``delack_srv``), and the :data:`V7_TRIAL_COLUMNS` evidence columns (APPENDED after the v6 ones) record
+what the client's guard wrote, what the capture saw, and the arm-agnostic tail-loss timestamps.  Like
+v5 -> v6, the v6 -> v7 step REBUILDS ``trials`` from its live definition with the widened CHECK.  (The
+tail-guard branch drafted this as v5 / §13.39; it was renumbered when #6 and #7 took v5 and v6 first.)
 
 The column comparison in :meth:`ResultRepository.check_schema` is the primary compatibility
 guard: databases created before this stamp existed carry ``user_version`` 0, which is
@@ -232,6 +238,13 @@ V6_TRIAL_COLUMNS: Final[tuple[str, ...]] = (
     "server_first_partial_ack_us", "drop_seq_rel", "tc_gso_skipped",
 )
 """The ``trials`` columns schema v6 (ack_hold, forced drops) added, in table order.  A v5 database lacks exactly these."""
+
+V7_TRIAL_COLUMNS: Final[tuple[str, ...]] = (
+    "tail_guard_variant", "guard_records_sent", "guard_bytes_sent", "guard_eor_writes",
+    "guard_compat_ccs_suppressed", "guard_error", "pre_reply_ccs_records", "pre_reply_ccs_frames",
+    "hello_head_ns", "hello_tail_ns",
+)
+"""The ``trials`` columns schema v7 (the tail guard) added, in table order.  A v6 database lacks exactly these."""
 
 
 METRIC_COLUMNS: Final[frozenset[str]] = frozenset({
@@ -278,6 +291,9 @@ METRIC_COLUMNS: Final[frozenset[str]] = frozenset({
     "drop_done", "server_acks_withheld", "server_partial_acks_passed", "ack_hold_expired", "tc_ch_record_len",
     "server_delack", "server_delack_inherited", "server_partial_acks_seen", "server_first_partial_ack_us",
     "drop_seq_rel", "tc_gso_skipped",
+    # tail guard (schema v7): what the client's guard wrote, and the capture's wire proof
+    "guard_records_sent", "guard_bytes_sent", "guard_eor_writes", "guard_compat_ccs_suppressed",
+    "pre_reply_ccs_records", "pre_reply_ccs_frames", "hello_head_ns", "hello_tail_ns",
     # bookkeeping
     "server_port", "client_port", "wall_clock_ns", "client_exit_code", "server_exit_code",
 })
@@ -337,6 +353,21 @@ _RECOVERY_ARM_CHECK_V6: Final[str] = (
     "CHECK (recovery_arm IN ('base','rto_low','tlp_floor_c','tlp_floor_cs','ack_hold','delack_srv'))"
 )
 
+
+_V7_TRIAL_DECLS: Final[tuple[tuple[str, str], ...]] = (
+    ("tail_guard_variant", "TEXT"), ("guard_records_sent", "INTEGER"), ("guard_bytes_sent", "INTEGER"),
+    ("guard_eor_writes", "INTEGER"), ("guard_compat_ccs_suppressed", "INTEGER"), ("guard_error", "TEXT"),
+    ("pre_reply_ccs_records", "INTEGER"), ("pre_reply_ccs_frames", "INTEGER"),
+    ("hello_head_ns", "INTEGER"), ("hello_tail_ns", "INTEGER"),
+)
+assert tuple(name for name, _ in _V7_TRIAL_DECLS) == V7_TRIAL_COLUMNS
+
+_RECOVERY_ARM_CHECK_V7: Final[str] = (
+    "CHECK (recovery_arm IN ('base','rto_low','tlp_floor_c','tlp_floor_cs','ack_hold','delack_srv',"
+    "'tail_guard','tail_guard_rto_low','tail_guard_tlp_floor_c','tail_guard_tlp_floor_cs',"
+    "'tail_guard_ack_hold','tail_guard_delack_srv'))"
+)
+
 MIGRATIONS: Final[Mapping[int, Migration]] = MappingProxyType({
     3: Migration(
         from_version=3,
@@ -354,6 +385,12 @@ MIGRATIONS: Final[Mapping[int, Migration]] = MappingProxyType({
         added_columns=MappingProxyType({"trials": frozenset(V6_TRIAL_COLUMNS)}),
         statements=tuple(f"ALTER TABLE trials ADD COLUMN {name} {decl}" for name, decl in _V6_TRIAL_DECLS),
         check_rewrite=(_RECOVERY_ARM_CHECK_V5, _RECOVERY_ARM_CHECK_V6),
+    ),
+    6: Migration(
+        from_version=6,
+        added_columns=MappingProxyType({"trials": frozenset(V7_TRIAL_COLUMNS)}),
+        statements=tuple(f"ALTER TABLE trials ADD COLUMN {name} {decl}" for name, decl in _V7_TRIAL_DECLS),
+        check_rewrite=(_RECOVERY_ARM_CHECK_V6, _RECOVERY_ARM_CHECK_V7),
     ),
 })
 """Registered schema migrations keyed by the version they upgrade FROM.  Only additive, nullable
@@ -1328,21 +1365,30 @@ class ResultRepository:
             for r in rows
         ]
 
-    def fetch_boundary_rows(self, run_id: int, metrics: Sequence[str]) -> list[BoundaryMetricRow]:
+    def fetch_boundary_rows(
+        self, run_id: int, metrics: Sequence[str], *, recovery_arm: str | None = "base"
+    ) -> list[BoundaryMetricRow]:
         """Per-trial rows keyed by MTU and kex config, excluding warm-ups and failures.
 
         The packet-boundary split of :meth:`fetch_metric_rows`: each row is
         ``(mtu, kex_group, latency_ms, loss_pct, {metric: value | None})``.  ``metrics`` must be a
         subset of :data:`METRIC_COLUMNS` (``ValueError`` otherwise).
+
+        Only ``recovery_arm`` rows are returned (default ``base``; ``None`` = every arm): the row
+        carries no arm key, and the arms are NOT interchangeable for packet-boundary quantities --
+        a tail-guard arm adds one c2s data frame per trial, which would shift
+        ``data_packet_count_c2s`` if its rows were pooled with the control (DESIGN §13.42).
         """
         selected = self.validate_metrics(metrics)
         extra = self._metric_select(selected)
+        arm_filter = "" if recovery_arm is None else " AND recovery_arm = ?"
+        params: tuple[Any, ...] = (run_id,) if recovery_arm is None else (run_id, recovery_arm)
         sql = (
             "SELECT mtu, kex_group, latency_ms, loss_pct" + extra +
-            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1" + self._ordinary_trials() +
-            " ORDER BY trial_id"
+            " FROM trials WHERE run_id = ? AND is_warmup = 0 AND success = 1" + arm_filter +
+            self._ordinary_trials() + " ORDER BY trial_id"
         )
-        rows = self._query(sql, (run_id,))
+        rows = self._query(sql, params)
         return [
             BoundaryMetricRow(
                 mtu=int(r["mtu"]),
@@ -1434,6 +1480,7 @@ __all__ = [
     "FORCED_DROP_NONE",
     "V5_TRIAL_COLUMNS",
     "V6_TRIAL_COLUMNS",
+    "V7_TRIAL_COLUMNS",
     "ArmMetricRow",
     "BoundaryMetricRow",
     "Condition",

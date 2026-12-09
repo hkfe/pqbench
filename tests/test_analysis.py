@@ -1454,6 +1454,10 @@ class TestPacketBoundary:
                 assert {r.values["client_hello_bytes"] for r in rows if r.kex_group == kex} == {hello}
             with pytest.raises(ValueError):
                 repo.fetch_boundary_rows(run_id, ["definitely_not_a_column"])
+            # control arm only by default: a guard arm adds a c2s data frame per trial and must
+            # never be pooled into packet-boundary quantities (DESIGN §13.42)
+            assert repo.fetch_boundary_rows(run_id, ["data_packet_count_c2s"], recovery_arm="tail_guard") == []
+            assert len(repo.fetch_boundary_rows(run_id, ["data_packet_count_c2s"], recovery_arm=None)) == expected
         finally:
             repo.close()
 

@@ -1,0 +1,174 @@
+# sweep-guard.yaml — PRE-REGISTERED: the TAIL GUARD arm (DESIGN §13.42).
+#
+# DO NOT RUN THIS BY HAND. The orchestrator schedules sweeps; this file only fixes the design, the
+# hypotheses and the failure criteria BEFORE any trial of it exists.
+#
+# THE CLAIM UNDER TEST: when the LAST segment of the ClientHello is lost, nothing follows it, so the
+# server can neither SACK nor dup-ACK and the client waits a full retransmission timeout (p50 ~264 ms
+# at 20 ms RTT, re-armed at the first segment's ACK); a 6-byte dummy TLS 1.3 change_cipher_spec record
+# sent as its OWN segment right after the hello ("the tail guard") gives the server a later segment to
+# SACK, turning that timeout into SACK -> RACK recovery (~1.25 RTT, what first-segment loss already gets).
+#
+# MECHANISM: the client's first flight changes from [CH seg 1][CH tail] to [CH seg 1][CH tail][CCS],
+# the CCS marked end-of-record (MSG_EOR) so it can never be coalesced into the tail. rustls's own
+# compatibility CCS (normally sent with the Finished) is suppressed, so guard_ccs puts the SAME bytes on
+# the wire as base: the one CCS only moves. RFC 8446 §5 obliges the server to drop it unprocessed.
+# A deterministic spot check in the VM (not data; n = 3 per row, single dropped frame at the server's
+# ingress, 20 ms target RTT, hybrid browser hello): tail lost -> 274-285 ms (base), 56-62 ms (tail_guard);
+# first segment lost -> 55-59 ms (base). That is why the effect is predicted large and one-sided.
+#
+# ARMS, interleaved inside every netem block (SweepPlanner shuffles arms together with kex inside each
+# profile block, so the list order below has NO effect on run order; base is the unchanged code path):
+#   base                control: no guard, kernel RTO floor (200 ms)
+#   tail_guard          the guard (guard_ccs: one 6-byte CCS segment), kernel RTO floor
+#   rto_low             the worked example: TCP_RTO_MIN_US 8 ms on both sockets, no guard
+#   tail_guard_rto_low  both. The two compose: rto_low shortens the timer that still fires when the
+#                       guard cannot help (guard lost too, server-flight loss); the guard removes the
+#                       timer from the tail-loss case altogether. A 2x2 factorial, so the interaction
+#                       (is the guard's gain smaller once the floor is already low?) is estimable.
+#
+# KEY EXCHANGES (Chrome layout + 307 B browser padding, MTU 1500 -> MSS 1448), predicted hello sizes:
+#   classical  Sparrow X25519             527 B  -> 1 segment   (the whole hello IS the tail)
+#   hybrid     Osprey  X25519MLKEM768   1,749 B  -> 2 segments  (tail 301 B; Chrome today)
+#   pq_only    Falcon  MLKEM768        ~1,681 B  -> 2 segments  (tail ~233 B)
+# A one-segment hello is protected too: if its only segment is lost the guard still arrives, is SACKed,
+# and RACK recovers -- so classical is a TREATED cell, not a placebo. The placebo is below (F2/F3).
+#
+# SUCCESS (pre-registered, before any data):
+# TAIL-LOSS SUBSET (the classifier, defined IDENTICALLY on every arm, from the capture only):
+#   The tap is on veth-c AFTER the client's netem qdisc, and c2s loss happens at that egress, so a
+#   dropped hello frame never appears and its resend is NOT flagged is_retransmit (on tail_guard it
+#   looks out-of-order, on base it is just a late in-order frame) -- neither the retransmit flag nor
+#   the kernel counters (client tcpi_total_retrans also counts a lost GUARD, which exists only on the
+#   guard arms) can select the subset.  What every arm shares is WHEN the hello's bytes first got out:
+#     hello_tail_ns = ns from the first SYN-ACK to the first c2s frame covering the hello's LAST byte
+#     hello_head_ns = the same for the hello's FIRST byte (= hello_tail_ns for a one-segment hello)
+#   B(cell, kex) = median hello_tail_ns over the 0 %-loss trials of that (RTT, kex), ALL FOUR ARMS
+#   pooled (one baseline for every arm; it absorbs the netem egress delay and its few-ms offset).
+#   A byte is LATE iff its time exceeds B by more than 0.5 x configured RTT (recovery of a lost frame
+#   cannot be faster than ~1 RTT: it needs a SACK or a timer; a clean hello leaves within ~1 ms of B).
+#     T  (tail-loss subset)     = hello_tail_ns LATE and hello_head_ns NOT late  [2-segment hellos]
+#                                 = hello_tail_ns LATE                            [classical, 1 segment]
+#     O  (hello-on-time subset) = neither hello_head_ns nor hello_tail_ns late
+#   Excluded from T on every arm, by construction and explicitly: trials where only the GUARD was
+#   lost (the guard lies after the hello's last byte, so it never moves either number; the capture
+#   test test_hello_timing_ignores_a_lost_guard pins this), trials where the head was lost too (both
+#   segments late: a different, rarer event), and rows with capture_ok = 0 or hello_*_ns NULL (counted
+#   and reported per arm; if their share differs between arms by > 1 percentage point in any cell, T
+#   is reported as biased and S1/S2/S4 are NOT read).  The kernel counters are reported only as a
+#   cross-check of T, never to define it.
+#   S1 PRIMARY. Pool lossy cells. In T, median client handshake_ns: tail_guard < base by >= 100 ms at
+#      20 ms RTT and >= 100 ms at 100 ms RTT, for hybrid AND pq_only; bootstrap 95 % CI excludes 0.
+#   S2 Same subset, tcpi_total_rto (client): tail_guard markedly below base (timer replaced by RACK);
+#      pre-registered caveat: tcpi_total_rto is SYN-dominated on this kernel (RESULTS-CLIFF §3.6), so
+#      S2 is read on SYN-free trials only (syn_to_synack_ns <= 1.5 RTT).
+#   S3 Pooled over ALL lossy trials, p95 client handshake_ns: tail_guard < base, hybrid and pq_only
+#      (the population-level effect; smaller than S1 because tail loss is a few % of trials).  S3 counts
+#      as a success ONLY if H1 below passes: the client's clock cannot see the guard's cost.
+#   S4 Interaction (exploratory, one-sided): (base - tail_guard) > (rto_low - tail_guard_rto_low) in the
+#      S1 subset, i.e. the guard is worth less once the floor is already 8 ms.
+# HARM (pre-registered; read together with S3).  The client's handshake_ns cannot see what the guard
+#   costs: if only the guard is lost, the client still completes on writing its Finished, but the
+#   SERVER's TCP holds the client Finished (and, in real use, the first request) behind the 6-byte hole
+#   until the guard is recovered (~1 RTT, an RTO if that fails too).  Under bursty loss that biases the
+#   client-side population readout (S3) toward the guard.  So, on server_handshake_ns (first TLS byte
+#   read -> client Finished processed; DESIGN §13 conventions item 8):
+#   H1 POOLED. Over all lossy trials, per (kex, RTT), pooled over the 1/2/5 % rungs: p50 AND p95
+#      server_handshake_ns, tail_guard vs base (and tail_guard_rto_low vs rto_low), bootstrap 95 % CI.
+#      HARM if either tail_guard - base > 0 with the CI excluding 0, for hybrid or pq_only at either
+#      RTT.  Harm in H1 voids S3 ("the guard helps the population") regardless of S3's own result.
+#   H2 HELLO-ON-TIME. In O (the hello arrived on time, identically classified on every arm, so the
+#      guard can only cost and never help), p95 server_handshake_ns tail_guard - base, with CI.
+#      Reported as the guard's pure cost; HARM as in H1.  H2 harm with no H1 harm is reported as
+#      "the guard's cost is real but outweighed", never omitted.
+# FAILURE (pre-registered; these matter more):
+#   F1 ZERO-LOSS SAFETY (kill switch below): any difference in success rate, any spurious retransmission
+#      (tcpi_dsack_dups > 0 or tcpi_total_retrans > 0) on a guard arm at 0 % loss, or a median
+#      handshake_ns shift > 1 ms between tail_guard and base at 0 % loss -> the guard is NOT free.
+#   F2 SERVER-FLIGHT-ONLY LOSS: trials with netem_drops_c2s == 0 and netem_drops_s2c > 0 must show NO
+#      tail_guard vs base difference (the guard cannot touch the server's flight). A difference there
+#      means the arms differ by something other than the guard (e.g. timing of the client's flights).
+#   F3 FIRST-SEGMENT-ONLY LOSS (hybrid / pq_only; hello_head_ns LATE and hello_tail_ns NOT late, same
+#      classifier and baseline as T): already recovered by SACK -> RACK in base; the guard must not
+#      change it. A difference means the mechanism is not what we think.
+#   F4 HANDSHAKE FAILURES: any tail_guard trial failing with error_kind tls / protocol, or a server
+#      rejecting the CCS (rustls IllegalMiddleboxChangeCipherSpec) -> the arm is broken, stop.
+# KILL SWITCH (read FIRST, before any outcome).  Row-level checks, on successful measured rows:
+#   every tail_guard / tail_guard_rto_low row must have guard_error NULL, guard_records_sent = 1,
+#   guard_bytes_sent = 6, guard_eor_writes = 2, guard_compat_ccs_suppressed = 1; every base / rto_low
+#   row has all of those NULL.  These come from the CLIENT, not the capture: no tolerance, any
+#   violation discards the run.
+#   Capture-derived checks apply only to rows with capture_ok = 1 and the column non-NULL: AT 0 % LOSS
+#   pre_reply_ccs_records = pre_reply_ccs_frames = 1 on guard arms (the guard left as its own frame)
+#   and pre_reply_ccs_* = 0 on base / rto_low.  A violation among those rows discards the run.  Rows
+#   that cannot be checked (capture_ok = 0 or pre_reply_ccs_* NULL) do not void it: they are counted
+#   per (arm, loss rung) and the run is discarded only if they exceed 1 % of the measured 0 %-loss rows
+#   of any arm (then the wire proof is too thin to stand on).
+#   bytes_c2s must be EQUAL between base and tail_guard for successful 0 %-loss trials of the same kex
+#   (guard_ccs moves the CCS, adds nothing); client_hello_bytes must be identical across arms per kex
+#   (NOT server_client_hello_bytes, which includes the guard on guard arms).  Any violation: the run
+#   is not what it claims; discard it, do not analyse outcomes.
+# IF NULL: if S1 fails while the kill switch passes, the guard reached the server but did not convert
+#   the timeout -- i.e. Linux's RACK/TLP does not act on a SACK of the guard the way it acts on a SACK of
+#   a data tail (or the server's delayed-ACK policy hides it). That is reported as a null on the
+#   mechanism, with the S1 subset sizes, and NOT as "loss recovery is fine".
+# DEPLOYABILITY CAVEAT (not tested here): RFC 8446 §5 obliges a TLS 1.3 server to drop the CCS, rustls
+#   accepts at most two per handshake (this arm sends one), BoringSSL 32; other stacks and middleboxes
+#   were not tested. guard_ccs_x2 (two guard segments, +6 B, survives the loss of one guard together with
+#   the tail) exists in the code but is deliberately NOT in this grid: it is a follow-up only if S1 holds.
+#
+# WHAT IS CUT, AND WHY:
+#   RTT 20 / 100 only        the two RTTs sweep-real.yaml uses; the effect is an RTO-vs-RTT ratio, two
+#                            points bracket it. 0 ms RTT is not a real path.
+#   one certificate profile  rsa2048 depth 2, as sweep-real.yaml (the realistic web chain). The guard acts
+#                            on the CLIENT's flight; the server flight only sets how long trials take.
+#   MTU 1500 only            the guard is about the tail of an already-split hello, not the split itself.
+#   jitter 0                 jitter inflates rttvar, the very term rto_low clamps (as in sweep-arms.yaml).
+#   loss                     0 / 1 / 2 / 5 % per direction, Gilbert-Elliott bursts of mean 2 packets (as
+#                            sweep-real.yaml): bursty loss is where "guard lost together with the tail"
+#                            happens, i.e. the honest case against the guard. 0 % is LOAD-BEARING (F1).
+#
+# SIZE AND COST:
+#   8 profiles (2 RTT x 4 loss) x 3 kex x 1 cert x 1 depth x 4 ARMS = 96 cells x 600 repetitions
+#   = 57,600 trials (55,680 measured after 10 warm-ups per cell). Zero-loss cells = 1/4 of the grid
+#   (14,400 trials), as ADDING-AN-OPTIMISATION §5 recommends for falsification-only cells.
+#   Tail-loss events expected per (kex, RTT, arm): 590 measured trials per loss rung, each losing the
+#   hello's last segment with probability ~p (the per-direction mean loss): ~6 + ~12 + ~30 = ~48 pooled
+#   over 1/2/5 %, ~96 per (kex, arm) pooled over both RTTs, ~190 for hybrid + pq_only together. Against
+#   a predicted ~200 ms median difference with a narrow treated distribution, that resolves S1; it does
+#   NOT support per-cell percentiles, and none are pre-registered.
+#   Estimated wall clock, from pqbench's duration estimator (`pqbench sweep --config sweep-guard.yaml
+#   --dry-run`, run when this file was written, default/uncalibrated model): 57,600 trials, ~10.3 h
+#   (range 8.7-15.4 h: fixed 6.40 h, network 2.43 h, loss 1.42 h, setup 0.03 h). The estimator is
+#   arm-agnostic (control-arm timings for every arm), so it is an UPPER bound if the guard works.
+#   Re-run the dry-run on the measurement host (calibrated) before scheduling. If the slot is short,
+#   cut repetitions, never the zero-loss cells or an arm: 400 repetitions = 38,400 trials, ~6.9 h.
+#
+# A NEW DATABASE IS REQUIRED: schema v7 (the tail-guard columns; a v3..v6 file must be migrated, on a COPY,
+# with `pqbench migrate-db`). Use e.g. --db guard.db.
+#
+# Host caveats (as sweep-real.yaml): Lima VM on Apple M4; lima-guestagent stopped (it steps the wall
+# clock and corrupts ping/pcap timestamps); netem RTT runs several ms high (hence the 15 ms tolerance).
+# NOT comparable with data/*.db.
+recovery_arms: [base, tail_guard, rto_low, tail_guard_rto_low]
+tail_guard_variant: guard_ccs
+rto_min_us: 8000
+mtu: 1500
+latencies_ms: [20, 100]
+jitter_ms: [0]
+losses_pct: [0, 1, 2, 5]
+loss_burst_packets: 2
+bandwidth_mbit: null
+kex_configs: [classical, hybrid, pq_only]
+cert_profiles: [rsa2048]
+chain_depths: [2]
+client_hello_extra_bytes: 307
+client_fallback_x25519: true
+repetitions: 600
+warmup: 10
+pcap: true
+capture_packets: false
+rtt_tolerance: {abs_ms: 15.0, rel: 0.10}
+trial_timeout_s: 20
+loss_probe: true
+notes: "guard: tail_guard (guard_ccs, rustls compat CCS suppressed) vs base vs rto_low vs tail_guard_rto_low; classical/hybrid/pq_only, Chrome key-share layout, +307 B browser padding, RSA-2048 depth-2 chain, Gilbert-Elliott bursts of 2, MTU 1500; Lima/vz VM on Apple M4, guest agent stopped; not comparable with data/*.db"

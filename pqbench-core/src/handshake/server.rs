@@ -85,7 +85,7 @@ impl Handshaker for ServerHandshaker {
         // The `rto_low` arm installs its floor on the LISTENING socket, BEFORE accept: accepted
         // sockets inherit it, and only then is the floor already in place when Linux takes the
         // connection's first RTT sample off the SYN/SYN-ACK exchange (see `rto`). `base` and
-        // the late-floor `tlp_floor_*` arms touch nothing here.
+        // the late-floor `tlp_floor_*` arms and `tail_guard` (client-side) touch nothing here.
         if self.config.recovery_arm.lowers_rto_floor() {
             result.recovery = rto::apply(
                 listener.as_raw_fd(),
@@ -148,7 +148,8 @@ impl Handshaker for ServerHandshaker {
         // case where it was not. On `base` this is one read-only getsockopt. Restored in step 5.
         // `tlp_floor_c` is client-only (this is the read-only `apply` path); `tlp_floor_cs` lowers
         // the floor on the accepted socket here, after the SYN exchange (DESIGN.md §13.39), and
-        // `FloorStream` restores it when the client's next flight is read.
+        // `FloorStream` restores it when the client's next flight is read. The tail guard is a
+        // client-side intervention: on every `tail_guard_X` arm the server runs `X`'s code.
         let floor_state = if self.config.recovery_arm.late_floor_server() {
             let st = FloorState::install(
                 fd,

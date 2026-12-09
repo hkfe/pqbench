@@ -508,11 +508,13 @@ class _StubAnalyzer:
         self.summary = summary
         self.calls: list[tuple[Path, int, int | None]] = []
         self.rtt_hints: list[int | None] = []
+        self.guard_bytes: list[int | None] = []
 
     def analyze(self, pcap_path: Path, server_port: int, *, client_port: int | None = None,
-                rtt_hint_ns: int | None = None) -> CaptureSummary:
+                rtt_hint_ns: int | None = None, guard_bytes: int | None = None) -> CaptureSummary:
         self.calls.append((pcap_path, server_port, client_port))
         self.rtt_hints.append(rtt_hint_ns)  # the first-flight attribution's RTT fallback (DESIGN §13.38)
+        self.guard_bytes.append(guard_bytes)  # the tail guard's span, as the client reported it (§13.42)
         return self.summary
 
 
@@ -548,6 +550,23 @@ def test_capture_path_merges_pcap_and_runner_anomalies(tmp_path: Path, fake_core
     assert len(stub.stop_calls) == 2 and stub.stop_calls[1] is None
     assert analyzer.calls == [(outcome.pcap_path, outcome.server_port, outcome.client_port)]
     assert analyzer.rtt_hints == [50_000_000]  # the configured RTT, in ns, for the first-flight attribution
+    assert analyzer.guard_bytes == [None]  # no tail_guard block on the control arm: the analyzer reads the pcap
+
+
+def test_capture_path_passes_the_client_reported_guard_size(tmp_path: Path, fake_core_path: Path,
+                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """The guard's span reaches the first-flight attribution, so a guard repaired after the server
+    replied is not taken as the client's second flight (DESIGN §13.42)."""
+    monkeypatch.setenv("FAKE_CORE_MODE", "ok")
+    monkeypatch.setenv("FAKE_CORE_CLIENT_TAIL_GUARD", '{"variant": "guard_ccs_x2", "records_sent": 2, "bytes_sent": 12}')
+    monkeypatch.setattr("pqbench.runner.PacketCapture", _StubCapture)
+    _StubCapture.instances.clear()
+    _StubCapture.dropped_by_kernel = 0
+    analyzer = _StubAnalyzer(_summary())
+    runner = _runner(tmp_path, fake_core_path, analyzer=analyzer)
+    outcome = runner.run(_config(capture=True), capture_packets=True, trial_index=1, configured_rtt_ms=None)
+    assert outcome.client is not None and outcome.client.guard_bytes_sent == 12
+    assert analyzer.guard_bytes == [12]
 
 
 def test_hanging_client_with_capture_stops_capture(tmp_path: Path, fake_core_path: Path,

@@ -1942,6 +1942,11 @@ def print_plan_summary(inv: SweepInvocation, config: SweepConfig, availability: 
                 f"{side} namespace sysctl overrides (every block, read back, stored per trial): "
                 + ", ".join(f"{k}={v}" for k, v in overrides)
             )
+    if any(a.sends_tail_guard for a in config.recovery_arms):
+        _out(
+            f"tail guard: --tail-guard-variant {config.tail_guard_variant.value} on the tail_guard* arms "
+            f"(DESIGN §13.42; the duration estimate assumes control-arm timings)"
+        )
     if config.client_hello_extra_bytes:
         _out(f"client hello: browser-size, +{config.client_hello_extra_bytes} B ALPN filler on every kex (DESIGN §13.33)")
     if config.client_fallback_x25519:
@@ -2070,6 +2075,7 @@ def build_executor(
             rto_min_us=int(config.rto_min_us),
             client_hello_extra=int(config.client_hello_extra_bytes),
             client_fallback_x25519=bool(config.client_fallback_x25519),
+            tail_guard_variant=config.tail_guard_variant,
             # the block's CURRENT MTU (set_mtu ran before this factory): the pcap guards need it
             mtu=int(getattr(ns, "mtu", config.mtu)),
         )
