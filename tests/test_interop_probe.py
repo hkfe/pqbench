@@ -218,7 +218,8 @@ def test_run_case_progress_then_open():
 
     port, t = serve_once(h)
     res = probe.run_case("127.0.0.1", port, HELLO, probe.CASE_BY_NAME["ccs"], FAST)
-    assert res["outcome"] == "ServerHello; open"
+    assert res["outcome"] == "ServerHello; open; recs hs:1 enc:1"
+    assert res["record_counts"] == "recs hs:1 enc:1"
     assert res["writes"] == [1749, 6]
     assert res["record_types"] == "hs enc"
 
@@ -234,7 +235,7 @@ def test_run_case_alert_close_and_mark():
 
     port, t = serve_once(h)
     res = probe.run_case("127.0.0.1", port, HELLO, probe.CASE_BY_NAME["junk_after_flight"], FAST)
-    assert res["outcome"] == "ServerHello; records enc[19]; close"
+    assert res["outcome"] == "ServerHello; records enc[19]; close; recs hs:1 enc:1"
     assert res["records_after_mark"] == [[23, 19]]
 
 
@@ -245,7 +246,7 @@ def test_run_case_reports_plaintext_alert():
 
     port, t = serve_once(h)
     res = probe.run_case("127.0.0.1", port, HELLO, probe.CASE_BY_NAME["plain"], FAST)
-    assert res["outcome"] == "none; alert decode_error(50,fatal); close"
+    assert res["outcome"] == "none; alert decode_error(50,fatal); close; recs alert:1"
 
 
 def write_pcap(path: Path, packets: list[tuple]) -> None:
@@ -409,3 +410,41 @@ def test_run_case_against_a_closing_server_skips_later_writes():
     assert res["writes"] == [len(HELLO)] and res["planned_writes"] == [len(HELLO), 6]
     assert res["complete"] is False and res["send_error"].startswith("skipped")
     assert res["alerts"] == ["protocol_version(70,fatal)"]
+
+
+def test_record_counts_by_type():
+    assert probe.record_counts([]) == "recs none"
+    recs = [(0.0, 22, 90), (0.0, 20, 1), (0.1, 23, 900), (0.1, 23, 19)]
+    assert probe.record_counts(recs) == "recs hs:1 ccs:1 enc:2"
+
+
+def test_row_outcome_counts_records_so_an_extra_encrypted_record_differs():
+    """A pre-flight case has no mark: a server that answers the stimulus with one more encrypted
+    record (an encrypted alert) and keeps the socket open must not read as 'same'."""
+    def row(case, records):
+        return {"hello": "h", "server": "s", "case": case, "outcome": "ServerHello; open",
+                "rep": 0, "records": records}
+    flight = [[0.0, 22, 90], [0.0, 20, 1], [0.0, 23, 900]]
+    cells = matrix.summarise([row("plain", flight), row("ccs", flight + [[0.2, 23, 19]]),
+                              row("ccs_x2", flight)])
+    assert cells[("h", "s", "ccs")]["verdict"] == "differs"
+    assert cells[("h", "s", "ccs_x2")]["verdict"] == "same"
+    # New rows carry record_counts inside "outcome" already: no second suffix.
+    r = {"outcome": "ServerHello; open; recs hs:1", "record_counts": "recs hs:1",
+         "records": [[0.0, 22, 90]]}
+    assert matrix.row_outcome(r) == "ServerHello; open; recs hs:1"
+
+
+def test_e2e_provenance_pins_binaries(tmp_path):
+    fake = tmp_path / "pqbench-core"
+    fake.write_bytes(b"#!/bin/sh\necho pqbench-core 9.9\n")
+    fake.chmod(0o755)
+    prov = matrix.binary_provenance(fake)
+    assert prov["path"] == str(fake)
+    assert prov["version"] == "pqbench-core 9.9"
+    assert len(prov["sha256"]) == 64
+    missing = matrix.binary_provenance(tmp_path / "nope")
+    assert missing["sha256"] is None and missing["version"] is None
+    full = matrix.e2e_provenance(fake, fake, [])
+    assert full["client"]["sha256"] == prov["sha256"]
+    assert full["client_git"] is None  # tmp_path is not inside a repository

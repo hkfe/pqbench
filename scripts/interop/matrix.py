@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import collections
 import concurrent.futures
+import hashlib
 import json
 import os
 import shutil
@@ -482,9 +483,15 @@ def row_outcome(r: dict) -> str:
     """The outcome string a cell compares. A probe whose later writes were never sent (the
     server had already closed, or a send failed) did not apply the whole case, so its outcome is
     marked and can never equal a control's: otherwise a case killed by its FIRST stimulus could
-    match a control killed by a different one (e.g. an early CCS vs junk at a TLS 1.2 server)."""
+    match a control killed by a different one (e.g. an early CCS vs junk at a TLS 1.2 server).
+
+    Rows written before ``record_counts`` existed (the 2026-12-09 snapshot) get the same count
+    suffix derived from their stored ``records``, so re-rendering them applies the same rule."""
     cut = bool(r.get("send_error")) or ("complete" in r and not r["complete"])
-    return r["outcome"] + CUT_SHORT if cut else r["outcome"]
+    out = r["outcome"]
+    if "record_counts" not in r and "records" in r:
+        out += "; " + probe.record_counts(r["records"])
+    return out + CUT_SHORT if cut else out
 
 
 def summarise(rows: list[dict]) -> dict:
@@ -786,6 +793,68 @@ def render_e2e(rows: list[dict], servers: list[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _sha256(path: Path | None) -> str | None:
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest() if path else None
+    except OSError:
+        return None
+
+
+def _cmd_output(cmd: list[str], cwd: Path | None = None) -> str | None:
+    try:
+        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=10, cwd=cwd)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if cp.returncode != 0:
+        return None
+    return (cp.stdout or cp.stderr).strip() or None
+
+
+def binary_provenance(path: Path | str | None, version_cmd: list[str] | None = None) -> dict:
+    """What exactly ran: resolved path, sha256 and version output of one binary.
+    ``version_cmd`` defaults to ``[path, "--version"]``; ``{bin}`` in it is the resolved path."""
+    if path is None:
+        return {"path": None}
+    resolved = shutil.which(str(path)) or str(path)
+    cmd = [a.replace("{bin}", resolved) for a in (version_cmd or ["{bin}", "--version"])]
+    return {"path": resolved, "sha256": _sha256(Path(resolved)), "version": _cmd_output(cmd)}
+
+
+def server_provenance(s: Server, server_bin: Path) -> dict:
+    """Binary behind one matrix server (nginx and rustls are started without ``s.cmd``)."""
+    if s.name.startswith("nginx"):
+        prov = binary_provenance("nginx", ["{bin}", "-v"])
+    elif s.name == "rustls":
+        prov = binary_provenance(server_bin)
+    elif s.cmd and s.cmd[0] == "openssl":
+        prov = binary_provenance("openssl", ["{bin}", "version"])
+    elif s.cmd and s.cmd[0].endswith("goserver"):
+        prov = binary_provenance(s.cmd[0], ["go", "version", "{bin}"])
+    else:
+        prov = binary_provenance(s.cmd[0] if s.cmd else None)
+    return {"describe": s.describe, **prov}
+
+
+def e2e_provenance(client: Path, server_bin: Path, servers: list[Server]) -> dict:
+    """Recorded in every e2e row, so a row says which client, harness and server binaries made it
+    (versions.txt from setup.sh may predate the run). ``client_git`` is the commit of the
+    repository the client binary sits in, when it sits in one; it does not prove the binary was
+    rebuilt after that commit, which ``client.sha256`` pins instead."""
+    def git(at: Path) -> dict | None:
+        head = _cmd_output(["git", "rev-parse", "HEAD"], cwd=at)
+        if head is None:
+            return None
+        dirty = _cmd_output(["git", "status", "--porcelain", "--untracked-files=no"], cwd=at)
+        return {"commit": head, "dirty": bool(dirty)}
+    client_dir = client.resolve().parent if client.exists() else None
+    return {
+        "harness_git": git(REPO),
+        "client": binary_provenance(client),
+        "client_git": git(client_dir) if client_dir else None,
+        "servers": {s.name: server_provenance(s, server_bin) for s in servers},
+    }
+
+
 def cmd_e2e(args) -> int:
     if sys.platform != "linux":
         print("e2e needs Linux", file=sys.stderr)
@@ -805,6 +874,8 @@ def cmd_e2e(args) -> int:
     logdir.mkdir(exist_ok=True)
     rows: list[dict] = []
     lock = threading.Lock()
+    prov = e2e_provenance(client, server_bin, servers)
+    (out / "provenance.json").write_text(json.dumps(prov, indent=2) + "\n")
 
     def per_server(s: Server) -> None:
         for hello in E2E_HELLOS:
@@ -812,6 +883,9 @@ def cmd_e2e(args) -> int:
                 for rep in range(args.reps):
                     r = run_e2e_one(s, work, client, server_bin, hello, arm)
                     r["rep"] = rep
+                    r["provenance"] = {"client": prov["client"], "client_git": prov["client_git"],
+                                       "harness_git": prov["harness_git"],
+                                       "server": prov["servers"][s.name]}
                     with lock:
                         rows.append(r)
             if s.proc and s.proc.poll() is not None:

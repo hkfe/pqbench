@@ -28,6 +28,7 @@ The ClientHello file holds exactly one TLS record (5-byte header + body), as wri
 from __future__ import annotations
 
 import argparse
+import collections
 import errno
 import json
 import select
@@ -635,6 +636,22 @@ def run_case(host: str, port: int, hello: bytes, case: Case, timing: Timing | No
     return res
 
 
+def record_counts(records) -> str:
+    """Count of every record the server sent, by content type (e.g. ``recs hs:1 ccs:1 enc:4``).
+
+    Part of the compared outcome string: a pre-flight case has no mark, so without this a server
+    that answered a stimulus with an extra encrypted record (e.g. an encrypted alert) and kept the
+    socket open past the observation window would read as ``same`` as its control. Counts, not
+    lengths: encrypted lengths wobble with the ECDSA signature length. ``records`` is a list of
+    ``(t, content_type, length)``."""
+    c = collections.Counter(ct for _, ct, _ in records)
+    return "recs " + (" ".join(f"{CT_SHORT[ct]}:{c[ct]}" for ct in RECORD_COUNT_ORDER if c[ct])
+                      or "none")
+
+
+RECORD_COUNT_ORDER = (CT_HANDSHAKE, CT_CCS, CT_ALERT, CT_APPDATA)
+
+
 def summarise(case: Case, stream: ServerStream, end, writes, send_error, mark_t,
               local_port: int) -> dict:
     sh = stream.server_hello
@@ -660,6 +677,8 @@ def summarise(case: Case, stream: ServerStream, end, writes, send_error, mark_t,
     if terminal:
         outcome_bits.append(terminal)
     outcome_bits.append(end_kind)
+    counts = record_counts(stream.records)
+    outcome_bits.append(counts)
     return {
         "case": case.name,
         "outcome": "; ".join(outcome_bits),
@@ -668,6 +687,7 @@ def summarise(case: Case, stream: ServerStream, end, writes, send_error, mark_t,
         "alerts": alerts,
         "records": [[round(t, 4), ct, ln] for t, ct, ln in stream.records],
         # Record types only (encrypted lengths wobble with ECDSA signature length).
+        "record_counts": counts,
         "record_types": " ".join(CT_SHORT[ct] for _, ct, _ in stream.records),
         "records_after_mark": [[ct, ln] for _, ct, ln in after] if mark_t is not None else None,
         "end": end_kind,
