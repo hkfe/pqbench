@@ -240,11 +240,13 @@ def test_run_case_reports_plaintext_alert():
     assert res["outcome"] == "none; alert decode_error(50,fatal); close"
 
 
-def write_pcap(path: Path, packets: list[tuple[int, int, int, int]]) -> None:
-    """Ethernet/IPv4/TCP pcap; each packet is (sport, dport, seq, payload_len)."""
+def write_pcap(path: Path, packets: list[tuple]) -> None:
+    """Ethernet/IPv4/TCP pcap; each packet is (sport, dport, seq, payload_len[, tcp_flags])."""
     out = struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 128, 1)
-    for sport, dport, seq, plen in packets:
-        tcp = struct.pack(">HHIIBBHHH", sport, dport, seq, 0, 5 << 4, 0x18, 65535, 0, 0)
+    for pkt in packets:
+        sport, dport, seq, plen = pkt[:4]
+        flags = pkt[4] if len(pkt) > 4 else 0x18
+        tcp = struct.pack(">HHIIBBHHH", sport, dport, seq, 0, 5 << 4, flags, 65535, 0, 0)
         ip = struct.pack(">BBHHHBBH4s4s", 0x45, 0, 20 + 20 + plen, 0, 0, 64, 6, 0,
                          b"\x7f\x00\x00\x01", b"\x7f\x00\x00\x01")
         frame = b"\x00" * 12 + b"\x08\x00" + ip + tcp
@@ -252,12 +254,29 @@ def write_pcap(path: Path, packets: list[tuple[int, int, int, int]]) -> None:
     path.write_bytes(out)
 
 
-def test_c2s_segments(tmp_path):
+SYN = 0x02
+
+
+def test_c2s_connections(tmp_path):
     p = tmp_path / "x.pcap"
-    write_pcap(p, [(50000, 44300, 1, 1749), (44300, 50000, 1, 90), (50000, 44300, 1750, 6),
-                   (50000, 44300, 1750, 6), (50001, 44301, 1, 220), (50000, 44300, 1756, 0)])
-    segs = matrix.c2s_segments(p, {44300, 44301})
-    assert segs == {50000: [1749, 6], 50001: [220]}  # retransmission and pure ACK dropped
+    write_pcap(p, [(50000, 44300, 0, 0, SYN), (50000, 44300, 1, 1749), (44300, 50000, 1, 90),
+                   (50000, 44300, 1750, 6), (50000, 44300, 1750, 6), (50001, 44301, 1, 220),
+                   (50000, 44300, 1756, 0),
+                   # the same ephemeral port reused for a second connection to the same server,
+                   # with a sequence number the first connection already used
+                   (50000, 44300, 0, 0, SYN), (50000, 44300, 1750, 1555),
+                   # and for a connection to another server
+                   (50000, 44301, 0, 0, SYN), (50000, 44301, 1, 1561)])
+    conns = matrix.c2s_connections(p, {44300, 44301})
+    assert conns == {(50000, 44300): [[1749, 6], [1555]], (50001, 44301): [[220]],
+                     (50000, 44301): [[1561]]}  # retransmission and pure ACK dropped
+    rows = [{"local_port": 50000, "server_port": 44300, "writes": [1749, 6]},
+            {"local_port": 50000, "server_port": 44301, "writes": [1561]},
+            {"local_port": 50000, "server_port": 44300, "writes": [1749]},
+            {"local_port": 50002, "server_port": 44300, "writes": [6]}]
+    matrix.attach_wire(rows, conns)
+    assert [r["wire_ok"] for r in rows] == [True, True, False, False]
+    assert rows[2]["wire_segments"] == [1555] and rows[3]["wire_segments"] is None
 
 
 def test_summary_control_comparison():
@@ -285,3 +304,30 @@ def test_summary_control_comparison():
     assert cells[("h", "c", "ccs")]["same_as_control"] is False
     md = matrix.render_markdown(cells, ["a", "b", "c"], ["h"], ["plain", "ccs"])
     assert "(1/2)" in md and "≠" in md
+
+
+def test_parse_plan_writes_and_steps():
+    c = probe.parse_plan("H[0:1448],sleep:0.1,H[1448:]+CCS,flight,mark,CCS")
+    assert probe.plan_writes(c, HELLO) == [HELLO[:1448], HELLO[1448:] + probe.CCS, probe.CCS]
+    kinds = [s[0] for s in c.steps]
+    assert kinds == ["send", "sleep", "send", "flight", "mark", "send"]
+    assert c.steps[1] == ("sleep", 0.1)
+
+
+def test_parse_plan_matches_builtin_ccs_cases():
+    for plan, name in [("H,CCS", "ccs"), ("H,CCS,CCS", "ccs_x2"), ("H+CCS", "ccs_coalesced"),
+                       ("H[0:mid],sleep:0.1,H[mid:]", "split_mid")]:
+        got = probe.plan_writes(probe.parse_plan(plan), HELLO)
+        assert got == probe.plan_writes(probe.CASE_BY_NAME[name], HELLO), name
+
+
+def test_parse_plan_hex_part():
+    c = probe.parse_plan("H,hex:1503030002020a")
+    assert probe.plan_writes(c, HELLO)[1] == bytes.fromhex("1503030002020a")
+
+
+@pytest.mark.parametrize("bad", ["", "H,,CCS", "sleep:1", "H,XYZ", "H[1]", "hex:zz",
+                                 "H,sleep:99", "H[-1:]"])
+def test_parse_plan_rejects(bad):
+    with pytest.raises(ValueError):
+        probe.parse_plan(bad)

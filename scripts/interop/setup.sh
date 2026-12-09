@@ -6,7 +6,7 @@
 #
 # What it does:
 #   1. refuses to run while a pqbench sweep is running (this is CPU work);
-#   2. apt-installs gnutls-bin, golang-go, nginx and tcpdump. nginx.service is MASKED first so
+#   2. apt-installs gnutls-bin, golang-go, nginx (+ libnginx-mod-stream) and tcpdump. nginx.service is MASKED first so
 #      the package never starts a system daemon on the measurement box; the matrix runs its own
 #      nginx as the user, on a loopback port, from a config in the work directory;
 #   3. builds pqbench-core (release) and the Go crypto/tls server;
@@ -29,7 +29,7 @@ mkdir -p "$WORK/bin"
 if [ "${SKIP_APT:-0}" != 1 ]; then
     sudo systemctl mask nginx.service >/dev/null 2>&1 || true
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q \
-        gnutls-bin golang-go nginx tcpdump openssl >/dev/null
+        gnutls-bin golang-go nginx libnginx-mod-stream tcpdump openssl >/dev/null
 fi
 
 (cd "$REPO/pqbench-core" && nice cargo build --release -q)

@@ -433,7 +433,68 @@ def resolve_part(part, hello: bytes) -> bytes:
     if isinstance(part, tuple) and part[0] == "H":
         n = len(hello)
         return hello[_offset(part[1], n) : _offset(part[2], n)]
+    if isinstance(part, tuple) and part[0] == "hex":
+        return bytes.fromhex(part[1])
     raise ValueError(f"unknown part {part!r}")
+
+
+def _parse_offset(tok: str):
+    if tok == "":
+        return None
+    if tok in ("mid", "last"):
+        return tok
+    v = int(tok)
+    if v < 0:
+        raise ValueError(f"negative offset {tok}")
+    return v
+
+
+def parse_plan(plan: str, name: str = "custom") -> Case:
+    """Build a Case from a command-line plan, so any record sequence and segmentation can be
+    tried without editing CASES.
+
+    The plan is a comma-separated list of steps:
+
+    * a write: parts joined by ``+``, sent with ONE ``send()``. A part is ``H`` (the whole
+      hello), ``H[a:b]`` (a slice; ``a``/``b`` are byte offsets, ``mid``, ``last`` or empty),
+      ``CCS``, ``JUNK`` or ``hex:<bytes>`` (arbitrary raw bytes, e.g. a crafted record);
+    * ``sleep:<seconds>``: wait, still reading what the server sends;
+    * ``flight``: wait for the server's ServerHello and then for it to go quiet;
+    * ``mark``: the reaction after this point is reported in ``records_after_mark``.
+
+    Example: ``H[0:1448],sleep:0.1,H[1448:]+CCS,flight,mark,CCS``.
+    """
+    steps: list = []
+    for raw in plan.split(","):
+        tok = raw.strip()
+        if not tok:
+            raise ValueError(f"empty step in plan {plan!r}")
+        if tok == "flight":
+            steps.append(("flight",))
+        elif tok == "mark":
+            steps.append(("mark",))
+        elif tok.startswith("sleep:"):
+            secs = float(tok[len("sleep:"):])
+            if not 0 <= secs <= 30:
+                raise ValueError(f"sleep {secs} s out of range [0, 30]")
+            steps.append(("sleep", secs))
+        else:
+            parts: list = []
+            for p in tok.split("+"):
+                if p in ("H", "CCS", "JUNK"):
+                    parts.append(p)
+                elif p.startswith("H[") and p.endswith("]") and ":" in p:
+                    a, b = p[2:-1].split(":", 1)
+                    parts.append(("H", _parse_offset(a), _parse_offset(b)))
+                elif p.startswith("hex:"):
+                    bytes.fromhex(p[4:])  # validate now, not mid-connection
+                    parts.append(("hex", p[4:]))
+                else:
+                    raise ValueError(f"unknown part {p!r} in plan {plan!r}")
+            steps.append(("send", tuple(parts)))
+    if not any(s[0] == "send" for s in steps):
+        raise ValueError(f"plan {plan!r} sends nothing")
+    return Case(name, f"custom plan: {plan}", tuple(steps))
 
 
 def plan_writes(case: Case, hello: bytes) -> list[bytes]:
@@ -496,7 +557,7 @@ def _collect(sock: socket.socket, stream: ServerStream, t0: float, until: float,
 
 
 def run_case(host: str, port: int, hello: bytes, case: Case, timing: Timing | None = None,
-             eor: bool = True) -> dict:
+             eor: bool = True, nodelay: bool = True) -> dict:
     """Run one case against one server and return a JSON-able result."""
     timing = timing or Timing()
     check_client_hello(hello)
@@ -511,7 +572,9 @@ def run_case(host: str, port: int, hello: bytes, case: Case, timing: Timing | No
     sock = socket.create_connection((host, port), timeout=timing.connect_timeout)
     local_port = sock.getsockname()[1]
     try:
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        # Without TCP_NODELAY, Nagle holds a small write while earlier data is unacknowledged,
+        # so back-to-back writes may coalesce; --no-nodelay exists only to show that effect.
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1 if nodelay else 0)
         sock.setblocking(True)
         t0 = time.monotonic()
         for step in case.steps:
@@ -545,6 +608,7 @@ def run_case(host: str, port: int, hello: bytes, case: Case, timing: Timing | No
         sock.close()
     res = summarise(case, stream, state["end"], writes, send_error, mark_t, local_port)
     res["eor"] = bool(eor_flag)
+    res["nodelay"] = nodelay
     return res
 
 
@@ -605,8 +669,12 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--hello", required=True, help="file holding one ClientHello record")
     r.add_argument("--case", action="append", choices=sorted(CASE_BY_NAME),
                    help="case to run (repeatable; default: all)")
+    r.add_argument("--plan", action="append", default=[],
+                   help="custom step plan (repeatable), e.g. 'H,CCS,sleep:0.1,CCS'; see parse_plan")
     r.add_argument("--json", action="store_true", help="one JSON object per line")
     r.add_argument("--no-eor", action="store_true", help="do not pass MSG_EOR")
+    r.add_argument("--no-nodelay", action="store_true", help="leave Nagle on (TCP_NODELAY off)")
+    r.add_argument("--reps", type=int, default=1, help="repeat every case this many times")
     sub.add_parser("cases", help="list the cases")
     s = sub.add_parser("hello", help="summarise a captured ClientHello")
     s.add_argument("file")
@@ -621,15 +689,24 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     with open(args.hello, "rb") as f:
         hello = f.read()
-    cases = [CASE_BY_NAME[n] for n in args.case] if args.case else list(CASES)
+    try:
+        custom = [parse_plan(p, f"custom{i}") for i, p in enumerate(args.plan)]
+    except ValueError as e:
+        ap.error(str(e))
+    if args.case:
+        cases = [CASE_BY_NAME[n] for n in args.case] + custom
+    else:
+        cases = custom or list(CASES)
     for c in cases:
         if not applicable(c, hello):
             continue
-        res = run_case(args.host, args.port, hello, c, eor=not args.no_eor)
-        if args.json:
-            print(json.dumps(res), flush=True)
-        else:
-            print(f"{c.name:32} {res['outcome']}", flush=True)
+        for _ in range(args.reps):
+            res = run_case(args.host, args.port, hello, c, eor=not args.no_eor,
+                           nodelay=not args.no_nodelay)
+            if args.json:
+                print(json.dumps(res), flush=True)
+            else:
+                print(f"{c.name:32} {res['outcome']}  writes={res['writes']}", flush=True)
     return 0
 
 

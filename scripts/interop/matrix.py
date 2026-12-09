@@ -170,7 +170,10 @@ def server_defs(work: Path, enabled: set[str] | None) -> list[Server]:
         Server("gnutls", PORT_BASE + 4, "gnutls-serv, default priority",
                ["gnutls-serv", "--port", str(PORT_BASE + 4), "--x509certfile", str(cert),
                 "--x509keyfile", str(key), "--noticket"]),
-        Server("nginx", PORT_BASE + 5, "nginx (OpenSSL), TLS 1.2+1.3 defaults", []),
+        Server("nginx", PORT_BASE + 5, "nginx http (OpenSSL), TLS 1.2+1.3 defaults; enforces ALPN",
+               []),
+        Server("nginx-stream", PORT_BASE + 10,
+               "nginx stream TLS terminator (OpenSSL), no ALPN check", []),
         Server("rustls", PORT_BASE + 6, "pqbench-core server (rustls 0.23), one process per probe",
                [], per_connection=True),
         Server("oneread", PORT_BASE + 7, "MODEL: whole ClientHello must arrive in one read()",
@@ -192,6 +195,11 @@ def server_defs(work: Path, enabled: set[str] | None) -> list[Server]:
                 print("skip nginx: not installed", file=sys.stderr)
                 continue
             s.cmd = nginx_cmd(work, s.port, cert, key)
+        if s.name == "nginx-stream":
+            if not (shutil.which("nginx") and NGINX_STREAM_MODULE.exists()):
+                print("skip nginx-stream: nginx or libnginx-mod-stream missing", file=sys.stderr)
+                continue
+            s.cmd = nginx_cmd(work, s.port, cert, key, stream=True)
         if s.name == "go" and not (work / "bin/goserver").exists():
             print("skip go: run setup.sh first", file=sys.stderr)
             continue
@@ -199,17 +207,41 @@ def server_defs(work: Path, enabled: set[str] | None) -> list[Server]:
     return out
 
 
-def nginx_cmd(work: Path, port: int, cert: Path, key: Path) -> list:
-    prefix = work / "nginx"
+NGINX_STREAM_MODULE = Path("/usr/lib/nginx/modules/ngx_stream_module.so")
+
+
+def nginx_cmd(work: Path, port: int, cert: Path, key: Path, stream: bool = False) -> list:
+    """An nginx run as the user from a config in the work directory (never the system daemon).
+
+    ``stream=False``: an http server. Its ALPN callback answers a ClientHello whose ALPN list
+    has no protocol it serves (h2 / http/1.1) with a fatal no_application_protocol alert, which
+    is exactly what the sweep's ALPN filler (DESIGN §13.33) triggers. ``stream=True``: a plain
+    TLS terminator (ngx_stream_ssl_module) that does no ALPN selection, so the same hello
+    reaches nginx's OpenSSL handshake."""
+    prefix = work / ("nginx-stream" if stream else "nginx")
     (prefix / "logs").mkdir(parents=True, exist_ok=True)
     conf = prefix / "nginx.conf"
-    conf.write_text(f"""daemon off;
+    common = f"""daemon off;
 master_process off;
 worker_processes 1;
 pid {prefix}/nginx.pid;
 error_log {prefix}/logs/error.log info;
 events {{ worker_connections 64; }}
-http {{
+"""
+    if stream:
+        conf.write_text(f"""load_module {NGINX_STREAM_MODULE};
+{common}stream {{
+    server {{
+        listen 127.0.0.1:{port} ssl;
+        ssl_certificate {cert};
+        ssl_certificate_key {key};
+        ssl_session_tickets off;
+        return "ok\\n";
+    }}
+}}
+""")
+    else:
+        conf.write_text(f"""{common}http {{
     access_log off;
     client_body_temp_path {prefix}/tmp_body;
     proxy_temp_path {prefix}/tmp_proxy;
@@ -326,7 +358,7 @@ def run_server_cases(s: Server, work: Path, hellos: dict, cases, reps: int, sink
                         res["server_log"] = f.read().decode(errors="replace").strip()[-600:]
                     if s.proc and s.proc.poll() is not None:
                         raise RuntimeError(f"{s.name} died during {case.name}")
-                res.update(server=s.name, hello=hello_name, rep=rep)
+                res.update(server=s.name, server_port=s.port, hello=hello_name, rep=rep)
                 with lock:
                     sink.write(json.dumps(res) + "\n")
                     sink.flush()
@@ -337,8 +369,13 @@ def run_server_cases(s: Server, work: Path, hellos: dict, cases, reps: int, sink
 # --------------------------------------------------------------------------------------------
 
 
-def c2s_segments(pcap: Path, server_ports: set[int]) -> dict[int, list[int]]:
-    """Client local port -> payload sizes of its data segments to a server port, in order."""
+def c2s_connections(pcap: Path, server_ports: set[int]) -> dict[tuple[int, int], list[list[int]]]:
+    """(client port, server port) -> one list per TCP connection, in capture order, of the
+    payload sizes of the client's data segments (retransmissions dropped).
+
+    Ephemeral ports are reused within a run (thousands of probes), so connections are split at
+    every client SYN; the k-th connection on a port pair belongs to the k-th probe that reported
+    that pair (one thread per server runs its probes sequentially)."""
     data = pcap.read_bytes()
     magic = data[:4]
     endian = "<" if magic in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1") else ">"
@@ -346,8 +383,8 @@ def c2s_segments(pcap: Path, server_ports: set[int]) -> dict[int, list[int]]:
     l2 = {1: 14, 113: 16, 276: 20, 0: 4}.get(linktype)
     if l2 is None:
         raise RuntimeError(f"unsupported pcap linktype {linktype}")
-    out: dict[int, list[int]] = collections.defaultdict(list)
-    seen: set[tuple[int, int]] = set()
+    out: dict[tuple[int, int], list[list[int]]] = collections.defaultdict(list)
+    seen: dict[tuple[int, int], set[int]] = collections.defaultdict(set)
     p = 24
     while p + 16 <= len(data):
         incl = struct.unpack(endian + "I", data[p + 8 : p + 12])[0]
@@ -362,13 +399,36 @@ def c2s_segments(pcap: Path, server_ports: set[int]) -> dict[int, list[int]]:
         if len(tcp) < 20:
             continue
         sport, dport = struct.unpack(">HH", tcp[:4])
+        if dport not in server_ports:
+            continue
+        key = (sport, dport)
         seq = int.from_bytes(tcp[4:8], "big")
-        doff = (tcp[12] >> 4) * 4
-        payload = total - ihl - doff
-        if dport in server_ports and payload > 0 and (sport, seq) not in seen:
-            seen.add((sport, seq))  # ignore retransmissions
-            out[sport].append(payload)
+        flags = tcp[13]
+        if flags & 0x02 and not flags & 0x10:  # SYN without ACK: a new connection
+            out[key].append([])
+            seen[key] = set()
+            continue
+        payload = total - ihl - (tcp[12] >> 4) * 4
+        if payload <= 0 or seq in seen[key]:
+            continue  # pure ACK/FIN/RST, or a retransmission
+        seen[key].add(seq)
+        if not out[key]:
+            out[key].append([])  # capture started mid-connection
+        out[key][-1].append(payload)
     return out
+
+
+def attach_wire(rows: list[dict], conns: dict[tuple[int, int], list[list[int]]]) -> None:
+    """Set wire_segments / wire_ok on every row (rows in the order each server ran them)."""
+    used: dict[tuple[int, int], int] = collections.defaultdict(int)
+    for r in rows:
+        key = (r["local_port"], r["server_port"])
+        k = used[key]
+        used[key] += 1
+        lst = conns.get(key, [])
+        got = lst[k] if k < len(lst) else None
+        r["wire_segments"] = got
+        r["wire_ok"] = got == r["writes"]
 
 
 # --------------------------------------------------------------------------------------------
@@ -496,11 +556,7 @@ def cmd_run(args) -> int:
             tcpdump.wait(timeout=10)
     rows = [json.loads(line) for line in results.read_text().splitlines()]
     if args.pcap:
-        segs = c2s_segments(pcap, {s.port for s in servers})
-        for r in rows:
-            got = segs.get(r["local_port"], [])
-            r["wire_segments"] = got
-            r["wire_ok"] = got == r["writes"]
+        attach_wire(rows, c2s_connections(pcap, {s.port for s in servers}))
         results.write_text("".join(json.dumps(r) + "\n" for r in rows))
         bad = [r for r in rows if not r["wire_ok"]]
         print(f"pcap: {len(rows) - len(bad)}/{len(rows)} probes left exactly one segment per write")
