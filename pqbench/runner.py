@@ -43,7 +43,14 @@ from pqbench.capture import (
 )
 from pqbench.commands import CommandRunner, CommandTimeout, ProcessHandle
 from pqbench.netns import NetemCounters
-from pqbench.profiles import DEFAULT_RTO_MIN_US, KEX_CODEPOINTS, RTO_MIN_US_RANGE, SUPPORTED_MTU, TrialConfig
+from pqbench.profiles import (
+    DEFAULT_RTO_MIN_US,
+    KEX_CODEPOINTS,
+    RTO_MIN_US_RANGE,
+    SUPPORTED_MTU,
+    TailGuardVariant,
+    TrialConfig,
+)
 
 _LOG = logging.getLogger("pqbench.runner")
 
@@ -151,6 +158,9 @@ class CoreResult:
     #: the ``recovery`` block of the TrialResult (schema v2): the arm the process ran and every
     #: ``TCP_RTO_MIN_US`` value it read back off the socket.  ``{}`` for a core too old to emit it.
     recovery: dict[str, Any]
+    #: the ``tail_guard`` block of the TrialResult (schema v3): what the client's tail guard wrote.
+    #: ``{}`` on the server, on arms without a guard, and for a core too old to emit it.
+    tail_guard: dict[str, Any]
     timestamps: dict[str, int | None]
     transport: str
     rustls_version: str
@@ -197,6 +207,8 @@ class CoreResult:
             tcp_info = {str(k): v for k, v in ((k, _opt_int(v)) for k, v in tcp_info_raw.items()) if v is not None}
         recovery_raw = data.get("recovery")
         recovery: dict[str, Any] = dict(recovery_raw) if isinstance(recovery_raw, dict) else {}
+        guard_raw = data.get("tail_guard")
+        tail_guard: dict[str, Any] = dict(guard_raw) if isinstance(guard_raw, dict) else {}
         timestamps_raw = data.get("timestamps") or {}
         timestamps: dict[str, int | None] = {}
         if isinstance(timestamps_raw, dict):
@@ -232,6 +244,7 @@ class CoreResult:
             post_handshake_bytes_written=_opt_int(data.get("post_handshake_bytes_written")) or 0,
             tcp_info=tcp_info,
             recovery=recovery,
+            tail_guard=tail_guard,
             timestamps=timestamps,
             transport=str(data.get("transport", "")),
             rustls_version=str(data.get("rustls_version", "")),
@@ -260,6 +273,36 @@ class CoreResult:
     def recovery_error(self) -> str | None:
         """The ``setsockopt`` / ``getsockopt`` failure the arm hit, if any."""
         return _opt_str(self.recovery.get("error"))
+
+    @property
+    def guard_variant(self) -> str | None:
+        """The tail-guard variant this client ran, or ``None`` when it sent no guard."""
+        return _opt_str(self.tail_guard.get("variant"))
+
+    @property
+    def guard_records_sent(self) -> int | None:
+        """Guard records the client actually wrote (``None``: no guard block)."""
+        return _opt_int(self.tail_guard.get("records_sent"))
+
+    @property
+    def guard_bytes_sent(self) -> int | None:
+        """Guard bytes the client actually wrote (6 per record)."""
+        return _opt_int(self.tail_guard.get("bytes_sent"))
+
+    @property
+    def guard_eor_writes(self) -> int | None:
+        """ClientHello + guard writes the kernel accepted ``MSG_EOR`` on (the separation guarantee)."""
+        return _opt_int(self.tail_guard.get("eor_writes"))
+
+    @property
+    def guard_compat_ccs_suppressed(self) -> int | None:
+        """rustls compatibility-mode CCS records the guard layer dropped (1 on a completed handshake)."""
+        return _opt_int(self.tail_guard.get("compat_ccs_suppressed"))
+
+    @property
+    def guard_error(self) -> str | None:
+        """The tail guard's failure, if any (the core fails such a trial as ``config``)."""
+        return _opt_str(self.tail_guard.get("error"))
 
     @property
     def local_port(self) -> int | None:
@@ -380,6 +423,7 @@ class TrialRunner:
         rto_min_us: int = DEFAULT_RTO_MIN_US,
         client_hello_extra: int = 0,
         client_fallback_x25519: bool = False,
+        tail_guard_variant: TailGuardVariant | str = TailGuardVariant.GUARD_CCS,
     ) -> None:
         if timeout_s <= 0:
             raise ValueError("timeout_s must be > 0")
@@ -406,6 +450,7 @@ class TrialRunner:
         self._rto_min_us = int(rto_min_us)
         self._client_hello_extra = int(client_hello_extra)
         self._client_fallback_x25519 = bool(client_fallback_x25519)
+        self._tail_guard_variant = TailGuardVariant(tail_guard_variant)
 
     # ------------------------------------------------------------ argv builders
 
@@ -418,6 +463,11 @@ class TrialRunner:
     def rto_min_us(self) -> int:
         """The ``--rto-min-us`` floor passed to both processes (only the ``rto_low`` arm uses it)."""
         return self._rto_min_us
+
+    @property
+    def tail_guard_variant(self) -> TailGuardVariant:
+        """The ``--tail-guard-variant`` handed to the client on the ``tail_guard*`` arms."""
+        return self._tail_guard_variant
 
     @property
     def ready_timeout_s(self) -> float:
@@ -475,6 +525,13 @@ class TrialRunner:
             *(["--client-hello-extra", str(self._client_hello_extra)] if self._client_hello_extra else []),
             # Chrome's key-share layout (DESIGN.md §13.37); omitted when off
             *(["--fallback-x25519"] if self._client_fallback_x25519 else []),
+            # The tail guard's variant (DESIGN.md §13.38): only on the arms that send a guard, so
+            # every other arm's argv is exactly what it always was.
+            *(
+                ["--tail-guard-variant", self._tail_guard_variant.value]
+                if config.recovery_arm.sends_tail_guard
+                else []
+            ),
         ]
 
     def pcap_path(self, trial_index: int) -> Path:

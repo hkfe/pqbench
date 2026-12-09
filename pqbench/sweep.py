@@ -62,6 +62,7 @@ from pqbench.profiles import (
     KexConfig,
     NetworkProfile,
     RecoveryArm,
+    TailGuardVariant,
     TrialConfig,
     effective_mss,
 )
@@ -95,7 +96,7 @@ _YAML_KEYS: frozenset[str] = frozenset(
         "latencies_ms", "jitter_ms", "losses_pct", "mtu", "mtus", "bandwidth_mbit", "kex_configs", "cert_profiles",
         "chain_depths", "repetitions", "warmup", "capture_packets", "pcap", "rtt_tolerance", "trial_timeout_s",
         "loss_probe", "notes", "recovery_arms", "rto_min_us", "client_hello_extra_bytes",
-        "client_fallback_x25519", "loss_burst_packets",
+        "client_fallback_x25519", "loss_burst_packets", "tail_guard_variant",
     }
 )
 
@@ -169,6 +170,9 @@ class SweepConfig:
     recovery_arms: tuple[RecoveryArm, ...] = (RecoveryArm.BASE,)
     #: ``--rto-min-us`` handed to both ``pqbench-core`` processes (the ``rto_low`` arm's floor)
     rto_min_us: int = DEFAULT_RTO_MIN_US
+    #: ``--tail-guard-variant`` handed to the client on the ``tail_guard*`` arms (DESIGN.md §13.38);
+    #: a run-level constant like ``rto_min_us``, recorded per trial in ``trials.tail_guard_variant``
+    tail_guard_variant: TailGuardVariant = TailGuardVariant.GUARD_CCS
     #: bytes added to every ClientHello to reach browser size (``--client-hello-extra``,
     #: DESIGN.md §13.33); 0 = the minimal hello.  The SAME constant for every kex config, so the
     #: ClientHello still differs between configs only by the key share (§13.6).
@@ -227,6 +231,13 @@ class SweepConfig:
             raise ValueError("cert_profiles contains duplicates")
         if len(set(self.recovery_arms)) != len(self.recovery_arms):
             raise ValueError("recovery_arms contains duplicates")
+        try:
+            set_(self, "tail_guard_variant", TailGuardVariant(self.tail_guard_variant))
+        except ValueError:
+            raise ValueError(
+                f"tail_guard_variant must be one of {[v.value for v in TailGuardVariant]} "
+                f"(got {self.tail_guard_variant!r})"
+            ) from None
         if isinstance(self.rto_min_us, bool) or not isinstance(self.rto_min_us, int):
             raise ValueError("rto_min_us must be an integer")
         low, high = RTO_MIN_US_RANGE
@@ -359,6 +370,12 @@ class SweepConfig:
             # `--resume` of an older run is unaffected.
             **({"client_hello_extra_bytes": self.client_hello_extra_bytes} if self.client_hello_extra_bytes else {}),
             **({"client_fallback_x25519": True} if self.client_fallback_x25519 else {}),
+            # Only when a guard arm runs: configs without one keep a byte-identical canonical JSON.
+            **(
+                {"tail_guard_variant": self.tail_guard_variant.value}
+                if any(a.sends_tail_guard for a in self.recovery_arms)
+                else {}
+            ),
             **({"loss_burst_packets": self.loss_burst_packets} if self.loss_burst_packets else {}),
         }
 
@@ -1106,6 +1123,17 @@ def _recovery_late_set(client: Any, server: Any) -> bool | None:
     return any(present) if present else None
 
 
+def _guard_variant(config: TrialConfig, client: Any) -> str | None:
+    """``trials.tail_guard_variant``: the variant the client REPORTED running, ``None`` off the guard arms.
+
+    Read back from the client's ``tail_guard`` block rather than copied from the sweep config, so a
+    guard arm whose client never reached the handshake (no block) stores NULL, not a claim.
+    """
+    if not config.recovery_arm.sends_tail_guard or client is None:
+        return None
+    return client.guard_variant
+
+
 def build_trial(
     run_id: int,
     config: TrialConfig,
@@ -1212,6 +1240,18 @@ def build_trial(
         "server_rto_min_us": server.rto_min_us if server else None,
         "recovery_error": _first_recovery_error(client, server),
         "recovery_late_set": _recovery_late_set(client, server),
+        # The tail guard's evidence (schema v4, DESIGN.md §13.38): what the CLIENT wrote, read off
+        # its own result -- NULL on every arm without a guard -- and, from the capture, how many CCS
+        # records left before the server's first data frame and how many of them rode ALONE in a
+        # frame (the on-the-wire proof that the guard was its own segment; 0 / 0 on `base`).
+        "tail_guard_variant": _guard_variant(config, client),
+        "guard_records_sent": client.guard_records_sent if client else None,
+        "guard_bytes_sent": client.guard_bytes_sent if client else None,
+        "guard_eor_writes": client.guard_eor_writes if client else None,
+        "guard_compat_ccs_suppressed": client.guard_compat_ccs_suppressed if client else None,
+        "guard_error": client.guard_error if client else None,
+        "pre_reply_ccs_records": capture.pre_reply_ccs_records if capture else None,
+        "pre_reply_ccs_frames": capture.pre_reply_ccs_frames if capture else None,
         # tcpi_rto: the EFFECTIVE timeout at the end of the handshake -- the proof the arm changed
         # TCP's behaviour, not merely a socket option (~204000 us base vs ~12000 us rto_low).
         "client_tcpi_rto_us": (client.tcp_info or {}).get("rto_us") if client else None,

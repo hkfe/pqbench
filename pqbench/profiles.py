@@ -43,6 +43,9 @@ __all__ = [
     "RECOVERY_ARM_DESCRIPTIONS",
     "RTO_MIN_US_RANGE",
     "RecoveryArm",
+    "TAIL_GUARD_CCS_RECORD_BYTES",
+    "TAIL_GUARD_VARIANT_DESCRIPTIONS",
+    "TailGuardVariant",
     "SUPPORTED_MTU",
     "TrialConfig",
     "VALID_CHAIN_DEPTHS",
@@ -88,6 +91,21 @@ class RecoveryArm(enum.StrEnum):
 
     BASE = "base"
     RTO_LOW = "rto_low"
+    #: the client follows its ClientHello with a dummy TLS 1.3 change_cipher_spec record in its
+    #: OWN TCP segment (DESIGN.md §13.38); the RTO floor is left as on ``BASE``
+    TAIL_GUARD = "tail_guard"
+    #: both: the tail guard AND the lowered RTO floor
+    TAIL_GUARD_RTO_LOW = "tail_guard_rto_low"
+
+    @property
+    def lowers_rto_floor(self) -> bool:
+        """Whether this arm lowers ``TCP_RTO_MIN_US`` (mirrors ``RecoveryArm::lowers_rto_floor``)."""
+        return self in (RecoveryArm.RTO_LOW, RecoveryArm.TAIL_GUARD_RTO_LOW)
+
+    @property
+    def sends_tail_guard(self) -> bool:
+        """Whether the client sends the tail guard (mirrors ``RecoveryArm::sends_tail_guard``)."""
+        return self in (RecoveryArm.TAIL_GUARD, RecoveryArm.TAIL_GUARD_RTO_LOW)
 
 
 #: What each arm does, for ``pqbench sweep`` output and the analysis legends.
@@ -95,6 +113,36 @@ RECOVERY_ARM_DESCRIPTIONS: Final[Mapping[RecoveryArm, str]] = MappingProxyType(
     {
         RecoveryArm.BASE: "control: the kernel's TCP_RTO_MIN (200 ms) is left in place",
         RecoveryArm.RTO_LOW: "TCP_RTO_MIN_US lowered on both sockets for the handshake only",
+        RecoveryArm.TAIL_GUARD: "dummy TLS 1.3 CCS sent as its own segment right after the ClientHello",
+        RecoveryArm.TAIL_GUARD_RTO_LOW: "tail guard + TCP_RTO_MIN_US lowered on both sockets",
+    }
+)
+
+
+class TailGuardVariant(enum.StrEnum):
+    """Which guard the ``tail_guard*`` arms send (``pqbench-core client --tail-guard-variant``).
+
+    Mirrors ``tail_guard.rs::GuardVariant``.  Every variant SUPPRESSES rustls's own compatibility
+    CCS (a rustls server accepts at most two CCS records per handshake), so ``GUARD_CCS`` puts the
+    same bytes on the wire as ``base`` -- the one CCS only moves -- and ``GUARD_CCS_X2`` adds 6.
+    """
+
+    GUARD_CCS = "guard_ccs"
+    GUARD_CCS_X2 = "guard_ccs_x2"
+
+    @property
+    def records(self) -> int:
+        """Guard records (= intended separate TCP segments) the variant sends."""
+        return 2 if self is TailGuardVariant.GUARD_CCS_X2 else 1
+
+
+#: Size of one guard record on the wire: ``14 03 03 00 01 01`` (mirrors ``tail_guard.rs::CCS_RECORD``).
+TAIL_GUARD_CCS_RECORD_BYTES: Final[int] = 6
+
+TAIL_GUARD_VARIANT_DESCRIPTIONS: Final[Mapping[TailGuardVariant, str]] = MappingProxyType(
+    {
+        TailGuardVariant.GUARD_CCS: "one 6-byte CCS segment after the ClientHello (net +0 B: rustls's CCS is dropped)",
+        TailGuardVariant.GUARD_CCS_X2: "two separate 6-byte CCS segments after the ClientHello (net +6 B)",
     }
 )
 
