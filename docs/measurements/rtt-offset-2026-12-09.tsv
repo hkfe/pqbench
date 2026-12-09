@@ -123,3 +123,18 @@ I7.keeper 0.001s	50	pq_only	40/40	connect med 66.128 p90 73.961	handshake med 65
 I7.keeper 0.0005s	50	pq_only	40/40	connect med 60.631 p90 71.354	handshake med 60.863 p90 69.184 min 51.950
 # same regime, 22:20: check-env --full netem 50 ms step with keeper on (auto) -> median 67.65 ms (FAIL); sweep 20/50/100 smoke grid
 # --timer-keeper auto -> keeper on, block 50 ms median 60.85 p95 83.70 min 51.27 (abort). Not a quiet-host verification.
+# probe8, 23:41, host at its usual swarm load (other agents' pytest on ~2 Mac cores, no foreground app; VM load 0.00, no sweep running;
+# idle overshoot 3.3..5.0 ms, 0.11 ms with the keeper): section I with the shipped 1 ms keeper and 0.5 ms, N=40, pq_only, mldsa44 depth1
+I8.idle	0	pq_only	40/40	connect med 0.063 p90 0.087	handshake med 0.285 p90 0.384 min 0.252
+I8.SCHED_IDLE spin all	0	pq_only	40/40	connect med 0.082 p90 0.116	handshake med 1.762 p90 2.052 min 0.941
+I8.keeper 0.001s	0	pq_only	40/40	connect med 0.054 p90 0.069	handshake med 0.289 p90 0.332 min 0.249
+I8.keeper 0.0005s	0	pq_only	40/40	connect med 0.051 p90 0.068	handshake med 0.304 p90 0.376 min 0.257
+I8.idle	50	pq_only	40/40	connect med 50.262 p90 53.606	handshake med 50.530 p90 55.236 min 50.393
+I8.SCHED_IDLE spin all	50	pq_only	40/40	connect med 50.109 p90 50.597	handshake med 50.487 p90 50.944 min 50.250
+I8.keeper 0.001s	50	pq_only	40/40	connect med 50.211 p90 50.370	handshake med 50.512 p90 50.644 min 50.339
+I8.keeper 0.0005s	50	pq_only	40/40	connect med 50.167 p90 50.276	handshake med 50.436 p90 50.563 min 50.350
+# same host state, end-to-end check at the PR #5 code (post-review): check-env --full OK, netem 50 ms step with keeper on (auto) -> median 50.30
+# (min 50.142, p95 50.545, mdev 0.255); sweep of the 20/50/100 ms smoke grid (18 trials, 18 ok), --timer-keeper auto -> run finished, notes:
+#   timer_keeper=on mode=auto idle_overshoot_median=3.507ms period_us=1000 cpus=8 (...) idle_overshoot_with_keeper=0.109ms
+#   clock_guard start/end: guest_agent=inactive journal=yes synctime_total=2 steps_last_300s=0
+#   per block (configured: median p95 max mdev): 50: 50.30 50.515 50.76 0.129 | 20: 20.40 20.505 20.569 0.094 | 100: 100.066 100.066 100.672 0.13
