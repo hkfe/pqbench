@@ -128,9 +128,12 @@ ARM_STYLE: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
         "rto_low": ("#d62728", "s"),
         "tlp_floor_c": ("#1f77b4", "^"),
         "tlp_floor_cs": ("#2ca02c", "D"),
+        "ack_hold": ("#9467bd", "v"),
+        "delack_srv": ("#ff7f0e", "P"),
     }
 )
-"""``{arm: (colour, marker)}``; the control is grey, ``rto_low`` red, the TLP-only floor arms blue / green."""
+"""``{arm: (colour, marker)}``; the control is grey, ``rto_low`` red, the TLP-only floor arms blue / green,
+``ack_hold`` purple and its ``delack_srv`` baseline orange."""
 
 CSV_HEADER: Final[tuple[str, ...]] = (
     "figure",

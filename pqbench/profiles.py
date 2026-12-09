@@ -29,6 +29,8 @@ __all__ = [
     "segments_for",
     "DEFAULT_RTO_MIN_US",
     "DELAY_MODEL",
+    "DROP_TARGET_DESCRIPTIONS",
+    "DropTarget",
     "JITTER_MODEL",
     "KEX_CODEPOINTS",
     "KEX_GROUP_NAMES",
@@ -44,6 +46,7 @@ __all__ = [
     "RTO_MIN_US_RANGE",
     "RecoveryArm",
     "SUPPORTED_MTU",
+    "TC_RECOVERY_ARMS",
     "TrialConfig",
     "VALID_CHAIN_DEPTHS",
 ]
@@ -94,6 +97,14 @@ class RecoveryArm(enum.StrEnum):
     TLP_FLOOR_C = "tlp_floor_c"
     #: ``TLP_FLOOR_C`` plus the same late floor on the server until the client's Finished is read
     TLP_FLOOR_CS = "tlp_floor_cs"
+    #: server-side record-aware ACK withholding: a tc/BPF program on veth-s drops the server's
+    #: pure, SACK-free ACK that falls strictly inside the ClientHello record (DESIGN.md §13.40).
+    #: Both ``pqbench-core`` processes run the control's socket path; the orchestrator switches
+    #: the program on per trial.
+    ACK_HOLD = "ack_hold"
+    #: the stock delayed-ACK baseline ``ack_hold`` must beat: the server socket in delayed-ACK
+    #: mode (``TCP_QUICKACK = 0``, set on the listener before accept; DESIGN.md §13.40)
+    DELACK_SRV = "delack_srv"
 
     @property
     def lowers_rto_floor(self) -> bool:
@@ -142,6 +153,45 @@ RECOVERY_ARM_DESCRIPTIONS: Final[Mapping[RecoveryArm, str]] = MappingProxyType(
         RecoveryArm.RTO_LOW: "TCP_RTO_MIN_US lowered on both sockets for the handshake only",
         RecoveryArm.TLP_FLOOR_C: "client TCP_RTO_MIN_US lowered after connect(), restored on the first server bytes",
         RecoveryArm.TLP_FLOOR_CS: "tlp_floor_c + server TCP_RTO_MIN_US lowered until the client's Finished",
+        RecoveryArm.ACK_HOLD: "server withholds its partial ACK of the ClientHello (tc/BPF on veth-s)",
+        RecoveryArm.DELACK_SRV: "server socket in delayed-ACK mode (TCP_QUICKACK=0 on the listener)",
+    }
+)
+
+#: Arms whose intervention is a tc program the orchestrator installs (not a socket option).
+TC_RECOVERY_ARMS: Final[frozenset[RecoveryArm]] = frozenset({RecoveryArm.ACK_HOLD})
+
+
+class DropTarget(enum.StrEnum):
+    """Deterministic FORCED-DROP cells (DESIGN.md §13.40): exactly one chosen packet of the
+    handshake is dropped, once, by a tc/BPF program, in place of random loss.
+
+    The drop is a property of the emulated PATH, so it lives on :class:`NetworkProfile` (and in
+    its ``profile_id``), never on the arm: a forced-drop cell is its own profile block, and every
+    arm of the sweep runs inside it.  Client-to-server drops happen on veth-c's clsact egress and
+    server-to-client drops on veth-s's, i.e. before netem and before the capture tap, with
+    ``TC_ACT_STOLEN`` so the sender's stack believes the segment left -- path loss, exactly as a
+    netem drop looks to TCP and to the pcap.
+    """
+
+    NONE = "none"
+    #: the first ClientHello data segment (the one at the client's ISN + 1)
+    CH_SEG1 = "ch_seg1"
+    #: the ClientHello TAIL: the segment that completes the ClientHello record (from its 5-byte
+    #: header), when that is not also the first segment.  A one-segment ClientHello has no tail
+    #: and nothing is dropped (``drop_done = 0``: the classical safety cell).
+    CH_SEG2 = "ch_seg2"
+    #: the last data segment of the server's first flight (its first PSH data segment: the end of
+    #: the flight's single write)
+    SRV_TAIL = "srv_tail"
+
+
+DROP_TARGET_DESCRIPTIONS: Final[Mapping[DropTarget, str]] = MappingProxyType(
+    {
+        DropTarget.NONE: "no forced drop",
+        DropTarget.CH_SEG1: "drop the first ClientHello segment once (c2s)",
+        DropTarget.CH_SEG2: "drop the ClientHello tail segment once (c2s)",
+        DropTarget.SRV_TAIL: "drop the last segment of the server's first flight once (s2c)",
     }
 )
 
@@ -291,8 +341,17 @@ class NetworkProfile:
     loss_pct: float = 0.0
     mtu: int = SUPPORTED_MTU
     bandwidth_mbit: float | None = None
+    #: a deterministic forced drop (DESIGN.md §13.40); ``none`` keeps the profile -- and its
+    #: ``profile_id`` -- exactly what it was before forced drops existed
+    drop_target: DropTarget = DropTarget.NONE
 
     def __post_init__(self) -> None:
+        try:
+            object.__setattr__(self, "drop_target", DropTarget(self.drop_target))
+        except ValueError as exc:
+            raise ValueError(
+                f"drop_target must be one of {[d.value for d in DropTarget]} (got {self.drop_target!r})"
+            ) from exc
         latency = _finite_float("latency_ms", self.latency_ms)
         jitter = _finite_float("jitter_ms", self.jitter_ms)
         loss = _finite_float("loss_pct", self.loss_pct)
@@ -332,15 +391,22 @@ class NetworkProfile:
 
     @property
     def profile_id(self) -> str:
-        """Stable 12-hex-digit key derived from the canonical field values (the DB key)."""
+        """Stable 12-hex-digit key derived from the canonical field values (the DB key).
+
+        ``drop_target`` joins the canonical form only when it is not ``none``, so every profile
+        that existed before forced drops keeps its exact ``profile_id``.
+        """
+        fields: dict[str, Any] = {
+            "bandwidth_mbit": self.bandwidth_mbit,
+            "jitter_ms": self.jitter_ms,
+            "latency_ms": self.latency_ms,
+            "loss_pct": self.loss_pct,
+            "mtu": self.mtu,
+        }
+        if self.drop_target is not DropTarget.NONE:
+            fields["drop_target"] = self.drop_target.value
         canonical = json.dumps(
-            {
-                "bandwidth_mbit": self.bandwidth_mbit,
-                "jitter_ms": self.jitter_ms,
-                "latency_ms": self.latency_ms,
-                "loss_pct": self.loss_pct,
-                "mtu": self.mtu,
-            },
+            fields,
             sort_keys=True,
             separators=(",", ":"),
         )
@@ -379,22 +445,27 @@ class NetworkProfile:
             text += f"/j{self.jitter_ms:g}"
         if self.bandwidth_mbit is not None:
             text += f"/{self.bandwidth_mbit:g}mbit"
+        if self.drop_target is not DropTarget.NONE:
+            text += f"/drop:{self.drop_target.value}"
         return text
 
-    def to_dict(self) -> dict[str, float | int | None]:
-        """Plain-JSON representation (inverse of :meth:`from_dict`)."""
-        return {
+    def to_dict(self) -> dict[str, float | int | str | None]:
+        """Plain-JSON representation (inverse of :meth:`from_dict`); ``drop_target`` only when set."""
+        out: dict[str, float | int | str | None] = {
             "latency_ms": self.latency_ms,
             "jitter_ms": self.jitter_ms,
             "loss_pct": self.loss_pct,
             "mtu": self.mtu,
             "bandwidth_mbit": self.bandwidth_mbit,
         }
+        if self.drop_target is not DropTarget.NONE:
+            out["drop_target"] = self.drop_target.value
+        return out
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> NetworkProfile:
         """Build a profile from a mapping produced by :meth:`to_dict` (unknown keys are an error)."""
-        allowed = {"latency_ms", "jitter_ms", "loss_pct", "mtu", "bandwidth_mbit"}
+        allowed = {"latency_ms", "jitter_ms", "loss_pct", "mtu", "bandwidth_mbit", "drop_target"}
         unknown = set(d) - allowed
         if unknown:
             raise ValueError(f"unknown NetworkProfile keys: {sorted(unknown)}")
@@ -406,6 +477,7 @@ class NetworkProfile:
             loss_pct=d.get("loss_pct", 0.0),
             mtu=d.get("mtu", SUPPORTED_MTU),
             bandwidth_mbit=d.get("bandwidth_mbit"),
+            drop_target=d.get("drop_target", DropTarget.NONE),
         )
 
 
