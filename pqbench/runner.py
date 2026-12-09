@@ -311,6 +311,16 @@ class CoreResult:
         return self._floor_state("at_restore", "rttvar_us")
 
     @property
+    def tcpi_backoff_at_restore(self) -> int | None:
+        """``tcpi_backoff`` right before the late floor was restored (non-zero: an RTO fired and doubled)."""
+        return self._floor_state("at_restore", "backoff")
+
+    @property
+    def floor_before_restore_us(self) -> int | None:
+        """``TCP_RTO_MIN_US`` read back immediately BEFORE the restore (proves the floor was still low)."""
+        return _opt_int(self.tlp_floor.get("floor_before_restore_us"))
+
+    @property
     def tcpi_unacked_at_restore(self) -> int | None:
         """``tcpi_unacked`` right before the late floor was restored (server: must be 0)."""
         return self._floor_state("at_restore", "unacked")

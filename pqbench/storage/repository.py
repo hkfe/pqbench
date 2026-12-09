@@ -206,6 +206,9 @@ _V5_TRIAL_DECLS: Final[tuple[tuple[str, str], ...]] = (
     ("client_tcpi_rto_at_set_us", "INTEGER"), ("client_tcpi_rto_at_restore_us", "INTEGER"),
     ("client_tcpi_rttvar_at_restore_us", "INTEGER"),
     ("server_tcpi_rto_at_restore_us", "INTEGER"), ("server_tcpi_unacked_at_restore", "INTEGER"),
+    ("client_floor_before_restore_us", "INTEGER"), ("server_floor_before_restore_us", "INTEGER"),
+    ("client_tcpi_backoff_at_restore", "INTEGER"), ("server_tcpi_rto_at_set_us", "INTEGER"),
+    ("server_tcpi_backoff_at_restore", "INTEGER"),
     ("client_sysctls", "TEXT"), ("server_sysctls", "TEXT"),
 )
 """The schema-v5 ``trials`` columns exactly as ``schema.sql`` declares them, in table order."""
@@ -251,6 +254,8 @@ METRIC_COLUMNS: Final[frozenset[str]] = frozenset({
     "client_rto_min_restored_us", "server_rto_min_restored_us", "client_floor_window_ns",
     "client_tcpi_rto_at_set_us", "client_tcpi_rto_at_restore_us", "client_tcpi_rttvar_at_restore_us",
     "server_tcpi_rto_at_restore_us", "server_tcpi_unacked_at_restore",
+    "client_floor_before_restore_us", "server_floor_before_restore_us",
+    "client_tcpi_backoff_at_restore", "server_tcpi_rto_at_set_us", "server_tcpi_backoff_at_restore",
     # bookkeeping
     "server_port", "client_port", "wall_clock_ns", "client_exit_code", "server_exit_code",
 })

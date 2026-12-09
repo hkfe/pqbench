@@ -361,6 +361,11 @@ class Trial:
     client_tcpi_rttvar_at_restore_us: int | None = None
     server_tcpi_rto_at_restore_us: int | None = None
     server_tcpi_unacked_at_restore: int | None = None
+    client_floor_before_restore_us: int | None = None
+    server_floor_before_restore_us: int | None = None
+    client_tcpi_backoff_at_restore: int | None = None
+    server_tcpi_rto_at_set_us: int | None = None
+    server_tcpi_backoff_at_restore: int | None = None
     #: per-namespace sysctl overrides read back for the block (JSON object text); NULL = none set
     client_sysctls: str | None = None
     server_sysctls: str | None = None

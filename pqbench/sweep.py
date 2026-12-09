@@ -1280,6 +1280,11 @@ def build_trial(
         "client_tcpi_rttvar_at_restore_us": client.tcpi_rttvar_at_restore_us if client else None,
         "server_tcpi_rto_at_restore_us": server.tcpi_rto_at_restore_us if server else None,
         "server_tcpi_unacked_at_restore": server.tcpi_unacked_at_restore if server else None,
+        "client_floor_before_restore_us": client.floor_before_restore_us if client else None,
+        "server_floor_before_restore_us": server.floor_before_restore_us if server else None,
+        "client_tcpi_backoff_at_restore": client.tcpi_backoff_at_restore if client else None,
+        "server_tcpi_rto_at_set_us": server.tcpi_rto_at_set_us if server else None,
+        "server_tcpi_backoff_at_restore": server.tcpi_backoff_at_restore if server else None,
         "client_sysctls": sysctls[0],
         "server_sysctls": sysctls[1],
         # tcpi_rto: the EFFECTIVE timeout at the end of the handshake -- the proof the arm changed

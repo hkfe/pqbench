@@ -1,6 +1,6 @@
 """Schema v5 (the TLP-only floor, DESIGN.md §13.39): the explicit v4 -> v5 migration and read-only v4 access.
 
-A v4 database is synthesised from the packaged schema by removing exactly what v5 added (the twelve
+A v4 database is synthesised from the packaged schema by removing exactly what v5 added (the seventeen
 tlp-floor columns and the two new ``recovery_arm`` CHECK values), so the test tracks the real
 schema rather than a hand-copied one.  v5 widens a CHECK, which SQLite cannot alter in place, so the
 step rebuilds ``trials``; these tests pin that the rebuild keeps every row, id, packet reference and
@@ -64,7 +64,7 @@ def test_v4_to_v5_is_registered() -> None:
     assert set(MIGRATIONS) == {3, 4}
     assert MIGRATIONS[4].added_columns["trials"] == frozenset(V5_TRIAL_COLUMNS)
     assert MIGRATIONS[4].check_rewrite == (V3_CHECK, V5_CHECK)
-    assert len(V5_TRIAL_COLUMNS) == 12
+    assert len(V5_TRIAL_COLUMNS) == 17
 
 
 def test_a_v4_file_is_refused_for_writing_and_names_the_migration(tmp_path: Path) -> None:

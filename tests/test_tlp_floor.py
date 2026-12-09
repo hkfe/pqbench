@@ -141,6 +141,9 @@ def test_build_trial_records_the_floor_evidence_on_both_peers() -> None:
     assert trial.client_tcpi_rto_at_set_us == 220_000 and trial.client_tcpi_rto_at_restore_us == 224_000
     assert trial.client_tcpi_rttvar_at_restore_us == 200_000
     assert trial.server_tcpi_rto_at_restore_us == 216_000 and trial.server_tcpi_unacked_at_restore == 0
+    assert trial.client_floor_before_restore_us == 8_000 and trial.server_floor_before_restore_us == 8_000
+    assert trial.client_tcpi_backoff_at_restore == 0 and trial.server_tcpi_backoff_at_restore == 0
+    assert trial.server_tcpi_rto_at_set_us == 220_000
     assert trial.client_floor_window_ns is not None and trial.client_floor_window_ns > 0
     assert trial.recovery_late_set is False, "late by design is not the rto_low fallback flag"
     assert json.loads(trial.client_sysctls or "") == {"net.ipv4.tcp_early_retrans": "0"}
@@ -154,7 +157,9 @@ def test_build_trial_leaves_floor_columns_null_off_the_floor_arms() -> None:
                    "server_floor_restore_trigger", "client_floor_window_ns", "client_tcpi_rto_at_set_us",
                    "client_tcpi_rto_at_restore_us", "client_tcpi_rttvar_at_restore_us",
                    "server_tcpi_rto_at_restore_us", "server_tcpi_unacked_at_restore", "client_sysctls",
-                   "server_sysctls"):
+                   "server_sysctls", "client_floor_before_restore_us", "server_floor_before_restore_us",
+                   "client_tcpi_backoff_at_restore", "server_tcpi_rto_at_set_us",
+                   "server_tcpi_backoff_at_restore"):
         assert getattr(trial, column) is None, column
 
 

@@ -103,6 +103,10 @@ CREATE TABLE IF NOT EXISTS trials (
   -- client_tcpi_rttvar_at_restore_us: tcpi_rto/tcpi_rttvar right after the floor was installed and
   -- right before it was restored -- the decoupling signature (near base on tlp_floor_c, RTT + ~8 ms
   -- on rto_low).  server_tcpi_unacked_at_restore must be 0 (server flight fully ACKed).
+  -- *_floor_before_restore_us: TCP_RTO_MIN_US read back just BEFORE the restore (the floor was still
+  -- low).  *_tcpi_backoff_at_restore: non-zero = an RTO fired and doubled the timer, so the trial is
+  -- excluded from H2.  server_tcpi_rto_at_set_us: the server's tcpi_rto right after accept() (its RTO
+  -- can take a quarter-step BEFORE the restore, see DESIGN.md §13.41).
   -- client_sysctls / server_sysctls: the per-namespace sysctl OVERRIDES the sweep applied for the
   -- block (e.g. the early_retrans=0 ablation), as the JSON object READ BACK from the namespace;
   -- NULL when the sweep set none.  APPENDED after the v4 columns, like them.
@@ -110,6 +114,8 @@ CREATE TABLE IF NOT EXISTS trials (
   client_floor_restore_trigger TEXT, server_floor_restore_trigger TEXT, client_floor_window_ns INTEGER,
   client_tcpi_rto_at_set_us INTEGER, client_tcpi_rto_at_restore_us INTEGER, client_tcpi_rttvar_at_restore_us INTEGER,
   server_tcpi_rto_at_restore_us INTEGER, server_tcpi_unacked_at_restore INTEGER,
+  client_floor_before_restore_us INTEGER, server_floor_before_restore_us INTEGER,
+  client_tcpi_backoff_at_restore INTEGER, server_tcpi_rto_at_set_us INTEGER, server_tcpi_backoff_at_restore INTEGER,
   client_sysctls TEXT, server_sysctls TEXT,
   UNIQUE (run_id, profile_id, kex_group, cert_profile, chain_depth, recovery_arm, repetition_index)  -- recovery_arm since schema v3
 );
