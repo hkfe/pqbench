@@ -1,0 +1,49 @@
+# sweep-ackhold2-confirm.yaml: PRE-REGISTERED confirmation of the ack_hold2 repair (PR #23).
+# Written and committed 2026-12-10 ~09:55 UTC, BEFORE any trial of this sweep runs.
+# Fresh data only: nothing from overnight-*.db or repair-*.db is pooled with it.
+#
+# Question: across all four natural-loss settings (RTT 20/100 ms x GE burst-2 2/5 %), does
+# ack_hold2 keep the per-event win without the overnight population regression?
+#
+# Arms: base (B), ack_hold2 (A2), rto_low (R, prior art), tlp_floor_cs (F).
+# Stopping rule: SIGINT at 10:42 UTC whatever the state; only COMPLETE waves are analysed.
+# Metrics as in scripts/analyse_overnight.py: excess = handshake - same RTT x arm clean median
+# (clean medians from this run's 0 % loss probe are not available, so the excess baseline is the
+# median of the same RTT x arm x loss cell's trials with no loss attributed: ch_lost_count = 0,
+# sf_lost_count = 0, syn_phase_loss = 0).
+#
+# Hypotheses, fixed sequence, one-sided alpha = 0.05 each, stop at the first failure:
+#   H1  tail-only trials (ch_tail_lost = 1, ch_lost_count = 1, sf_lost_count = 0, syn_phase_loss = 0),
+#       all four cells pooled: median excess A2 < B (bootstrap on the difference of medians).
+#   H2  co-loss trials (ch_lost_count >= 2, or CH and server flight both lost), pooled:
+#       A2 non-inferior to B on median excess, margin +100 ms (upper 95 % bound of A2 - B < 100).
+#   H3  population: mean excess over ALL measured trials, stratified by RTT x loss x wave:
+#       A2 < B (upper 95 % bound of A2 - B < 0). Failed trials are imputed at trial_timeout_s (20 s).
+# Descriptive only (no test): A2 vs R and A2 vs F on all three metrics; per-cell tables.
+# Failure statements fixed in advance:
+#   H1 fails -> the per-event win did not replicate.
+#   H2 fails -> the double-loss regression is not shown to be fixed.
+#   H3 fails or not reached -> no population claim for ack_hold2; report per-event only.
+# Bootstrap B = 2000, seed 20261210.
+recovery_arms: [base, ack_hold2, rto_low, tlp_floor_cs]
+rto_min_us: 8000
+mtu: 1500
+latencies_ms: [20, 100]
+jitter_ms: [0]
+losses_pct: [2, 5]
+loss_burst_packets: 2
+bandwidth_mbit: null
+kex_configs: [hybrid]
+cert_profiles: [rsa2048]
+chain_depths: [2]
+client_hello_extra_bytes: 307
+client_fallback_x25519: true
+repetitions: 300
+warmup: 4
+waves: 30
+pcap: true
+capture_packets: false
+loss_probe: true
+rtt_tolerance: {abs_ms: 15.0, rel: 0.10}
+trial_timeout_s: 20
+notes: "sweep-ackhold2-confirm.yaml: PRE-REGISTERED ack_hold2 confirmation, GE burst-2 2/5 %, RTT 20/100, hybrid; Lima VM, timer keeper on, guestagent stopped"
