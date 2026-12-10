@@ -292,6 +292,13 @@ class DropTarget(enum.StrEnum):
     #: the last data segment of the server's first flight (its first PSH data segment: the end of
     #: the flight's single write)
     SRV_TAIL = "srv_tail"
+    #: the double-loss cell (DESIGN.md §13.46): the head's FIRST transmission and the ClientHello
+    #: tail's first TWO transmissions (the original and the client's tail-loss probe), so the
+    #: client has to RTO-resend the head and the server's partial ACK of that re-sent head is the
+    #: only way forward -- the ``ack_hold`` regression mechanism of ACKHOLD-REGRESSION.md, made
+    #: deterministic.  Up to three drops per connection (``drop_done = 3``); segments between head
+    #: and tail are never dropped, and a one-segment hello loses only its head.
+    CH_ALL_PROBE = "ch_all_probe"
 
 
 DROP_TARGET_DESCRIPTIONS: Final[Mapping[DropTarget, str]] = MappingProxyType(
@@ -300,6 +307,7 @@ DROP_TARGET_DESCRIPTIONS: Final[Mapping[DropTarget, str]] = MappingProxyType(
         DropTarget.CH_SEG1: "drop the first ClientHello segment once (c2s)",
         DropTarget.CH_SEG2: "drop the ClientHello tail segment once (c2s)",
         DropTarget.SRV_TAIL: "drop the last segment of the server's first flight once (s2c)",
+        DropTarget.CH_ALL_PROBE: "drop the ClientHello head once and its tail twice (original + TLP probe) (c2s)",
     }
 )
 

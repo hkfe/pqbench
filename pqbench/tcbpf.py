@@ -60,6 +60,7 @@ DROP_TARGET_CODES: Final[Mapping[DropTarget, int]] = {
     DropTarget.CH_SEG1: 1,
     DropTarget.CH_SEG2: 2,
     DropTarget.SRV_TAIL: 3,
+    DropTarget.CH_ALL_PROBE: 4,
 }
 #: The pre-registered bound: at most ONE ACK is withheld per connection ...
 ACK_HOLD_MAX_PER_CONNECTION: Final[int] = 1
@@ -411,6 +412,8 @@ class AckHoldModel:
     c_isn: int | None = None
     c_ch_end: int | None = None  # the C's flag bit 4: None = no record head parsed (any value is valid)
     c_dropped: bool = False
+    c_head_drops: int = 0  # ch_all_probe: the C's flag 8
+    c_tail_drops: int = 0  # ch_all_probe: the C's flags 16 / 32
     # server flow state
     s_isn: int | None = None
     s_ch_end: int = 0
@@ -434,6 +437,7 @@ class AckHoldModel:
             return False
         if (p.flags & TCP_SYN) and not (p.flags & TCP_ACK):
             self.c_isn, self.c_ch_end, self.c_dropped = p.seq, None, False
+            self.c_head_drops = self.c_tail_drops = 0
             return False
         if p.payload_len == 0 or (p.flags & (TCP_SYN | TCP_RST)) or self.c_isn is None:
             return False
@@ -443,12 +447,19 @@ class AckHoldModel:
         if self.c_dropped:
             return False
         target = self.config.drop_target
-        drop = (target is DropTarget.CH_SEG1 and rel == 0) or (
-            target is DropTarget.CH_SEG2 and self.c_ch_end is not None and rel > 0
-            and _s32(p.seq - self.c_ch_end) < 0 and _s32(p.seq + p.payload_len - self.c_ch_end) >= 0
-        )
+        is_tail = (self.c_ch_end is not None and rel > 0
+                   and _s32(p.seq - self.c_ch_end) < 0 and _s32(p.seq + p.payload_len - self.c_ch_end) >= 0)
+        drop = (target is DropTarget.CH_SEG1 and rel == 0) or (target is DropTarget.CH_SEG2 and is_tail)
+        if target is DropTarget.CH_ALL_PROBE:
+            if rel == 0 and not self.c_head_drops:
+                self.c_head_drops, drop = 1, True
+            elif is_tail and self.c_tail_drops < 2:
+                self.c_tail_drops, drop = self.c_tail_drops + 1, True
+            if drop and self.c_head_drops and self.c_tail_drops == 2:
+                self.c_dropped = True  # head once + tail twice: done
         if drop:
-            self.c_dropped = True
+            if target is not DropTarget.CH_ALL_PROBE:
+                self.c_dropped = True
             self.stats["drops_done"] += 1
             self.stats["drop_seq_rel"] = rel & 0xFFFFFFFF
         return drop

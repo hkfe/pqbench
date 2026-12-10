@@ -350,6 +350,60 @@ class TestForcedDrops:
         m.c_egress(syn(isn))
         assert [m.c_egress(s) for s in segments_of(record, isn=isn)] == [False, True]
 
+    def test_ch_all_probe_drops_the_head_once_and_the_tail_twice(self) -> None:
+        # head + tail lost, the TLP probe (the tail again) lost, then the RTO head and the tail pass
+        m = model(drop=DropTarget.CH_ALL_PROBE)
+        head, tail = segments_of(client_hello(1744))
+        m.c_egress(syn())
+        assert [m.c_egress(s) for s in (head, tail, tail, head, tail, head, tail)] == [
+            True, True, True, False, False, False, False]
+        assert m.stats["drops_done"] == 3 and m.stats["drop_seq_rel"] == MSS
+
+    def test_ch_all_probe_when_the_rto_resends_the_head_before_any_probe(self) -> None:
+        # (rto_low: an 8 ms RTO can fire before the probe) the second tail drop hits whichever copy comes next
+        m = model(drop=DropTarget.CH_ALL_PROBE)
+        head, tail = segments_of(client_hello(1744))
+        m.c_egress(syn())
+        assert [m.c_egress(s) for s in (head, tail, head, tail, tail)] == [True, True, False, True, False]
+        assert m.stats["drops_done"] == 3
+
+    def test_ch_all_probe_leaves_the_middle_of_a_three_segment_hello(self) -> None:
+        m = model(drop=DropTarget.CH_ALL_PROBE)
+        segs = segments_of(client_hello(3000))
+        m.c_egress(syn())
+        assert [m.c_egress(s) for s in segs] == [True, False, True]
+
+    def test_ch_all_probe_on_a_one_segment_hello_drops_only_the_head(self) -> None:
+        m = model(drop=DropTarget.CH_ALL_PROBE)
+        (only,) = segments_of(client_hello(512))
+        m.c_egress(syn())
+        assert [m.c_egress(only), m.c_egress(only)] == [True, False]
+        assert m.stats["drops_done"] == 1
+
+    def test_ch_all_probe_resets_on_a_new_syn(self) -> None:
+        m = model(drop=DropTarget.CH_ALL_PROBE)
+        head, tail = segments_of(client_hello(1744))
+        m.c_egress(syn())
+        assert [m.c_egress(head), m.c_egress(tail), m.c_egress(tail)] == [True, True, True]
+        m.c_egress(syn(C_ISN + 5_000))
+        h2, t2 = segments_of(client_hello(1744), isn=C_ISN + 5_000)
+        assert [m.c_egress(h2), m.c_egress(t2)] == [True, True]
+
+    def test_ch_all_probe_with_ack_hold_holds_the_resent_head_and_ack_hold2_does_not(self) -> None:
+        # the regression mechanism end to end through the model: the server sees the handshake ACK at 0,
+        # then (head, tail and probe all stolen at c_egress) the RTO copy of the head at 270 ms
+        for fresh_ms, held in ((0, True), (ACK_HOLD_FRESH_MS, False)):
+            m = AckHoldModel(config=TcConfig(drop_target=DropTarget.CH_ALL_PROBE, ack_hold=True, observe=True,
+                                             fresh_ms=fresh_ms))
+            head, tail = segments_of(client_hello(1744))
+            m.c_egress(syn())
+            m.s_ingress(syn())
+            m.s_ingress(handshake_ack(0.0))
+            assert [m.c_egress(head), m.c_egress(tail), m.c_egress(tail)] == [True, True, True]
+            assert m.c_egress(head) is False
+            m.s_ingress(Segment(**{**_seg_kw(head), "t_ms": 270.0}))
+            assert m.s_egress(pure_ack(C_ISN + 1 + MSS, t_ms=270.5)) is held
+
     def test_a_new_syn_resets_the_flow(self) -> None:
         m = model(drop=DropTarget.CH_SEG1)
         m.c_egress(syn())

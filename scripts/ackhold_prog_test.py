@@ -140,6 +140,14 @@ def scenarios() -> dict[str, tuple[TcConfig, list[Event]]]:
         "ch_seg2 with the record end at sequence 0": (
             TcConfig(drop_target=DropTarget.CH_SEG2),
             [("c_egress", syn(wrap_isn)), ("c_egress", wsegs[0]), ("c_egress", wsegs[1])]),
+        "ch_all_probe drops the head once and the tail twice": (
+            TcConfig(drop_target=DropTarget.CH_ALL_PROBE, observe=True),
+            [("c_egress", syn()), ("c_egress", segs[0]), ("c_egress", segs[1]), ("c_egress", segs[1]),
+             ("c_egress", segs[0]), ("c_egress", segs[1]), ("c_egress", segs[1])]),
+        "ch_all_probe, RTO before the probe": (
+            TcConfig(drop_target=DropTarget.CH_ALL_PROBE),
+            [("c_egress", syn(C_ISN + 77)), *[("c_egress", s) for s in segments_of(HYB, C_ISN + 77)],
+             *[("c_egress", s) for s in segments_of(HYB, C_ISN + 77)], ("c_egress", segments_of(HYB, C_ISN + 77)[1])]),
         "srv_tail drops the first PSH data segment and records its seq": (
             TcConfig(drop_target=DropTarget.SRV_TAIL, observe=True),
             [*handshake_prefix(),
