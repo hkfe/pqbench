@@ -15,7 +15,7 @@ The analysis plan is frozen in `docs/swarm/REALNET-PREREG.md`, and the results a
 | `rn_drop.bpf.c` | clsact-egress program. It steals the first transmission of the ClientHello tail of the ONE connection whose source port is configured. Derived from `bpf/pqtc.bpf.c` `c_egress` / `ch_seg2` |
 | `pcapmetrics.py` | per-connection metrics from a pcap: RTT, partial ACK, retransmission, time to ServerHello, negotiated group / HRR, SACK and TS options. Stdlib only |
 | `analyse_realnet.py` | `connections.jsonl` + pcaps (+ `asn.csv`) → `connections.csv`, `sites.csv`, `summary.md`, `timelines.txt` |
-| `asn_lookup.py` | server IP → ASN / AS name (Team Cymru DNS interface; port 43 is blocked here), plus a CloudFront tag (AWS `ip-ranges.json`). Only server IPs are sent |
+| `asn_lookup.py` | server IP → ASN / AS name (offline iptoasn.com dataset; Team Cymru DNS only for gaps), plus a CloudFront tag (AWS `ip-ranges.json`). Only server IPs are sent |
 | `tranco-382KL-top1000.csv` | the site list (Tranco 382KL, 2026-12-09, top 1000) |
 
 ## Ethics and politeness
