@@ -1,0 +1,45 @@
+# sweep-repair-N.yaml -- EXPLORATORY / POST HOC (ack_hold double-loss repair, docs/swarm/ACKHOLD-REGRESSION.md).
+# Written 2026-12-10 ~06:10 UTC AFTER seeing the overnight N data; this is a repair check, NOT a confirmatory test.
+# File 2 of 2 (own new database ~/pqbench-data/repair-N.db, timer keeper on), run right after sweep-repair-forced.yaml.
+#
+# Why natural loss: the regression needs the ClientHello head AND tail AND the client's tail-loss probe to be lost,
+# then the RTO-resent head's partial ACK withheld. A forced target drops one segment per connection, so it cannot
+# express it; GE burst-2 at 5 % does (overnight N). RTT 100, where the regression was largest (618 -> 1,276 ms).
+#
+# Declared before running:
+#   H-fix:  co-loss trials (ch_lost_count >= 2, or CH and server flight both lost; the analysis script's
+#           definition), slow cluster (excess > 2*RTT + 150 ms): ack_hold2's median is near base's (overnight
+#           618 ms) and clearly below ack_hold's (overnight 1,276 ms). Mechanism check: ack_hold2 withholds on no
+#           trial whose ClientHello head arrived > 50 ms after the handshake ACK, and its client DSACK count
+#           (client_tcpi_dsack_dups > 0, the signature of the RTO re-sending a head that was already received)
+#           drops to base's level.
+#   H-keep: tail-only trials (ch_tail_lost = 1, ch_lost_count = 1, sf_lost_count = 0, syn_phase_loss = 0):
+#           ack_hold2 median ~ ack_hold's (overnight ~209 ms), below base (~709 ms).
+#   Also reported: median, p90, p99 and mean excess over all trials per arm (the P4 statistic, descriptive).
+# Stopping rule (time-based, fixed now): SIGINT at 07:22 UTC whatever the state; complete waves only.
+# Excess baseline: the RTT-100 0 % `none` cell of the same arm in repair-forced.db. Small n: descriptive only.
+recovery_arms: [base, ack_hold, ack_hold2, rto_low]
+rto_min_us: 8000
+
+mtu: 1500
+latencies_ms: [100]
+jitter_ms: [0]
+losses_pct: [5]
+loss_burst_packets: 2
+bandwidth_mbit: null
+
+kex_configs: [hybrid]
+cert_profiles: [rsa2048]
+chain_depths: [2]
+client_hello_extra_bytes: 307
+client_fallback_x25519: true
+
+repetitions: 2000
+warmup: 10
+waves: 40
+pcap: true
+capture_packets: false
+loss_probe: true
+rtt_tolerance: {abs_ms: 15.0, rel: 0.10}
+trial_timeout_s: 20
+notes: "sweep-repair-N.yaml: EXPLORATORY post-hoc ack_hold2 repair check, GE burst-2 5 %, RTT 100, hybrid; Lima VM, timer keeper on"
