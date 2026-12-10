@@ -409,27 +409,32 @@ class Analysis:
                     continue
                 for r in bad:
                     self.safety_arm_fail[r.arm].add("Q3")
-                    if not r.t.ch_head_lost:
+                    if not self._no_partial(r):
                         self.q3_non_head[r.arm] += 1
                 byarm = dict(Counter(r.arm for r in bad))
                 vals = dict(Counter(str(r.t.server_acks_withheld) for r in bad))
                 head = sum(1 for r in bad if r.t.ch_head_lost)
+                nopa = sum(1 for r in bad if not r.t.ch_head_lost and r.t.server_partial_acks_seen == 0)
+                unexplained = [r.t.trial_id for r in bad if not self._no_partial(r)]
                 q3[f"{name}: {rule}"] = {"n": counts[rule], "violations": len(bad), "by_arm": byarm, "values": vals,
-                                         "violations_with_ch_head_lost": head, "pass": not bad}
-                q3_rows.append([name, rule, counts[rule], len(bad), json.dumps(byarm), json.dumps(vals), head,
+                                         "violations_with_ch_head_lost": head,
+                                         "violations_without_partial_ack_seen": nopa,
+                                         "unexplained_trial_ids": unexplained[:50], "pass": not bad}
+                q3_rows.append([name, rule, counts[rule], len(bad), json.dumps(byarm), json.dumps(vals), head, nopa,
                                 "PASS" if not bad else "**FAIL**"])
         out["Q3"] = {"rules": q3, "pass": all(v["pass"] for v in q3.values()) if q3 else None}
-        sens = {k: v["violations"] - v["violations_with_ch_head_lost"] for k, v in q3.items()
-                if k.endswith("withheld = 1")}
-        out["Q3"]["sensitivity_excluding_ch_head_lost_NOT_PREREGISTERED"] = sens
+        sens = {k: len(v["unexplained_trial_ids"]) for k, v in q3.items() if k.endswith("withheld = 1")}
+        out["Q3"]["sensitivity_excluding_no_partial_ack_NOT_PREREGISTERED"] = sens
         self.p("**Q3 withheld-ACK invariants** (successful measured trials)\n")
-        self.p(table(["file", "rule", "n", "violations", "by arm", "values", "of which ch_head_lost", "verdict"], q3_rows))
+        self.p(table(["file", "rule", "n", "violations", "by arm", "values", "of which ch_head_lost",
+                      "of which no partial ACK seen", "verdict"], q3_rows))
         self.p()
         if any(q3[k]["violations"] for k in sens):
             self.p("> Note (not pre-registered, does not change the verdict above): when the FIRST ClientHello segment "
-                   "is lost (ch_head_lost = 1, e.g. every forced ch_seg1 trial) the server never holds a partial "
-                   "ClientHello, so there is no ACK to withhold and withheld = 0 is the expected mechanism. "
-                   "Violations remaining after excluding ch_head_lost trials: "
+                   "is lost (ch_head_lost = 1, e.g. every forced ch_seg1 trial), or both segments reach the server "
+                   "before it ACKs (server_partial_acks_seen = 0), the server never ACKs a partial ClientHello, so "
+                   "there is no ACK to withhold and withheld = 0 is the expected mechanism. "
+                   "Violations remaining after excluding those trials: "
                    + ", ".join(f"{k}: {v}" for k, v in sens.items()) + ". The pre-registered rule is applied as "
                    "written; the coordinator should read F2's Q3 clause with this in mind.\n")
         # Q4
@@ -469,6 +474,11 @@ class Analysis:
         self.J["safety"] = out
 
     # --- test machinery ---
+    @staticmethod
+    def _no_partial(r: Row) -> bool:
+        """True when the server had no partial-ClientHello ACK to withhold (head lost, or no partial ACK seen)."""
+        return bool(r.t.ch_head_lost) or r.t.server_partial_acks_seen == 0
+
     def _vals(self, rows: list[Row], attr: str) -> list[float]:
         return [getattr(r, attr) for r in rows]
 
@@ -717,7 +727,8 @@ class Analysis:
         if af_safety:
             msg = f"AF fails {', '.join(af_safety)}"
             if "Q3" in af_safety and self.q3_non_head["AF"] == 0:
-                msg += (" (every AF Q3 violation has ch_head_lost = 1: no partial ClientHello reached the server, "
+                msg += (" (every AF Q3 violation has ch_head_lost = 1 or server_partial_acks_seen = 0: there was no "
+                        "partial-ClientHello ACK to withhold, "
                         "see the note under Q3; the pre-registered rule is applied as written)")
             reasons.append(msg)
         if self.C is None:

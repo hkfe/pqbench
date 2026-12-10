@@ -342,7 +342,7 @@ def test_end_to_end_synthetic(synthetic: dict[str, Path]) -> None:
     assert q3["pass"] is False
     assert q3["rules"]["M: hybrid A/AF/GA/GAF: withheld = 1"]["violations_with_ch_head_lost"] == \
         q3["rules"]["M: hybrid A/AF/GA/GAF: withheld = 1"]["violations"] == 2 * 2 * 11
-    assert set(q3["sensitivity_excluding_ch_head_lost_NOT_PREREGISTERED"].values()) == {0}
+    assert set(q3["sensitivity_excluding_no_partial_ack_NOT_PREREGISTERED"].values()) == {0}
     assert J["failure_criteria"]["F2"]["applies"] is True
     assert "ch_head_lost = 1" in J["failure_criteria"]["F2"]["detail"]
     # S3 (AF == A on the PQ tail) holds by construction; S1 too
