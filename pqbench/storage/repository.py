@@ -171,7 +171,7 @@ _FINAL_STATUSES: Final[frozenset[str]] = frozenset({"finished", "aborted"})
 """The statuses :meth:`ResultRepository.finish_run` may set; only :meth:`ResultRepository.reopen_run`
 returns a run to ``running`` (otherwise a row could carry ``finished_at`` while still ``running``)."""
 
-SCHEMA_VERSION: Final[int] = 8
+SCHEMA_VERSION: Final[int] = 9
 """Stamped into ``PRAGMA user_version`` by :meth:`ResultRepository.init_schema`.
 
 History: 1 = initial schema; 2 = ``profile_verifications.rtt_quantum_ms`` (the print resolution of
@@ -211,6 +211,8 @@ tail-guard branch drafted this as v5 / §13.39; it was renumbered when #6 and #7
 admits ``ack_hold_tlp_floor_cs`` and ``tail_guard_ack_hold_tlp_floor_cs``.  No column is added, so the
 v7 -> v8 step is a CHECK-only REBUILD; a v7 file is readable as is and refuses writes until migrated
 (it could not store the new arms).
+9 = the repaired hold (DESIGN §13.45): the CHECK also admits ``ack_hold2`` and ``tail_guard_ack_hold2``.
+CHECK-only, like v7 -> v8.
 
 The column comparison in :meth:`ResultRepository.check_schema` is the primary compatibility
 guard: databases created before this stamp existed carry ``user_version`` 0, which is
@@ -378,6 +380,12 @@ _RECOVERY_ARM_CHECK_V8: Final[str] = (
     "'tail_guard_ack_hold','tail_guard_delack_srv','tail_guard_ack_hold_tlp_floor_cs'))"
 )
 
+_RECOVERY_ARM_CHECK_V9: Final[str] = (
+    "CHECK (recovery_arm IN ('base','rto_low','tlp_floor_c','tlp_floor_cs','ack_hold','delack_srv',"
+    "'ack_hold_tlp_floor_cs','tail_guard','tail_guard_rto_low','tail_guard_tlp_floor_c','tail_guard_tlp_floor_cs',"
+    "'tail_guard_ack_hold','tail_guard_delack_srv','tail_guard_ack_hold_tlp_floor_cs','ack_hold2','tail_guard_ack_hold2'))"
+)
+
 MIGRATIONS: Final[Mapping[int, Migration]] = MappingProxyType({
     3: Migration(
         from_version=3,
@@ -407,6 +415,12 @@ MIGRATIONS: Final[Mapping[int, Migration]] = MappingProxyType({
         added_columns=MappingProxyType({}),
         statements=(),
         check_rewrite=(_RECOVERY_ARM_CHECK_V7, _RECOVERY_ARM_CHECK_V8),
+    ),
+    8: Migration(
+        from_version=8,
+        added_columns=MappingProxyType({}),
+        statements=(),
+        check_rewrite=(_RECOVERY_ARM_CHECK_V8, _RECOVERY_ARM_CHECK_V9),
     ),
 })
 """Registered schema migrations keyed by the version they upgrade FROM.  Only additive, nullable

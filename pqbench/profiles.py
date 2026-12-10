@@ -124,6 +124,12 @@ class RecoveryArm(enum.StrEnum):
     TAIL_GUARD_ACK_HOLD = "tail_guard_ack_hold"
     TAIL_GUARD_DELACK_SRV = "tail_guard_delack_srv"
     TAIL_GUARD_ACK_HOLD_TLP_FLOOR_CS = "tail_guard_ack_hold_tlp_floor_cs"
+    #: the repaired ``ACK_HOLD`` (DESIGN.md §13.45, exploratory, post hoc): the same tc program with
+    #: its fresh-head gate on -- the partial ACK is withheld only when the ClientHello head reached
+    #: the server within ``ACK_HOLD_FRESH_MS`` of the handshake-completing ACK, never for a head the
+    #: client re-sent by RTO (the double-loss regression, docs/swarm/ACKHOLD-REGRESSION.md)
+    ACK_HOLD2 = "ack_hold2"
+    TAIL_GUARD_ACK_HOLD2 = "tail_guard_ack_hold2"
 
     @property
     def sends_tail_guard(self) -> bool:
@@ -171,7 +177,14 @@ class RecoveryArm(enum.StrEnum):
     @property
     def holds_server_acks(self) -> bool:
         """Whether the orchestrator switches the tc ACK-withholding program on (``ack_hold`` arms)."""
-        return self.without_tail_guard in (RecoveryArm.ACK_HOLD, RecoveryArm.ACK_HOLD_TLP_FLOOR_CS)
+        return self.without_tail_guard in (
+            RecoveryArm.ACK_HOLD, RecoveryArm.ACK_HOLD_TLP_FLOOR_CS, RecoveryArm.ACK_HOLD2
+        )
+
+    @property
+    def gates_hold_on_fresh_head(self) -> bool:
+        """Whether the tc hold runs with its fresh-head gate (``ack_hold2``, DESIGN.md §13.45)."""
+        return self.without_tail_guard is RecoveryArm.ACK_HOLD2
 
     @property
     def delays_server_acks(self) -> bool:
@@ -220,6 +233,8 @@ RECOVERY_ARM_DESCRIPTIONS: Final[Mapping[RecoveryArm, str]] = MappingProxyType(
         RecoveryArm.TAIL_GUARD_ACK_HOLD: "tail guard + ack_hold",
         RecoveryArm.TAIL_GUARD_DELACK_SRV: "tail guard + delack_srv",
         RecoveryArm.TAIL_GUARD_ACK_HOLD_TLP_FLOOR_CS: "tail guard + ack_hold + tlp_floor_cs",
+        RecoveryArm.ACK_HOLD2: "ack_hold, withheld only for a fresh ClientHello head (never after an RTO)",
+        RecoveryArm.TAIL_GUARD_ACK_HOLD2: "tail guard + ack_hold2",
     }
 )
 

@@ -106,6 +106,13 @@ def scenarios() -> dict[str, tuple[TcConfig, list[Event]]]:
             [*handshake_prefix(), ("s_egress", ack(head_end, options=(1, 1, 8))),
              ("s_egress", ack(head_end, options=(1, 1, 8))), ("c_egress", segs[1]), ("s_ingress", segs[1]),
              ("s_egress", ack(full))]),
+        "ack_hold2 withholds after a fresh handshake ACK": (
+            TcConfig(ack_hold=True, observe=True, fresh_ms=1000),  # wide: bpftool runs are real time apart
+            [*handshake_prefix()[:3], ("s_ingress", Segment(seq=C_ISN + 1, ack=S_ISN + 1, flags=TCP_ACK)),
+             *handshake_prefix()[3:], ("s_egress", ack(head_end, options=(1, 1, 8))), ("s_egress", ack(full))]),
+        "ack_hold2 passes when no handshake ACK preceded the head": (
+            TcConfig(ack_hold=True, observe=True, fresh_ms=1000),
+            [*handshake_prefix(), ("s_egress", ack(head_end, options=(1, 1, 8))), ("s_egress", ack(full))]),
         "base observes, never drops": (
             TcConfig(observe=True),
             [*handshake_prefix(), ("s_egress", ack(head_end)), ("s_egress", ack(full))]),
