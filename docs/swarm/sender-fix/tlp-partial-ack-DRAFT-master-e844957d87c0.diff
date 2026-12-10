@@ -1,21 +1,23 @@
 UNTESTED DRAFT -- NOT FOR SUBMISSION without the author's review.
 Never compiled, never booted, never run. Written for discussion in docs/swarm/SENDER-FIX-PROPOSAL.md.
-Base: torvalds/linux master e844957d87c06463e4a63eae5a2544b9fec88b31 (2026-12-09). "git apply --check" passes on the 7 touched files at that base; nothing more is verified.
+Base: torvalds/linux master e844957d87c06463e4a63eae5a2544b9fec88b31 (2026-12-09). "git apply --check" passes on the 9 touched files at that base; nothing more is verified.
 Default net.ipv4.tcp_tlp_partial_ack = 0 is intended to be stock behaviour.
 
 diff --git a/Documentation/networking/ip-sysctl.rst b/Documentation/networking/ip-sysctl.rst
 --- a/Documentation/networking/ip-sysctl.rst
 +++ b/Documentation/networking/ip-sysctl.rst
-@@ -459,6 +459,22 @@ tcp_early_retrans - INTEGER
+@@ -459,6 +459,24 @@ tcp_early_retrans - INTEGER
  
  	Default: 3
  
 +tcp_tlp_partial_ack - INTEGER
 +	DRAFT / UNTESTED. Bitmask changing how the TLP probe timeout (PTO)
 +	is re-armed when a cumulative ACK leaves exactly one segment
-+	outstanding. "Prompt" means the ACK covered exactly one full-sized
-+	segment, arrived within a small margin of min_rtt, and the remaining
-+	segment was sent back-to-back with the acknowledged one.
++	outstanding. "Prompt" means a pure ACK (no data) covered exactly one
++	full-sized segment, arrived within a small margin of min_rtt, and the
++	remaining segment was sent back-to-back with the acknowledged one
++	(or in the same TSO/GSO skb). Prompt ACKs are counted in
++	TcpExtTCPTLPPromptAck whatever the setting.
 +
 +		- 0x1 after a prompt ACK, do not add the delayed-ACK allowance
 +		  (tcp_rto_min) to the PTO
@@ -56,7 +58,7 @@ diff --git a/include/net/tcp.h b/include/net/tcp.h
  /* Max RTT sample for tcp_rtt_estimator(). srtt_us holds 8 times the RTT, and
   * mdev_us and rttvar_us up to 4 times its deviation, all in u32, like the sum
   * in __tcp_set_rto(). A larger sample could not raise the RTO, which
-@@ -780,7 +786,8 @@ void tcp_send_loss_probe(struct sock *sk);
+@@ -780,7 +786,8 @@ void __tcp_send_ack(struct sock *sk, u32 rcv_nxt, u16 flags);
  void tcp_send_ack(struct sock *sk);
  void tcp_send_delayed_ack(struct sock *sk);
  void tcp_send_loss_probe(struct sock *sk);
@@ -66,10 +68,32 @@ diff --git a/include/net/tcp.h b/include/net/tcp.h
  void tcp_skb_collapse_tstamp(struct sk_buff *skb,
  			     const struct sk_buff *next_skb);
  
+diff --git a/include/uapi/linux/snmp.h b/include/uapi/linux/snmp.h
+--- a/include/uapi/linux/snmp.h
++++ b/include/uapi/linux/snmp.h
+@@ -306,6 +306,7 @@ enum
+ 	LINUX_MIB_TCPAOKEYNOTFOUND,		/* TCPAOKeyNotFound */
+ 	LINUX_MIB_TCPAOGOOD,			/* TCPAOGood */
+ 	LINUX_MIB_TCPAODROPPEDICMPS,		/* TCPAODroppedIcmps */
++	LINUX_MIB_TCPTLPPROMPTACK,		/* TCPTLPPromptAck (DRAFT) */
+ 	__LINUX_MIB_MAX
+ };
+ 
+diff --git a/net/ipv4/proc.c b/net/ipv4/proc.c
+--- a/net/ipv4/proc.c
++++ b/net/ipv4/proc.c
+@@ -302,6 +302,7 @@ static const struct snmp_mib snmp4_net_list[] = {
+ 	SNMP_MIB_ITEM("TCPAOKeyNotFound", LINUX_MIB_TCPAOKEYNOTFOUND),
+ 	SNMP_MIB_ITEM("TCPAOGood", LINUX_MIB_TCPAOGOOD),
+ 	SNMP_MIB_ITEM("TCPAODroppedIcmps", LINUX_MIB_TCPAODROPPEDICMPS),
++	SNMP_MIB_ITEM("TCPTLPPromptAck", LINUX_MIB_TCPTLPPROMPTACK),
+ };
+ 
+ static void icmpmsg_put_line(struct seq_file *seq, unsigned long *vals,
 diff --git a/net/ipv4/sysctl_net_ipv4.c b/net/ipv4/sysctl_net_ipv4.c
 --- a/net/ipv4/sysctl_net_ipv4.c
 +++ b/net/ipv4/sysctl_net_ipv4.c
-@@ -26,6 +26,7 @@ static int tcp_app_win_max = 31;
+@@ -26,6 +26,7 @@ static int ip_local_port_range_max[] = { 65535, 65535 };
  static int tcp_adv_win_scale_min = -31;
  static int tcp_adv_win_scale_max = 31;
  static int tcp_app_win_max = 31;
@@ -77,11 +101,10 @@ diff --git a/net/ipv4/sysctl_net_ipv4.c b/net/ipv4/sysctl_net_ipv4.c
  static int tcp_tso_rtt_log_max = 31;
  static int tcp_min_snd_mss_min = TCP_MIN_SND_MSS;
  static int tcp_min_snd_mss_max = 65535;
-@@ -1236,6 +1237,15 @@ static const struct ctl_table ipv4_net_table[] = {
- 		.proc_handler	= proc_dou8vec_minmax,
+@@ -1237,6 +1238,15 @@ static const struct ctl_table ipv4_net_table[] = {
  		.extra1		= SYSCTL_ZERO,
  		.extra2		= SYSCTL_FOUR,
-+	},
+ 	},
 +	{
 +		.procname	= "tcp_tlp_partial_ack",
 +		.data		= &init_net.ipv4.sysctl_tcp_tlp_partial_ack,
@@ -90,9 +113,10 @@ diff --git a/net/ipv4/sysctl_net_ipv4.c b/net/ipv4/sysctl_net_ipv4.c
 +		.proc_handler	= proc_dou8vec_minmax,
 +		.extra1		= SYSCTL_ZERO,
 +		.extra2		= &tcp_tlp_partial_ack_max,
- 	},
++	},
  	{
  		.procname	= "tcp_recovery",
+ 		.data		= &init_net.ipv4.sysctl_tcp_recovery,
 diff --git a/net/ipv4/tcp_input.c b/net/ipv4/tcp_input.c
 --- a/net/ipv4/tcp_input.c
 +++ b/net/ipv4/tcp_input.c
@@ -104,7 +128,7 @@ diff --git a/net/ipv4/tcp_input.c b/net/ipv4/tcp_input.c
  
  #define FLAG_ACKED		(FLAG_DATA_ACKED|FLAG_SYN_ACKED)
  #define FLAG_NOT_DUP		(FLAG_DATA|FLAG_WIN_UPDATE|FLAG_ACKED|	\
-@@ -3587,12 +3588,45 @@ void tcp_rearm_rto(struct sock *sk)
+@@ -3587,12 +3588,57 @@ void tcp_rearm_rto(struct sock *sk)
  }
  
  /* Try to schedule a loss probe; if that doesn't work, then schedule an RTO. */
@@ -120,21 +144,33 @@ diff --git a/net/ipv4/tcp_input.c b/net/ipv4/tcp_input.c
 +/* DRAFT, UNTESTED. Evidence that the peer is currently ACKing every segment
 + * (for a Linux peer: it is in quickack mode), so the one segment still
 + * outstanding should not need a delayed-ACK allowance in the PTO:
++ *  - @ack_skb is a pure ACK. An ACK piggybacked on the peer's own data is
++ *    sent at once even by a receiver that is delaying ACKs, so it says
++ *    nothing about how the remaining segment will be ACKed;
 + *  - this ACK newly and cumulatively acknowledged exactly one full-sized,
 + *    never-retransmitted segment, and nothing is SACKed;
 + *  - its RTT sample is within @margin of min_rtt (not a delayed ACK);
 + *  - the single remaining segment @rem was sent within @margin of the
 + *    acknowledged one, i.e. it reached the receiver in the same state.
++ *    With GSO/TSO (default tcp_min_tso_segs = 2) both segments are often
++ *    one skb: tcp_tso_acked() then trimmed the acknowledged segment off
++ *    its head, @rem is that same skb, and the two share one timestamp.
 + * An ACK-every-other-segment receiver whose pair was completed by the
-+ * acknowledged segment would have acknowledged two segments, not one.
++ * acknowledged segment would have acknowledged two segments, not one
++ * (this exclusion only bites for flights of more than two segments).
 + */
-+static bool tcp_ack_is_prompt(const struct sock *sk, const struct sk_buff *rem,
++static bool tcp_ack_is_prompt(const struct sock *sk,
++			      const struct sk_buff *ack_skb,
++			      const struct sk_buff *rem,
 +			      u32 pkts_acked, u32 acked_bytes,
 +			      long seq_rtt_us, u64 last_ackt)
 +{
 +	const struct tcp_sock *tp = tcp_sk(sk);
 +	u32 min_rtt = tcp_min_rtt(tp);
 +	u32 margin;
++
++	if (TCP_SKB_CB(ack_skb)->seq != TCP_SKB_CB(ack_skb)->end_seq)
++		return false;
 +
 +	if (pkts_acked != 1 || acked_bytes < tp->mss_cache ||
 +	    tp->packets_out != 1 || tp->sacked_out || tp->retrans_out ||
@@ -152,20 +188,25 @@ diff --git a/net/ipv4/tcp_input.c b/net/ipv4/tcp_input.c
  /* If we get here, the whole TSO packet has not been acked. */
  static u32 tcp_tso_acked(struct sock *sk, struct sk_buff *skb)
  {
-@@ -3761,6 +3795,12 @@ static int tcp_clean_rtx_queue(struct sock *sk, const 
+@@ -3761,6 +3807,17 @@ static int tcp_clean_rtx_queue(struct sock *sk, const struct sk_buff *ack_skb,
  			 */
  			flag |= FLAG_ACK_MAYBE_DELAYED;
  		}
-+		if (skb && fully_acked && !prior_sacked &&
++		/* skb is the remaining segment: either the next skb or, if
++		 * !fully_acked, the TSO skb whose head was just trimmed.
++		 */
++		if (skb && !prior_sacked &&
 +		    !(flag & FLAG_ACK_MAYBE_DELAYED) &&
-+		    tcp_ack_is_prompt(sk, skb, pkts_acked,
++		    tcp_ack_is_prompt(sk, ack_skb, skb, pkts_acked,
 +				      tp->snd_una - prior_snd_una,
-+				      seq_rtt_us, last_ackt))
++				      seq_rtt_us, last_ackt)) {
 +			flag |= FLAG_ACK_PROMPT;
++			NET_INC_STATS(sock_net(sk), LINUX_MIB_TCPTLPPROMPTACK);
++		}
  	}
  	if (sack->first_sackt) {
  		sack_rtt_us = tcp_stamp_us_delta(tp->tcp_mstamp, sack->first_sackt);
-@@ -4463,7 +4503,7 @@ static int tcp_ack(struct sock *sk, const struct sk_bu
+@@ -4463,7 +4520,7 @@ static int tcp_ack(struct sock *sk, const struct sk_buff *skb, int flag)
  
  	/* If needed, reset TLP/RTO timer when RACK doesn't set. */
  	if (flag & FLAG_SET_XMIT_TIMER)
@@ -207,7 +248,7 @@ diff --git a/net/ipv4/tcp_output.c b/net/ipv4/tcp_output.c
 + * still in quickack mode then and ACKs at once).
 + */
 +static u32 tcp_tlp_max_ack_delay_us(const struct sock *sk, u8 pa_mode)
- {
++{
 +	const struct tcp_sock *tp = tcp_sk(sk);
 +	u32 delay_us = tcp_rto_min_us(sk);
 +
@@ -222,7 +263,7 @@ diff --git a/net/ipv4/tcp_output.c b/net/ipv4/tcp_output.c
 + */
 +bool tcp_schedule_loss_probe(struct sock *sk, bool advancing_rto,
 +			     bool prompt_ack)
-+{
+ {
  	struct inet_connection_sock *icsk = inet_csk(sk);
  	struct tcp_sock *tp = tcp_sk(sk);
  	u32 timeout, timeout_us, rto_delta_us;
@@ -231,7 +272,7 @@ diff --git a/net/ipv4/tcp_output.c b/net/ipv4/tcp_output.c
  
  	/* Don't do any loss probe on a Fast Open connection before 3WHS
  	 * finishes.
-@@ -3189,10 +3211,12 @@ bool tcp_schedule_loss_probe(struct sock *sk, bool adv
+@@ -3189,10 +3211,12 @@ bool tcp_schedule_loss_probe(struct sock *sk, bool advancing_rto)
  	 * for delayed ack when there's one outstanding packet. If no RTT
  	 * sample is available then probe after TCP_TIMEOUT_INIT.
  	 */
@@ -246,11 +287,10 @@ diff --git a/net/ipv4/tcp_output.c b/net/ipv4/tcp_output.c
  		else
  			timeout_us += TCP_TIMEOUT_MIN_US;
  		timeout = usecs_to_jiffies(timeout_us);
-@@ -3206,6 +3230,18 @@ bool tcp_schedule_loss_probe(struct sock *sk, bool adv
- 			tcp_rto_delta_us(sk);  /* How far in future is RTO? */
+@@ -3207,6 +3231,18 @@ bool tcp_schedule_loss_probe(struct sock *sk, bool advancing_rto)
  	if (rto_delta_us > 0)
  		timeout = min_t(u32, timeout, usecs_to_jiffies(rto_delta_us));
-+
+ 
 +	/* DRAFT: a prompt partial ACK may pull a pending, unfired PTO earlier
 +	 * but never push it later, so the PTO stays anchored at the transmit
 +	 * time of the flight (as XNU does, and as RFC 9002 A.8 anchors QUIC's
@@ -262,6 +302,7 @@ diff --git a/net/ipv4/tcp_output.c b/net/ipv4/tcp_output.c
 +	    READ_ONCE(icsk->icsk_pending) == ICSK_TIME_LOSS_PROBE &&
 +	    time_before(tcp_timeout_expires(sk), jiffies + timeout))
 +		return true;
- 
++
  	tcp_reset_xmit_timer(sk, ICSK_TIME_LOSS_PROBE, timeout, true);
  	return true;
+ }

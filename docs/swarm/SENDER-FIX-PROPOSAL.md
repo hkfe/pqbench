@@ -3,7 +3,13 @@
 **Status: proposal for discussion. The patch here is UNTESTED: never compiled, booted or run.
 It is NOT for submission to netdev without the author's review and a measured result.**
 No kernel was built for this document, because the pre-registered overnight sweep was using the VM's
-CPU. The only checks run were `git apply --check` on the seven touched files at each base.
+CPU. The only checks run were `git apply --check` on the nine touched files at each base.
+
+**Revision 2 (after review on PR #17).** Changes from the first draft: the gate now also fires when
+both ClientHello segments are one TSO/GSO skb, which is the default on real Linux and Android clients
+(§3.0 test 1, §5.3); the gate now requires a pure ACK, and the safety argument is corrected (§3.0); a
+`TcpExtTCPTLPPromptAck` MIB counter is part of the draft; the derived timings now use one scale,
+S = RTT, throughout (§2.2); and the attribution to `ed66dfaf236c` is narrowed (§2.4).
 
 This document does not change the project's contribution. ack_hold (a server-side workaround that
 helps unmodified Linux and Android clients today) is still the contribution. This is the "send a
@@ -100,12 +106,21 @@ The probe therefore fires at **R + min(2S + rto_min, RTO)**. In the first flight
 inflated by `rto_min`, because the first sample sets `rttvar_us = max(mdev_us, tcp_rto_min_us(sk))`
 (`tcp_rtt_estimator()` **L1165 / L1130**). So `rto_min` enters twice:
 
-| RTT | Transmit-armed PTO (what ack_hold keeps) | After the partial ACK (stock) |
-|---|---|---|
-| 20 ms | t0 + 2S + 2 ≈ 42 ms | R + min(2S + 200, S + ~200..208) ≈ 20 + 228 ≈ **248 ms** |
-| 100 ms | t0 + 2S + 2 ≈ 202 ms | R + min(400, ~3S) ≈ 100 + 336 ≈ **436 ms** |
+All derived values in this document use **one scale**: S = R = RTT exactly, and the first-flight RTO
+is S + `rto_min` (from the `rttvar_us` floor above), i.e. 220 ms at 20 ms RTT and 300 ms at 100 ms.
 
-These derived values match the measured base (`WAVE3-RESEARCH.md` §3: 248 / 436 meas; pilot 269 / 436).
+| RTT | Transmit-armed PTO (what ack_hold keeps) | After the partial ACK (stock), derived | Same, with measured `tcpi_rto` | Pilot base (measured) |
+|---|---|---|---|---|
+| 20 ms | t0 + 2S + 2 ≈ 42 ms | R + min(2S + 200, RTO) = 20 + min(240, 220) ≈ **240 ms** | 20 + 225 ≈ 245 | 269 |
+| 100 ms | t0 + 2S + 2 ≈ 202 ms | R + min(2S + 200, RTO) = 100 + min(400, 300) ≈ **400 ms** | 100 + 321 ≈ 421 | 436 |
+
+At both RTTs the RTO cap, not 2S + `rto_min`, is what binds. The measured `tcpi_rto` is from
+`PILOT-WAVE2.md` (225-226 ms at 20 ms, 321-322 ms at 100 ms). The pilot sits about 30-36 ms above the
+derived value, the same offset seen for ack_hold (§3.4). An earlier draft wrote 248 / 436 here, using
+"RTO ≈ 3S ≈ 336" from `WAVE3-RESEARCH.md` §1.2. That 336 is **empirical**: it was partly back-solved
+from the 436 ms measurement, so it cannot also be used to show that the model matches the measurement.
+What the model does predict is the **shape**: the probe leaves one R plus one full RTO after the
+ClientHello instead of about 2S after it.
 
 ### 2.3 When it fires
 
@@ -121,14 +136,14 @@ L117). It plays no part in the single-tail-loss case, because nothing after the 
 |---|---|---|
 | `6ba8a3b19e76` "tcp: Tail loss probe (TLP)" (Dukkipati, 2013) | `packets_out == 1: PTO = max(2*RTT, 1.5*RTT + 200ms)`; `PTO = min(PTO, RTO)` | Origin of the single-segment allowance, which is there for the receiver's delayed ACK |
 | `bb4d991a28cc` "tcp: adjust tail loss probe timeout" (Cheng, 2017) | `2*RTT + (inflight == 1 ? 200ms : 2ticks)` | Current form (wave 3 could only see this in a search snippet; it is now verified) |
-| `df92c8394e6e` "tcp: fix xmit timer to only be reset if data ACKed/SACKed" (Cardwell, 2017) | Re-arm once per ACK, and only on forward progress | Why the re-arm happens exactly at the partial ACK |
+| `df92c8394e6e` "tcp: fix xmit timer to only be reset if data ACKed/SACKed" (Cardwell, 2017) | Re-arm once per ACK, and only on forward progress | Why the re-arm happens exactly at the partial ACK. Re-arming on an ACK is older still: TLP as merged in 2013 already re-armed the PTO from now on each ACK |
 | `a2815817ffa6` (Cardwell, 2017) | Compute the RTO cap from the head's transmit time (`tcp_rto_delta_us`) | The transmit-path cap |
-| **`ed66dfaf236c`** "tcp: when scheduling TLP, time of RTO should account for current ACK" (Cardwell, 2017) | Added `advancing_rto`: on an ACK the cap is the full RTO from now | **This is the deliberate upstream decision behind the second channel.** Its commit message: after "t=100ms: receive an ACK for N-1 packets", capping from the original send "means if the ACK for the tail of the flight takes longer than an RTT to arrive (often due to delayed ACKs), then the TLP timer fires too quickly." |
+| **`ed66dfaf236c`** "tcp: when scheduling TLP, time of RTO should account for current ACK" (Cardwell, 2017) | Added `advancing_rto`: on an ACK the cap is the full RTO **counted from now** instead of from the head's send time | It did **not** introduce the re-arm (that predates it, see above). It made the **cap** move with the re-arm, which is what lets the probe reach R + RTO in our case. Its commit message: after "t=100ms: receive an ACK for N-1 packets", capping from the original send "means if the ACK for the tail of the flight takes longer than an RTT to arrive (often due to delayed ACKs), then the TLP timer fires too quickly." |
 | `1c2709cfff1d` (Cardwell, 2023) | `TCP_TIMEOUT_MIN_US` (2 ms) floor in µs, and `tcp_rto_min_us(sk)` in the TLP formula | Per-socket/route `rto_min` now flows into the PTO (which is why `tlp_floor` works) |
 | `fca59a2dd0b8` "tcp: reduce calls to tcp_schedule_loss_probe()" (Dumazet, 2026-02) | Moved the `packets_out` test into `tcp_set_xmit_timer()` | Cosmetic for this purpose; the only v7.0 → master difference |
 
-Any fix has to respect `ed66dfaf236c`. The scenario it protects is ours with one difference: there,
-the **tail's ACK is delayed by the receiver**. Here the tail is **lost**. The sender cannot tell these
+Any fix has to respect the case `ed66dfaf236c` describes. The scenario it protects is ours with one
+difference: there, the **tail's ACK is delayed by the receiver**. Here the tail is **lost**. The sender cannot tell these
 apart at the moment of the partial ACK. Every candidate below is a way to find evidence that the tail's
 ACK will **not** be delayed.
 
@@ -163,26 +178,65 @@ differ between the client and server namespaces. An upstream submission would pr
 Computed in `tcp_clean_rtx_queue()`, next to the existing `FLAG_ACK_MAYBE_DELAYED` heuristic
 (L3754-3763). It is set only if **all** of the following hold:
 
+0. The ACK is a **pure ACK**: the segment carrying it has no payload (`seq == end_seq` on the
+   incoming skb; the same test `tcp_ack()` uses for `FLAG_DATA`, but `tcp_clean_rtx_queue()` cannot
+   see the caller's flags, so it reads the incoming skb directly).
 1. The ACK newly and cumulatively acknowledged **exactly one full-sized** (≥ `mss_cache`),
-   never-retransmitted segment (`pkts_acked == 1`, `fully_acked`, Karn-clean), and it is not
-   `FLAG_ACK_MAYBE_DELAYED`.
+   never-retransmitted segment (`pkts_acked == 1`, Karn-clean), and it is not
+   `FLAG_ACK_MAYBE_DELAYED`. The acknowledged segment may be a whole skb, or the head of a TSO/GSO
+   skb that `tcp_tso_acked()` trimmed (`fully_acked == false`). The second case is the **default on
+   real clients**: with the stock `net.ipv4.tcp_min_tso_segs = 2`, a 1,749 B ClientHello written in
+   one `sendmsg()` is a single skb with `pcount == 2` (DESIGN §13.31). The first draft required
+   `fully_acked`, which made A and B no-ops on every stock Linux and Android client. pqbench forces
+   one segment per skb, so its testbed would not have shown this.
 2. Nothing is SACKed, either before or after (`!prior_sacked`, `sacked_out == 0`), and `retrans_out == 0`.
 3. Exactly one segment is still outstanding (`packets_out == 1`).
 4. The ACK's RTT sample is within `margin` of `min_rtt`, where
    `margin = clamp(min_rtt/8, 2 ms, TCP_ATO_MIN/2 = 20 ms)`. So the ACK was not held by a delayed-ACK
    timer. Linux's first delayed-ACK timeout is `TCP_ATO_MIN` = 40 ms, which is above the margin.
 5. The remaining segment was transmitted within `margin` of the acknowledged one, i.e. back-to-back.
-   It therefore reached the receiver in essentially the same ACK state.
+   It therefore reached the receiver in essentially the same ACK state. In the TSO case the remaining
+   segment is the trimmed skb itself, so the two transmit times are identical and this test holds
+   trivially.
 
 Why this addresses the allowance's reason. A receiver that delays ACKs (RFC 1122 §4.2.3.2, RFC 5681
 §4.2, RFC 9293 §3.8.6.3) must ACK at least every second full-sized segment, and may hold a lone
-segment's ACK up to 500 ms. Such a receiver does not ACK a **single** full-sized segment within
-`min_rtt + margin` unless it is currently not delaying ACKs: Linux quickack mode, `TCP_QUICKACK`, or
-an ACK-every-segment policy. Consider the case `ed66dfaf236c` was written for, an ACK-every-other
-receiver whose pair was completed by the ACKed segment. There the ACK covers **two** segments (the
-previous one and this one), so test 1 fails and the stock allowance applies. In Linux pingpong
-(delayed-ACK) mode, one full segment does not meet the "more than one full frame" rule in
-`__tcp_ack_snd_check()`. That segment's ACK is therefore delayed, and test 4 fails.
+segment's ACK up to 500 ms. A prompt **pure** ACK of a **single** full-sized segment is evidence that
+the receiver is not delaying ACKs right now (Linux quickack mode, `TCP_QUICKACK`, or an
+ACK-every-segment policy). It is evidence, not proof:
+
+- **Piggybacked ACKs are excluded by test 0.** A delaying receiver that has data of its own to send
+  sends the ACK at once on that data. This is common mid-connection (HTTP/2, pipelined
+  request/response). Without test 0 the gate would pass, the tail's ACK could still be delayed
+  (40 ms or more on Linux, 100-200 ms on XNU and Windows), and A or B would send a spurious probe.
+  The first draft lacked this test and wrongly claimed such a receiver never ACKs promptly. For the
+  TLS handshake test 0 costs nothing: the server sends no data until it has the whole ClientHello,
+  so its ACK of segment 1 is always pure.
+- **Residual cases that test 0 does not exclude.** A delaying receiver can still send a prompt pure
+  ACK for other reasons: a window-update ACK after the application reads (Linux `tcp_cleanup_rbuf()`),
+  a quickack budget that runs out between segments 1 and 2 (§3.1), or non-Linux policies that were
+  not read for this document. In these cases A or B sends one spurious probe. The cost is bytes, not
+  latency (§3.1).
+- **A stricter variant was considered and not taken:** limiting the gate to the first flight
+  (`tp->bytes_acked` below one initial window, as C does). On the first flight a Linux receiver is
+  certainly in quickack mode. This would remove most mid-connection risk but also most
+  mid-connection benefit. It is a one-line change if a reviewer prefers it.
+- **The ACK-every-other receiver.** In the case `ed66dfaf236c` was written for, an ACK-every-other
+  receiver whose pair was completed by the ACKed segment, the ACK covers **two** segments, so test 1
+  fails and the stock allowance applies. This only works for flights of **more than two** segments.
+  For our N = 2 flight, "N−1 ACKed" means `pkts_acked == 1`, exactly what test 1 accepts, so for
+  N = 2 the protection rests on test 4: a receiver that delayed segment 1's ACK fails the margin.
+- In Linux pingpong (delayed-ACK) mode, one full segment does not meet the "more than one full frame"
+  rule in `__tcp_ack_snd_check()`. That segment's ACK is therefore delayed, and test 4 fails.
+
+The gate's hit rate is counted in a new MIB counter, `TcpExtTCPTLPPromptAck`. It counts at every
+sysctl setting, including 0, so a stock-mode run measures how often A and B **would** have fired.
+
+**On jittery paths the gate will often fail.** The margin is clamp(min_rtt/8, 2 ms, 20 ms): about
+2.5 ms at 20 ms RTT. On Wi-Fi and cellular paths (the Android target) RTT jitter is often larger
+than that, so test 4 often fails and A and B silently fall back to stock behaviour. The derived
+numbers in §3.1-§3.4 assume a jitter-free path such as the testbed. Real-path benefit is lower, by
+an amount that has to be measured.
 
 When the test fails, behaviour is exactly stock.
 
@@ -193,7 +247,7 @@ set, add `TCP_TIMEOUT_MIN_US` instead of `tcp_rto_min_us(sk)` even though `packe
 Keep everything else, including the re-arm from now and the RTO cap from now (`ed66dfaf236c`).
 
 **Effect (derived).** The probe fires at R + min(2S + 2, RTO): **≈ 62 ms at 20 ms RTT and ≈ 302 ms at
-100 ms**, against 248 / 436 stock. This is the same mechanism as `tlp_floor` (F, both peers'
+100 ms**, against a derived 240 / 400 stock (§2.2). This is the same mechanism as `tlp_floor` (F, both peers'
 `rto_min` = 8 ms; derived R + 2S + 8, pilot 104 / 339 measured). It is predicted to be about 6 ms
 better on the derived scale, and it does not lower `rto_min` for the RTO or for any other segment. It does **not** remove
 the re-arm channel, so at 100 ms it should still be about one RTT behind ack_hold (pilot 223).
@@ -228,16 +282,20 @@ and the re-arm.
 
 **Safety.**
 - This partly reverts `ed66dfaf236c` for the gated case. Its concern was that, in a flight of N, the
-  ACK for N−1 was followed by a **delayed** ACK for the tail. The gate (§3.0) excludes the
-  ACK-every-other pattern that commit describes: N−1 segments ACKed at once means `pkts_acked > 1`
-  for N > 2. Its cap problem (a small RTT variance making the RTO-from-send cap fire early) does not
+  ACK for N−1 was followed by a **delayed** ACK for the tail. For N > 2 the gate (§3.0) excludes the
+  ACK-every-other pattern that commit describes, because N−1 segments ACKed at once means
+  `pkts_acked > 1`. For N = 2, our case, it does not: N−1 = 1 is exactly what test 1 accepts, and
+  safety rests on tests 0 and 4 alone. Its cap problem (a small RTT variance making the RTO-from-send cap fire early) does not
   arise either, because B never shortens a timer below what was armed at transmit with
   `packets_out ≥ 2`.
 - It deviates from an RFC 8985 §7.2 **SHOULD** ("restart ... upon receiving an ACK that cumulatively
   acknowledges new data"). Justification for a reviewer: the restart exists so the PTO reflects the
   latest RTT and the right segment, and RFC 9002 gets the same property by recomputing from the last
-  send time. Keeping the earlier deadline is equivalent to recomputing from send time with an
-  unchanged SRTT. Upstreaming this would need an explicit argument, since it is a SHOULD.
+  send time. Keeping the earlier deadline is **not** the same as recomputing from send time: the
+  partial ACK's RTT sample does change SRTT, and B ignores that change. What makes ignoring it safe
+  is test 4. A sample inflated by serialization delay on a slow uplink (the ACK arriving well after
+  min_rtt) fails test 4, so B never keeps a deadline that the new sample says is too early.
+  Upstreaming this would need an explicit argument, since it is a SHOULD.
 - RTO: while the PTO is pending, Linux keeps no separate RTO timer. If the kept PTO fires and the
   probe is sent, `tcp_send_loss_probe()` re-arms the RTO from now (L3290-3294). If the probe cannot
   be sent, `tcp_rearm_rto()` falls back to head-transmit + RTO (`tcp_rto_delta_us`). So in that one
@@ -253,9 +311,9 @@ ACKed (`tp->bytes_acked`), use `min(tcp_rto_min, TCP_ATO_MIN)` (40 ms) as TLP.ma
 of `tcp_rto_min`. This needs no ACK evidence, so it also covers the **classical single-segment
 ClientHello**, where no partial ACK ever happens and `packets_out == 1` from the start.
 
-**Effect (derived).** For the hybrid tail: R + min(2S + 40, RTO) ≈ **100 / 340 ms**, against 248 / 436.
-For the classical one-segment hello: min(2S + 40, RTO) ≈ **80 / 240 ms**, against 228 / 336 stock
-(`WAVE3-RESEARCH.md` §3.4 coverage). ack_hold cannot help the classical case at all, which is why the
+**Effect (derived).** For the hybrid tail: R + min(2S + 40, RTO) ≈ **100 / 340 ms**, against a derived
+240 / 400. For the classical one-segment hello: min(2S + 40, RTO) ≈ **80 / 240 ms**, against a derived
+min(2S + 200, RTO) = 220 / 300 stock (pilot 230 / 329). ack_hold cannot help the classical case at all, which is why the
 pre-registration pairs it with F in AF.
 
 **Safety.** This is the weakest of the three, because it bets on the peer's policy without evidence:
@@ -274,17 +332,18 @@ pre-registration pairs it with F in AF.
 
 | | Changes | Gate | Hybrid tail lost (20 / 100 ms) | Classical hello lost | Main risk |
 |---|---|---|---|---|---|
-| Stock | none | n/a | derived 248 / 436; pilot 269 / 436 | derived 228 / 336; pilot 230 / 329 | n/a |
-| ack_hold (server, the contribution) | server drops one ACK | intra-record ACK | derived 42 / 202; pilot 66 / 223 | no effect (pilot 232 / -) | WAVE3 O6 |
+| Stock | none | n/a | derived 240 / 400; pilot 269 / 436 | derived 220 / 300; pilot 230 / 329 | n/a |
+| ack_hold (server, the contribution) | server drops one ACK | intra-record ACK | derived 42 / 202; pilot 66 / 223 | no effect (pilot 232 / 328) | WAVE3 O6 |
 | F tlp_floor (config) | `rto_min` 8 ms on the socket/route | none | derived 68 / 308; pilot 101-104 / 339 | derived 48 / 208; pilot 59 / 233 | lowers the RTO floor too |
-| **A** | no `rto_min` term after a prompt partial ACK | §3.0 | ≈ 62 / 302 (derived) | no effect | spurious probe if the peer starts delaying in between |
+| **A** | no `rto_min` term after a prompt partial ACK | §3.0 | ≈ 62 / 302 (derived) | no effect | spurious probe if a delaying peer still ACKs promptly (§3.0 residual cases); gate often fails on jittery paths |
 | **B** | do not postpone a pending PTO | §3.0 | ≈ 42 / 202 (derived) ≈ ack_hold | no effect | partly reverts `ed66dfaf236c`; deviates from a SHOULD |
 | **C** | allowance ≤ 40 ms in the first window | none | ≈ 100 / 340 (derived) | ≈ 80 / 240 (derived) | non-Linux peers with 100-200 ms delayed ACK |
 | A+B+C (0x7) | all | | ≈ 42 / 202 | ≈ 80 / 240 | union |
 
 Derived numbers are probe departure times on the same scale as WAVE3 §3. "Pilot" means the measured
-median excess in `PILOT-WAVE2.md` (24 trials per cell). The pilot sits 0-35 ms above the derived
-values: for example, ack_hold measured 66 / 223 against a derived 42 / 202. So compare candidates
+median excess in `PILOT-WAVE2.md` (24 trials per cell). The pilot sits about 10-36 ms above the
+derived values: for example, ack_hold measured 66 / 223 against a derived 42 / 202, and stock 269 / 436
+against 240 / 400. So compare candidates
 by their **derived differences**, not by the absolute numbers. **Recommendation for a first upstream conversation: A, possibly with B behind the same
 gate.** A is the smallest change, stays within a MAY, and its gate is a strengthened form of a
 heuristic Linux already has (`FLAG_ACK_MAYBE_DELAYED`). B is the one that matches ack_hold.
@@ -298,7 +357,8 @@ The full patch is in `docs/swarm/sender-fix/`:
 - `tlp-partial-ack-DRAFT-master-e844957d87c0.diff`, against master `e844957d87c0`
 - `tlp-partial-ack-DRAFT-v7.0.diff`, against tag `v7.0`, the base nearest the VM kernel
 
-Both pass `git apply --check` on the seven touched files at their base. Nothing else is verified: they
+Both pass `git apply --check` on the nine touched files at their base (revision 2 adds
+`include/uapi/linux/snmp.h` and `net/ipv4/proc.c` for the MIB counter). Nothing else is verified: they
 have **never been compiled**, `checkpatch.pl` has not been run, and the
 `Documentation/networking/net_cachelines/` docs were not updated (the new field is deliberately outside
 the cacheline groups). The core of the change (master base; the sysctl table, netns field, default and
@@ -325,7 +385,7 @@ Documentation hunks are in the files):
 @@ -105,6 +105,7 @@ int sysctl_tcp_max_orphans __read_mostly = NR_FILE;
  #define FLAG_TS_PROGRESS	0x40000 /* Positive timestamp delta */
 +#define FLAG_ACK_PROMPT		0x80000 /* Prompt 1-seg ACK, 1 back-to-back seg left (DRAFT) */
-@@ -3587,12 +3588,45 @@ void tcp_rearm_rto(struct sock *sk)
+@@ -3587,12 +3588,57 @@ void tcp_rearm_rto(struct sock *sk)
  /* Try to schedule a loss probe; if that doesn't work, then schedule an RTO. */
 -static void tcp_set_xmit_timer(struct sock *sk)
 +static void tcp_set_xmit_timer(struct sock *sk, int flag)
@@ -339,21 +399,33 @@ Documentation hunks are in the files):
 +/* DRAFT, UNTESTED. Evidence that the peer is currently ACKing every segment
 + * (for a Linux peer: it is in quickack mode), so the one segment still
 + * outstanding should not need a delayed-ACK allowance in the PTO:
++ *  - @ack_skb is a pure ACK. An ACK piggybacked on the peer's own data is
++ *    sent at once even by a receiver that is delaying ACKs, so it says
++ *    nothing about how the remaining segment will be ACKed;
 + *  - this ACK newly and cumulatively acknowledged exactly one full-sized,
 + *    never-retransmitted segment, and nothing is SACKed;
 + *  - its RTT sample is within @margin of min_rtt (not a delayed ACK);
 + *  - the single remaining segment @rem was sent within @margin of the
 + *    acknowledged one, i.e. it reached the receiver in the same state.
++ *    With GSO/TSO (default tcp_min_tso_segs = 2) both segments are often
++ *    one skb: tcp_tso_acked() then trimmed the acknowledged segment off
++ *    its head, @rem is that same skb, and the two share one timestamp.
 + * An ACK-every-other-segment receiver whose pair was completed by the
-+ * acknowledged segment would have acknowledged two segments, not one.
++ * acknowledged segment would have acknowledged two segments, not one
++ * (this exclusion only bites for flights of more than two segments).
 + */
-+static bool tcp_ack_is_prompt(const struct sock *sk, const struct sk_buff *rem,
++static bool tcp_ack_is_prompt(const struct sock *sk,
++			      const struct sk_buff *ack_skb,
++			      const struct sk_buff *rem,
 +			      u32 pkts_acked, u32 acked_bytes,
 +			      long seq_rtt_us, u64 last_ackt)
 +{
 +	const struct tcp_sock *tp = tcp_sk(sk);
 +	u32 min_rtt = tcp_min_rtt(tp);
 +	u32 margin;
++
++	if (TCP_SKB_CB(ack_skb)->seq != TCP_SKB_CB(ack_skb)->end_seq)
++		return false;
 +
 +	if (pkts_acked != 1 || acked_bytes < tp->mss_cache ||
 +	    tp->packets_out != 1 || tp->sacked_out || tp->retrans_out ||
@@ -368,17 +440,22 @@ Documentation hunks are in the files):
 +	return (s64)(tcp_skb_timestamp_us(rem) - last_ackt) <= (s64)margin;
 +}
 +
-@@ -3761,6 +3795,12 @@ static int tcp_clean_rtx_queue(struct sock *sk, const
+@@ -3761,6 +3807,17 @@ static int tcp_clean_rtx_queue(struct sock *sk, const
  			flag |= FLAG_ACK_MAYBE_DELAYED;
  		}
-+		if (skb && fully_acked && !prior_sacked &&
++		/* skb is the remaining segment: either the next skb or, if
++		 * !fully_acked, the TSO skb whose head was just trimmed.
++		 */
++		if (skb && !prior_sacked &&
 +		    !(flag & FLAG_ACK_MAYBE_DELAYED) &&
-+		    tcp_ack_is_prompt(sk, skb, pkts_acked,
++		    tcp_ack_is_prompt(sk, ack_skb, skb, pkts_acked,
 +				      tp->snd_una - prior_snd_una,
-+				      seq_rtt_us, last_ackt))
++				      seq_rtt_us, last_ackt)) {
 +			flag |= FLAG_ACK_PROMPT;
++			NET_INC_STATS(sock_net(sk), LINUX_MIB_TCPTLPPROMPTACK);
++		}
  	}
-@@ -4463,7 +4503,7 @@ static int tcp_ack(struct sock *sk, const struct sk_bu
+@@ -4463,7 +4520,7 @@ static int tcp_ack(struct sock *sk, const struct sk_bu
  	if (flag & FLAG_SET_XMIT_TIMER)
 -		tcp_set_xmit_timer(sk);
 +		tcp_set_xmit_timer(sk, flag);
@@ -448,10 +525,18 @@ Open questions a reviewer should check before anyone compiles this:
 - `min_rtt` is read **before** `tcp_ack_update_rtt()` folds in this ACK's sample, so on a first flight
   it is the handshake sample. That is intended, but the margin then also absorbs any difference in
   server processing between the SYN-ACK and the data ACK.
+- TSO case: after `tcp_tso_acked()` the trimmed skb keeps its original `skb_mstamp_ns`, so
+  `seq_rtt_us` is measured from the skb's send time. The GSO split happens microseconds later, well
+  inside the margin. Check that no path re-stamps a partially acknowledged skb.
+- The pure-ACK test reads `seq`/`end_seq` of the incoming skb. `end_seq` includes SYN and FIN, so an
+  ACK carrying a FIN also fails the test. That is conservative and intended.
+- `TcpExtTCPTLPPromptAck` is appended at the end of the UAPI MIB enum. An upstream version would
+  more likely drop it or make it a tracepoint; it is here so the gate's hit rate can be measured.
 - `jiffies + timeout` in B ignores the pacing offset that `tcp_reset_xmit_timer(..., true)` adds. That
   errs toward keeping the earlier deadline.
 - Packetdrill tests are needed for each bit (prompt ACK, delayed ACK, two-segment ACK, SACKed tail,
-  `TCP_QUICKACK=0` receiver) before any netdev posting.
+  `TCP_QUICKACK=0` receiver, ACK piggybacked on data, and a 2-segment TSO skb partially ACKed)
+  before any netdev posting.
 
 ---
 
@@ -493,17 +578,20 @@ GE-burst natural-loss block from N.
 | Check | Cell | Prediction (derived) |
 |---|---|---|
 | Kernel inertness | patched kernel, mode 0, vs stock kernel, all clean cells and forced `ch_seg2` | equivalent (TOST ±5 ms on median handshake); identical `ch_recovery_mode` |
-| A works | hybrid `ch_seg2`, mode 1 | ≈ R + 2S + 2: ≈ 62 / 302 vs 248 / 436 |
+| A works | hybrid `ch_seg2`, mode 1 | ≈ R + 2S + 2: ≈ 62 / 302 vs derived 240 / 400 (pilot base 269 / 436) |
+| A and B work with **stock client segmentation** | hybrid `ch_seg2`, modes 1 and 2, client namespace at kernel defaults (`tcp_min_tso_segs = 2`, default `gso_max_segs`) so the ClientHello is one 2-segment skb. The drop of segment 2 must happen **after the GSO split**, e.g. on the server side's ingress, because netem on the client egress enqueues before `validate_xmit_skb()` and would drop both segments (DESIGN §13.31) | same as the one-segment-per-skb cells; `TcpExtTCPTLPPromptAck` > 0. This is the cell that shows the result carries over to real clients; without it a pass in the testbed means nothing for them |
 | A is gated | hybrid `ch_seg2`, mode 1, **delack_srv** server (server's first ACK delayed; valid only once the accept() race in WAVE3 §3.1 fact 4 is closed) | `FLAG_ACK_PROMPT` not set; equals stock |
 | B works | hybrid `ch_seg2`, mode 2 or 3 | ≈ 2S + 2 ≈ ack_hold (pilot 66 / 223); TOST against the ack_hold arm on a stock-mode client |
-| C covers classical | classical `ch_seg1`, mode 4 | ≈ 80 / 240 vs derived 228 / 336 (pilot base 230 / 329) |
-| Spurious probes (safety) | clean cells, 1 Mbit/s uplink, ±5 ms jitter (WAVE3 O6 cells) | spurious-TLP count (DSACK seen in pcap) per arm, reported with a binomial CI; bytes, not latency |
+| C covers classical | classical `ch_seg1`, mode 4 | ≈ 80 / 240 vs derived 220 / 300 (pilot base 230 / 329) |
+| Spurious probes, gate passes then the receiver delays (safety) | client modes 1 and 2, no jitter, a server that delays the ACK of the **tail** after promptly ACKing segment 1 (e.g. a test server put into pingpong mode, or with `TCP_QUICKACK` cleared, between the two segments; and a variant whose ACK of segment 1 is piggybacked on data, which test 0 must reject) | with a pure prompt ACK: spurious-TLP count > 0, which confirms the residual risk is real and measures it; with a piggybacked ACK: `TcpExtTCPTLPPromptAck` unchanged, spurious count = stock |
+| Spurious probes on jittery paths (safety and coverage) | clean cells, 1 Mbit/s uplink, ±5 ms jitter (WAVE3 O6 cells) | spurious-TLP count (DSACK seen in pcap) per arm with a binomial CI, **and** the gate's hit rate from `TcpExtTCPTLPPromptAck`. With a 2.5-3 ms margin the gate is expected to fail on most trials here, so a low spurious count only means something together with the hit rate |
 | Non-Linux receiver (risk for C) | not possible in the VM; note it as a limitation, or use a macOS host server in a later study | unverified |
 
 Kernel instrumentation for these runs, at no CPU cost during the measurement window: read the client
-netns `nstat` counters `TcpExtTCPLossProbes`, `TcpExtTCPLossProbeRecovery` and `TcpExtTCPDSACKRecv`
-before and after each block. A temporary `LINUX_MIB` counter for `FLAG_ACK_PROMPT` hits would let the
-gate's hit rate be measured directly. It is not in the draft.
+netns `nstat` counters `TcpExtTCPLossProbes`, `TcpExtTCPLossProbeRecovery`, `TcpExtTCPDSACKRecv` and
+**`TcpExtTCPTLPPromptAck`** before and after each block. The last one is in the draft and is
+**mandatory** for every block: without the gate's hit rate, neither a benefit nor a low spurious count
+can be interpreted.
 
 ### 5.4 Reading the result
 
@@ -517,9 +605,9 @@ match ack_hold, some part of the two-channel model is wrong, and that matters mo
 ## 6. What this means for the write-up
 
 - Say plainly: "The root cause is a Linux sender behaviour that follows RFC 8985 (a SHOULD-restart on
-  the partial ACK plus a MAY-inflate for one segment) and that was chosen deliberately in 2017
-  (`ed66dfaf236c`) to protect delayed tail ACKs. A sender-side change could remove it. We sketch one,
-  untested."
+  the partial ACK plus a MAY-inflate for one segment). Linux has re-armed the probe timer on ACKs since
+  TLP was merged in 2013, and in 2017 (`ed66dfaf236c`) made its RTO cap count from the ACK too, to
+  protect delayed tail ACKs. A sender-side change could remove the delay. We sketch one, untested."
 - Do not claim the patch works, has been reviewed, or is the contribution.
 - ack_hold's argument stands: it helps unmodified clients now, and kernel changes reach Android
   devices slowly.
@@ -564,4 +652,8 @@ before anyone posts.
   API: `6ba8a3b19e76`, `bb4d991a28cc`, `df92c8394e6e`, `a2815817ffa6`, `ed66dfaf236c`, `1c2709cfff1d`,
   `54a378f43425`, `fca59a2dd0b8`.
 - RFC text was read from rfc-editor.org: RFC 8985 §7.2 and RFC 9002 §6.2.1 / Appendix A.8.
+- Revision 2: `include/uapi/linux/snmp.h` and `net/ipv4/proc.c` were read raw at both bases for the
+  MIB hunks, and `tcp_tso_acked()` / the `fully_acked` handling in `tcp_clean_rtx_queue()` were
+  re-read at master (L3597-3615, L3666-3727). The regenerated diffs were checked to reproduce the
+  edited trees exactly from the pristine files (`git apply`, then `diff -r`).
 - No VM command was run for this document, and no database was opened.
