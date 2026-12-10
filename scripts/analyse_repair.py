@@ -23,6 +23,11 @@ import analyse_overnight as ao  # noqa: E402
 ARMS = ("base", "ack_hold", "ack_hold2", "rto_low")
 
 
+def code(arm: str) -> str:
+    """The analysis script's row label of ``arm`` (``B``, ``A``, ``R``; arms it does not know keep their name)."""
+    return ao.CODE.get(arm, arm)
+
+
 def q(xs: list[float], p: float) -> float | None:
     if not xs:
         return None
@@ -63,9 +68,10 @@ def main() -> int:
     ap.add_argument("--forced", required=True)
     ap.add_argument("--N", required=True)
     ap.add_argument("--pcaps", action="store_true")
+    ap.add_argument("--partial", action="store_true", help="include the N file's incomplete wave (interim only)")
     a = ap.parse_args()
     F = ao.load_file("forced", a.forced)
-    N = ao.load_file("N", a.N, include_partial=False)
+    N = ao.load_file("N", a.N, include_partial=a.partial)
     base = ao.baselines(F)
     ao.attach_excess(F, base)
     ao.attach_excess(N, base)
@@ -76,21 +82,26 @@ def main() -> int:
     print("| RTT | arm | n | median | p90 | withheld |\n|---|---|---|---|---|---|")
     for rtt in (20, 100):
         for arm in ARMS:
-            rs = [r for r in F.analysed if r.arm == arm and r.rtt == rtt and r.drop == "ch_seg2" and r.excess is not None]
+            rs = [r for r in F.analysed if r.arm == code(arm) and r.rtt == rtt and r.drop == "ch_seg2" and r.excess is not None]
             xs = [r.excess for r in rs]
             print(f"| {rtt} | {arm} | {len(xs)} | {f(st.median(xs) if xs else None)} | {f(q(xs, .9))} | "
                   f"{sum(1 for r in rs if (r.t.server_acks_withheld or 0) > 0)} |")
     print("\n0 % baselines (median handshake ms): "
           + ", ".join(f"{k[2]}@{k[0]}={v:.1f}" for k, v in sorted(base.items())))
+    if a.partial:
+        print("\n(--partial: the N file's incomplete current wave is INCLUDED; interim look only)")
 
     def rows(arm: str, cond=None) -> list:
-        return [r for r in N.analysed if r.arm == arm and r.excess is not None and (cond is None or cond(r) is True)]
+        return [r for r in N.analysed if r.arm == code(arm) and r.excess is not None and (cond is None or cond(r) is True)]
 
     print("\n## Natural GE burst-2 5 %, RTT 100: all trials (excess ms)\n")
     print("| arm | n | median | p90 | p99 | mean | trials withheld | client DSACK > 0 |\n|---|---|---|---|---|---|---|---|")
     for arm in ARMS:
         rs = rows(arm)
         xs = [r.excess for r in rs]
+        if not xs:
+            print(f"| {arm} | 0 | - | - | - | - | - | - |")
+            continue
         print(f"| {arm} | {len(xs)} | {f(st.median(xs))} | {f(q(xs, .9))} | {f(q(xs, .99))} | {st.fmean(xs):.1f} | "
               f"{sum(1 for r in rs if (r.t.server_acks_withheld or 0) > 0)} | "
               f"{sum(1 for r in rs if (r.t.client_tcpi_dsack_dups or 0) > 0)} |")

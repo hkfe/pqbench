@@ -114,4 +114,63 @@ two new gate scenarios, and the Python model has 6 new unit tests.
 
 ## 5. Quick validation (EXPLORATORY, post hoc, small n)
 
-VALIDATION_PLACEHOLDER
+**EXPLORATORY, POST HOC.** This repair was designed after seeing the overnight data, and the check below is not confirmatory. Hypotheses were written into the yaml headers (sweep-repair-*.yaml, commit 72c6780) before it ran. Caveat versus the overnight protocol: lima-guestagent was not stopped. The natural-loss run completed all 40 waves (7,939 analysed trials, about 1,985 per arm), and only complete waves are included. Output of `scripts/analyse_repair.py --forced … --N … --pcaps`:
+
+forced file: complete waves [0, 1]; N file: complete waves [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39] of 40; analysed 7939 (partial-wave trials excluded: 0)
+
+### Forced hybrid ch_seg2 (median excess ms, n; withheld = trials with server_acks_withheld = 1)
+
+| RTT | arm | n | median | p90 | withheld |
+|---|---|---|---|---|---|
+| 20 | base | 20 | 247 | 250 | 0 |
+| 20 | ack_hold | 20 | 44 | 44 | 20 |
+| 20 | ack_hold2 | 20 | 44 | 44 | 20 |
+| 20 | rto_low | 20 | 70 | 71 | 0 |
+| 100 | base | 20 | 408 | 410 | 0 |
+| 100 | ack_hold | 20 | 209 | 213 | 20 |
+| 100 | ack_hold2 | 20 | 210 | 212 | 20 |
+| 100 | rto_low | 20 | 314 | 320 | 0 |
+
+0 % baselines (median handshake ms): A@20=21.3, B@20=21.4, R@20=21.3, ack_hold2@20=21.3, A@100=102.0, B@100=102.0, R@100=102.0, ack_hold2@100=101.9
+
+### Natural GE burst-2 5 %, RTT 100: all trials (excess ms)
+
+| arm | n | median | p90 | p99 | mean | trials withheld | client DSACK > 0 |
+|---|---|---|---|---|---|---|---|
+| base | 1985 | 0 | 405 | 2455 | 139.6 | 0 | 31 |
+| ack_hold | 1984 | 0 | 311 | 2463 | 143.8 | 1924 | 81 |
+| ack_hold2 | 1985 | 0 | 229 | 1347 | 107.8 | 1878 | 53 |
+| rto_low | 1985 | 0 | 231 | 2141 | 93.8 | 0 | 28 |
+
+### Co-loss trials (analysis-script definition), split at 2*RTT+150 = 350 ms
+
+| arm | n | fast n | fast median | slow n | slow median | slow & withheld | slow & DSACK |
+|---|---|---|---|---|---|---|---|
+| base | 54 | 9 | 307 | 45 | 619 | 0 | 3 |
+| ack_hold | 55 | 7 | 312 | 48 | 1254 | 30 | 29 |
+| ack_hold2 | 56 | 17 | 311 | 39 | 617 | 5 | 2 |
+| rto_low | 51 | 17 | 310 | 34 | 613 | 0 | 3 |
+
+### Tail-only trials (pre-registered P3 conditional)
+
+| arm | n | median | p90 |
+|---|---|---|---|
+| base | 52 | 414 | 2576 |
+| ack_hold | 18 | 210 | 212 |
+| ack_hold2 | 27 | 210 | 212 |
+| rto_low | 42 | 617 | 2481 |
+
+### Withholding trials: ClientHello head vs handshake ACK (pcap)
+
+| arm | withheld trials | head > 50 ms after the ACK (re-sent) | no handshake ACK seen |
+|---|---|---|---|
+| ack_hold | 1924 | 15 | 42 |
+| ack_hold2 | 1878 | 0 | 0 |
+
+**Reading.**
+- **Single-loss win kept:** ack_hold2 recovers a lost ClientHello tail exactly as fast as ack_hold, with forced drops (44 / 210 ms) and under natural loss (tail-only median 210 ms vs base 414).
+- **Regression removed:** the slow double-loss cluster median is 617 ms, the same as base (619) and rto_low (613); ack_hold's is 1,254 ms. The pcap check finds ack_hold2 never withheld after a re-sent head (0 of 1,878 withholding trials), against 15 for ack_hold.
+- **Better than base on the population mean:** mean excess 107.8 ms vs base 139.6, with p99 1,347 vs 2,455 ms. This is a single cell (GE 5 %, RTT 100) and no significance test was pre-registered, so treat it as a promising estimate, not a result.
+- **rto_low still has the lowest mean** (93.8 ms). ack_hold2 wins on the event it targets (210 vs 617 ms tail-only), and rto_low wins elsewhere. Combining ack_hold2 with tlp_floor_cs or rto_low is the obvious next pre-registered test.
+- **Open item:** 5 slow ack_hold2 trials still withheld an ACK. Their pcaps have not been individually examined.
+
