@@ -1,6 +1,6 @@
 # Overnight sweep, part M (forced drops): results
 
-Status: **final for part M**. Clean and N (natural loss) are still running; P3, P4, S5–S7, S9 and the safety cells Q1–Q2 await them.
+Status: **final for parts M and clean**. N (natural loss) runs until 07:30 UTC; P3, P4, S5–S7 and S9 await it.
 
 - Run: `sweep-overnight-M.yaml`, commit 9e94c42, 2026-12-09 23:41:59Z → 2026-12-10 00:36:45Z, timer keeper on, lima-guestagent stopped (SyncTime count 37 at start and end: zero clock steps).
 - 4,928 trials (448 warm-up, 4,480 measured), **0 failures**, all 16 netem blocks passed RTT verification, every forced drop landed (Q5).
@@ -48,3 +48,14 @@ p90 is within about 3 ms of the median in every cell; the spread is tiny because
    - **Client change:** tail_guard changes the client's byte stream (one extra record, which RFC 8446 compatibility mode already permits). ack_hold is server-only.
    - **Exploratory only:** GF was not in the pre-registered primary family and is not in part N, so any claim about it stays exploratory.
 4. **Remaining floor:** at 100 ms RTT, ack_hold is bounded by Linux's TLP timeout (2·SRTT ≈ 200 ms). Only a segment *after* the hole (tail_guard, a fast retransmit) gets below that. The sender-side kernel proposal (`SENDER-FIX-PROPOSAL.md`) addresses this at the root.
+
+## Clean safety cells (sweep `overnight-clean`, 01:03:52Z end, 0 clock steps)
+
+2,800 measured hybrid trials at 0 % loss, RTT 20 and 100 ms, 7 arms × 400, **0 failures**. Report: `overnight/analysis-M-clean.md`; data `data/overnight-clean.db.gz`.
+
+- **Q1, spurious retransmission:** 0 of 400 trials with any retransmit or D-SACK on every arm (base, ack_hold, tlp_floor_cs, AF, rto_low, tail_guard, tail_guard_ack_hold). The one-sided 95 % upper bound is 0.75 % per arm, so all PASS.
+- **Q2, clean-handshake cost:** every arm's median handshake is within ±1 ms of base (TOST). The largest observed shift is 0.03 ms, with all 90 % CIs inside [−0.06, +0.09] ms. All PASS.
+- **Q3 on clean links:** 1,200 of 1,200 hybrid ack_hold-family trials withheld exactly one ACK, and 0 of 1,600 other trials withheld any. PASS. That confirms the reading of the M violations above: on every trial where a partial-ClientHello ACK exists, it is withheld.
+- **Q4, floor read-back and restore:** PASS.
+
+**On clean links, none of the interventions has any measurable cost.** F2 still applies on paper, through the M-file Q3 clause only.
