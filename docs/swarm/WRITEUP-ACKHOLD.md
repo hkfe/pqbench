@@ -1,12 +1,16 @@
 # Faster recovery for post-quantum TLS handshakes by withholding one ACK
 
+**Results status:** parts M (forced drops) and clean (no loss) are final. Part N (natural loss) is
+pending until 07:30 UTC; every result that needs N is still a **[RESULT: …]** placeholder.
+
 > **DRAFT for the author to edit and own.** Written from the repository's own records
 > (`docs/swarm/PILOT-WAVE2.md`, `docs/swarm/WAVE3-RESEARCH.md`, `docs/swarm/PREREG-OVERNIGHT.md`,
 > `docs/swarm/ackhold-oracle/`, `docs/DESIGN.md` §13.39, §13.40, §13.44). Every number below is copied
-> from one of those files and says where it came from. Numbers from the overnight pre-registered sweep
-> did not exist when this was drafted. They appear as **[RESULT: …]** placeholders. Fill them only
-> from the analysis of `overnight-M.db`, `overnight-clean.db` and `overnight-N.db`, and keep the
-> pre-registered wording whether the result passes or fails.
+> from one of those files and says where it came from. Results from parts M and clean of the overnight
+> pre-registered sweep are copied from `docs/swarm/RESULTS-OVERNIGHT-M.md` and
+> `docs/swarm/overnight/analysis-M-clean.md` (+ `.json`). Results that need part N do not exist yet.
+> They appear as **[RESULT: …]** placeholders. Fill them only from the analysis of `overnight-N.db`,
+> and keep the pre-registered wording whether the result passes or fails.
 >
 > Notes for the author are set as quoted blocks like this one. Delete them before submission.
 
@@ -217,10 +221,14 @@ the combined arm (Section 6), "A" ack_hold, "F" tlp_floor_cs, "B" base.
 
 | Hypothesis | Statement | Pilot-based prediction | Result |
 |---|---|---|---|
-| P1 mechanism (M) | AF < B on median excess, PQ packet 2 lost, at RTT 20 AND 100 | ≈66 / 223 vs 269 / 436 ms | [RESULT: P1: AF and B medians at 20 and 100, HL difference and one-sided 95 % bound, pass/fail] |
-| P2 complementarity (M) | AF < A on lost classical hello and on lost PQ server tail; AF < F on lost PQ hello tail; each at 20 AND 100 (6 tests) | 59/233 vs 230/329; 85/337 vs 259/432; 66/223 vs 104/339 | [RESULT: P2: six comparisons with medians and bounds, pass/fail] |
-| P3 per-event, natural loss (N) | Among trials where the hello tail was the only first-flight loss: AF < B on median excess, at RTT 20 AND 100, with the 2 % and 5 % loss cells pooled within each RTT | — | [RESULT: P3: event counts per arm and RTT, medians, HL difference, pass/fail] |
-| P4 population, natural loss (N) | **Mean** excess over all measured lossy trials: AF < B (stratified bootstrap over RTT × loss × wave, 10,000 resamples) | a few ms (projection, Section 7) | [RESULT: P4: stratified-bootstrap MEAN excess for AF and B, difference and one-sided 95 % bound, pass/fail] |
+| P1 mechanism (M) | AF < B on median excess, PQ packet 2 lost, at RTT 20 AND 100 | ≈66 / 223 vs 269 / 436 ms | **PASS.** RTT 20: AF 43.7 vs B 247.1 ms, HL shift −203.3 ms, one-sided 95 % bound < −202.6. RTT 100: AF 209.6 vs B 407.7 ms, HL shift −198.4 ms, bound < −196.5. n = 20 / 20 per cell. |
+| P2 complementarity (M) | AF < A on lost classical hello and on lost PQ server tail; AF < F on lost PQ hello tail; each at 20 AND 100 (6 tests) | 59/233 vs 230/329; 85/337 vs 259/432; 66/223 vs 104/339 | **PASS (all 6).** AF vs A, classical hello lost: 49.9 vs 228.1 ms (HL −178.2, bound < −177.0) at 20; 213.7 vs 307.4 ms (HL −93.4, < −91.5) at 100. AF vs A, PQ server tail lost: 69.6 vs 243.6 ms (HL −173.8, < −173.2) at 20; 314.6 vs 406.6 ms (HL −92.0, < −89.3) at 100. AF vs F, PQ hello packet 2 lost: 43.7 vs 70.2 ms (HL −26.5, < −25.9) at 20; 209.6 vs 315.5 ms (HL −106.2, < −104.4) at 100. n = 20 / 20 per cell. |
+| P3 per-event, natural loss (N) | Among trials where the hello tail was the only first-flight loss: AF < B on median excess, at RTT 20 AND 100, with the 2 % and 5 % loss cells pooled within each RTT | — | [RESULT, pending part N: P3: event counts per arm and RTT, medians, HL difference, pass/fail] |
+| P4 population, natural loss (N) | **Mean** excess over all measured lossy trials: AF < B (stratified bootstrap over RTT × loss × wave, 10,000 resamples) | a few ms (projection, Section 7) | [RESULT, pending part N: P4: stratified-bootstrap MEAN excess for AF and B, difference and one-sided 95 % bound, pass/fail] |
+
+Part M ran 4,928 trials (4,480 measured) with 0 failures; part clean ran 2,940 trials (2,800
+measured) with 0 failures (`docs/swarm/overnight/analysis-M-clean.md`). Part M figures are medians
+of excess; p90 values for every cell are in the same report.
 
 **What P1-P4 do and do not test.** All four primary hypotheses compare the **combined** arm AF with
 base. AF needs a client socket option and Linux v6.15 or later on the client (Section 6). A pass on
@@ -237,29 +245,86 @@ Secondary hypotheses, one family with Holm correction:
 
 | | Statement | Result |
 |---|---|---|
-| S1 | A < B, PQ packet 2 lost, both RTTs (pilot replication) | [RESULT: S1] |
-| S2 | A < F, PQ packet 2 lost, RTT 100 | [RESULT: S2] |
-| S3 | AF ≡ A on PQ packet 2 lost (equivalence, ±15 ms at 20, ±25 ms at 100) | [RESULT: S3] |
-| S4 | AF ≡ F on lost classical hello and lost PQ server tail | [RESULT: S4] |
-| S5 | AF < A on P4's statistic | [RESULT: S5] |
-| S6 | AF < F on P4's statistic | [RESULT: S6] |
-| S7 | AF no more than 5 ms worse than rto_low on P4's statistic | [RESULT: S7] |
-| S8 | A < D (stock delayed ACK), PQ packet 2 lost, RTT 100 | [RESULT: S8] |
-| S9 | tail_guard + ack_hold < tail_guard, natural-loss tail-only events | [RESULT: S9] |
+| S1 | A < B, PQ packet 2 lost, both RTTs (pilot replication) | **Supported** (Holm-adjusted p 0.0009). RTT 20: A 43.8 vs B 247.1 ms, HL −203.5, bound < −202.6. RTT 100: A 210.2 vs B 407.7 ms, HL −198.0, bound < −195.9. |
+| S2 | A < F, PQ packet 2 lost, RTT 100 | **Supported** (Holm-adjusted p 0.0009). A 210.2 vs F 315.5 ms, HL −105.8, bound < −103.8. |
+| S3 | AF ≡ A on PQ packet 2 lost (equivalence, ±15 ms at 20, ±25 ms at 100) | **Supported** (Holm-adjusted p 0.0009). RTT 20: 43.7 vs 43.8 ms, HL 0.1, 90 % CI [−0.5, 0.6]. RTT 100: 209.6 vs 210.2 ms, HL −0.4, 90 % CI [−2.2, 1.4]. |
+| S4 | AF ≡ F on lost classical hello and lost PQ server tail | **Supported** (Holm-adjusted p 0.0009). Classical hello, RTT 20: 49.9 vs 49.9 ms, HL −0.0, [−0.4, 0.2]; RTT 100: 213.7 vs 214.9 ms, HL −0.2, [−2.7, 1.9]. PQ server tail, RTT 20: 69.6 vs 70.5 ms, HL −0.6, [−1.1, −0.3]; RTT 100: 314.6 vs 313.3 ms, HL 1.1, [−0.2, 3.3] (90 % CIs). |
+| S5 | AF < A on P4's statistic | [RESULT, pending part N: S5] |
+| S6 | AF < F on P4's statistic | [RESULT, pending part N: S6] |
+| S7 | AF no more than 5 ms worse than rto_low on P4's statistic | [RESULT, pending part N: S7] |
+| S8 | A < D (stock delayed ACK), PQ packet 2 lost, RTT 100 | **Supported** (Holm-adjusted p 0.0009). A 210.2 vs D 455.9 ms, HL −246.0, bound < −244.2. |
+| S9 | tail_guard + ack_hold < tail_guard, natural-loss tail-only events | [RESULT, pending part N: S9] |
+
+In the current analysis S5-S7 and S9 are not evaluable and enter the Holm family of 9 with p = 1
+(`analysis-M-clean.md`). n = 20 / 20 per cell for S1-S4 and S8.
 
 Safety checks Q1-Q6 (clean run, plus checks across all files):
 
 | | Check | Result |
 |---|---|---|
-| Q1 | Spurious retransmissions or D-SACKs at 0 % loss: Clopper-Pearson 95 % upper bound ≤ 1 % per arm | [RESULT: Q1] |
-| Q2 | Clean median within ±1 ms of base (equivalence test), per arm and RTT | [RESULT: Q2] |
-| Q3 | Exactly one ACK withheld on every PQ ack_hold-family trial, none elsewhere | [RESULT: Q3] |
-| Q4 | Floors read back as 8,000 µs and restored on every floor trial | [RESULT: Q4] |
-| Q5 | Every forced drop fired | [RESULT: Q5] |
-| Q6 | Harness health (failed trials < 0.5 %, timing checks passed) | [RESULT: Q6] |
+| Q1 | Spurious retransmissions or D-SACKs at 0 % loss: Clopper-Pearson 95 % upper bound ≤ 1 % per arm | **PASS** on all 7 clean arms (base, ack_hold, tlp_floor_cs, AF, rto_low, tail_guard, tail_guard_ack_hold): 0 of 400 trials per arm with any retransmission or D-SACK; upper bound 0.75 %. |
+| Q2 | Clean median within ±1 ms of base (equivalence test), per arm and RTT | **PASS** for every arm at both RTTs (TOST, n = 200 / 200 per arm and RTT). Largest observed median shift 0.03 ms; every 90 % CI inside [−0.06, +0.09] ms. |
+| Q3 | Exactly one ACK withheld on every PQ ack_hold-family trial, none elsewhere | **FAIL as pre-registered** (part M): 161 of 640 PQ trials of A, AF, GA and GAF withheld 0 ACKs (160 forced packet-1-lost trials, 1 trial where both hello packets arrived before the server ACKed). The "none elsewhere" clauses pass in M (0 of 2,240 classical trials, 0 of 3,200 non-ack_hold trials). Clean: 1,200 of 1,200 PQ ack_hold-family trials withheld exactly one ACK and 0 of 1,600 other trials withheld any: PASS. See F2 below. |
+| Q4 | Floors read back as 8,000 µs and restored on every floor trial | **PASS** in M (F, Fc, AF; 320 trials each) and clean (F, AF; 400 trials each). |
+| Q5 | Every forced drop fired | [RESULT, final after part N: Q5] |
+| Q6 | Harness health (failed trials < 0.5 %, timing checks passed) | [RESULT, final after part N: Q6] |
 
-Complete waves analysed in N: [RESULT: k of 8 waves; measured lossy trials per arm].
-Pre-registered failure criteria triggered, quoted verbatim: [RESULT: none, or F1-F6 text].
+Complete waves analysed in N: [RESULT, pending part N: k of 8 waves; measured lossy trials per arm].
+
+Pre-registered failure criteria, quoted verbatim from `PREREG-OVERNIGHT.md`, with the verdict from
+`analysis-M-clean.md`:
+
+- **F1** "The combination claim fails if P2 fails: 'ack_hold and tlp_floor_cs are not complementary
+  on `<cell>`'." Does not apply: P2 passed.
+- **F2** "AF fails as a contribution if P1 fails, or AF's forced hybrid ch_seg2 median excess at RTT
+  20 exceeds 0.5 x B's, or any safety criterion Q1-Q4 fails for AF." **F2 applies, as
+  pre-registered.** It is triggered through its Q3 clause only: AF has 41 Q3 violations in part M.
+  By the pre-registered rule, AF therefore fails as a contribution.
+- **F3** "The population claim fails if P4 fails: report the per-event effect (P3) only, and say the
+  population effect is not distinguishable from zero at these loss rates." [RESULT, pending part N: F3]
+- **F4** "Interference: if S3's TOST fails with AF > A, the floor interferes with the hold; report it."
+  Does not apply: S3's TOST passed.
+- **F5** "If S7 fails, the prior-art rto_low is better on the population metric; say so in the
+  write-up." [RESULT, pending part N: F5]
+- **F6** "A run whose Q5/Q6 checks fail is a harness failure, not a result: no hypothesis is evaluated
+  on it." Does not apply to M or clean: both files pass every Q5/Q6 check. N not yet checked.
+
+**F2 disclosure.** Q3 was mis-specified. As written, it required exactly one withheld ACK on every PQ
+trial of the ack_hold arms, including trials on which no partial ACK exists to withhold. Of the 161
+part-M trials with 0 withheld, 160 are forced trials in which packet 1 of the hello was lost, and 1 is
+a trial in which both packets reached the server before it ACKed. In neither case does the server
+ever send a partial-ClientHello ACK, so withholding nothing is what the mechanism should do. If those
+trials are excluded, 0 violations remain. That exclusion is **post hoc**: it was defined after seeing
+the data, it is not part of the pre-registration, and it does not change the verdict. F2 still
+applies. The clean-cell Q3 (1,200 of 1,200 PQ ack_hold-family trials withheld exactly one ACK; 0 of
+1,600 other trials withheld any) confirms the mechanism: whenever a partial-ClientHello ACK exists,
+it is withheld.
+
+> Author: do not rewrite F2 as "passed" or "not really triggered". The rule was applied literally, and
+> the honest account is the one above: a mistake in how the invariant was written, disclosed, with the
+> clean-cell evidence beside it.
+
+### 5.4 Exploratory finding (not pre-registered): tail_guard on forced ClientHello loss
+
+This section is exploratory. No pre-registered hypothesis tests it.
+
+tail_guard is a client-side arm: the client sends a 6-byte compatibility ChangeCipherSpec record as
+its own segment behind the hello. When part of the hello is lost, that segment still arrives, the
+server SACKs it, and the client fast-retransmits. In part M it was the fastest single arm on forced
+ClientHello loss: median excess **28.7 ms at 20 ms RTT and 129.9 ms at 100 ms** for the lost PQ hello
+packet 2, and 28.7 / 130.0 ms for the lost classical hello, about 29 / 130 ms in round numbers
+(against 43.8 / 210.2 ms for ack_hold on the PQ case, and 247.1 / 407.7 ms for base). Caveats:
+
+- **Client change.** tail_guard changes the client's byte stream (one extra record, which RFC 8446
+  compatibility mode already permits). ack_hold changes only the server.
+- **No help for the server tail.** With the last packet of the server's flight lost, tail_guard gave
+  246.6 / 405.3 ms against base's 245.7 / 406.3 ms.
+- **The guard itself is never lost under forced drops.** The forced drop removes only a hello packet,
+  so these figures say nothing about what happens when the guard is lost too. Part N tests G and GA
+  under bursty loss (S9, pending).
+- **GF is exploratory only.** tail_guard combined with tlp_floor_cs (GF) covered every forced cell in
+  M, but GF was not part of any pre-registered hypothesis and is not in part N, so any claim about it
+  stays exploratory.
 
 ## 6. The combination finding
 
@@ -276,13 +341,18 @@ The pilot showed that the two working ideas repair **different** losses:
 - **The combined arm ack_hold_tlp_floor_cs (AF)** turns on both. The prediction is that it behaves
   like ack_hold on the PQ tail (the floor is irrelevant while two packets are outstanding) and like
   tlp_floor_cs everywhere else (the withheld ACK does not exist there). P2, S3 and S4 test exactly
-  this. The pilot did not run AF itself; [RESULT: P2 / S3 / S4 summary sentence].
+  this. The pilot did not run AF itself; part M did, and the prediction held. P2 passed on all six
+  comparisons, S3 showed AF equivalent to ack_hold on the PQ hello tail (43.7 vs 43.8 ms at 20 ms RTT,
+  209.6 vs 210.2 ms at 100 ms), and S4 showed AF equivalent to tlp_floor_cs on the lost classical
+  hello and the lost PQ server tail. The floor does not interfere with the hold (F4 does not apply),
+  and the hold costs nothing where it has no ACK to withhold.
 
 An important asymmetry: **ack_hold changes only the server.** tlp_floor_cs needs a socket option
 set by the client application as well as the server, and a kernel of v6.15 or later on both sides.
 So the combined arm is a server-plus-client package. ack_hold alone is the part a server operator can
 deploy today without touching any client. Its pre-registered evidence is S1 (forced drops) plus S2
-and S8; the natural-loss hypotheses P3 and P4 are about AF, not about ack_hold alone (Section 5.3).
+and S8, all three supported in part M (Section 5.3); the natural-loss hypotheses P3 and P4 are about
+AF, not about ack_hold alone.
 
 ## 7. Limitations
 
@@ -307,7 +377,7 @@ and S8; the natural-loss hypotheses P3 and P4 are about AF, not about ack_hold a
   recounted). About 200 ms saved on 2 % of lossy handshakes is a few milliseconds on average, and well
   under 1 ms per handshake at realistic first-flight loss rates of 0.1-1 %. These are projections. P4
   measures the population figure for the **combined arm AF**, not for ack_hold alone:
-  [RESULT: P4 in plain words, naming AF]. Any population figure for ack_hold alone is exploratory
+  [RESULT, pending part N: P4 in plain words, naming AF]. Any population figure for ack_hold alone is exploratory
   (Section 5.3).
 - **Virtual machine, not bare metal.** All runs used a Lima/vz Linux VM on an Apple M4 laptop, with a
   1 ms timer-keeper process to stop idle virtual CPUs from making timers late. Segmentation offloads
@@ -414,14 +484,28 @@ zero extra bytes. To the client it looks like one lost ACK.
 - Pilot (24 trials per cell): extra handshake time 269 → 66 ms and 436 → 223 ms; no change with no
   loss (within 1.1 ms); no spurious retransmissions in 2,304 trials.
 - Pre-registered overnight experiment, server-only ack_hold vs stock (forced drops, secondary test
-  S1): [RESULT: S1].
-- Pre-registered overnight experiment, **combined arm** (ack_hold plus a client-and-server probe floor,
-  which needs a client change) vs stock: [RESULT: P1], [RESULT: P2], [RESULT: P3], [RESULT: P4,
-  stratified-bootstrap mean]. These test the combination, not ack_hold alone.
+  S1, 20 trials per cell): supported; 247.1 → 43.8 ms at 20 ms RTT and 407.7 → 210.2 ms at 100 ms.
+  ack_hold also beat a plain delayed ACK at 100 ms (210.2 vs 455.9 ms, S8).
+- Pre-registered overnight experiment, **combined arm** AF (ack_hold plus a client-and-server probe
+  floor, which needs a client socket option and Linux 6.15 or later on the client) vs stock: P1 PASS
+  (247.1 → 43.7 ms at 20 ms RTT, 407.7 → 209.6 ms at 100 ms); P2 PASS (all 6 comparisons);
+  [RESULT, pending part N: P3], [RESULT, pending part N: P4, stratified-bootstrap mean]. These test
+  the combination, not ack_hold alone.
+- No-loss safety (2,800 trials): no spurious retransmissions on any arm (0 of 400 each); every arm's
+  median handshake within 0.03 ms of stock.
+- Disclosed: pre-registered failure criterion F2 applies, so by our own rule the combined arm fails
+  as a contribution. Our safety check Q3 was mis-specified: it
+  expected a withheld ACK even on trials with no partial ACK to withhold (161 of 640). Excluding those
+  is a post-hoc step; on clean links 1,200 of 1,200 trials withheld exactly one ACK.
 
 **Combining ideas.** ack_hold fixes the two-packet post-quantum hello. A lower probe floor
 (tlp_floor_cs) fixes one-packet hellos and the server's reply. Together they cover all three cases:
-[RESULT: P2 one line].
+the combined arm matched the better component on every case and beat each component where that
+component cannot help (P2, S3, S4).
+
+**Exploratory (not pre-registered).** A client-side "tail guard" (a tiny extra record sent behind the
+hello) was the fastest single arm on forced hello loss: 29 ms at 20 ms RTT, 130 ms at 100 ms. It needs
+a client change, does nothing for the server's reply, and forced drops never lost the guard itself.
 
 **Limits.** A plain delayed ACK does as well at 20 ms RTT, but worse than nothing at 100 ms. Helps
 Linux/Android clients; macOS/iOS should not have the problem (from source, not measured). Big per event, small on average at
