@@ -1,0 +1,38 @@
+{
+  "started": "2026-12-10T13:00:05Z",
+  "iface": "lima0",
+  "kernel": "7.0.0-48-generic",
+  "openssl": "OpenSSL 3.5.5 27 Jan 2026",
+  "python": "3.14.4",
+  "sysctl": {
+    "net.ipv4.tcp_rto_min_us": "200000",
+    "net.ipv4.tcp_sack": "1",
+    "net.ipv4.tcp_timestamps": "1",
+    "net.ipv4.tcp_early_retrans": "3",
+    "net.ipv4.tcp_recovery": "1",
+    "net.ipv4.tcp_congestion_control": "cubic",
+    "net.ipv4.tcp_no_metrics_save": "0",
+    "net.ipv4.tcp_thin_linear_timeouts": "0",
+    "net.ipv4.tcp_fastopen": "1",
+    "net.ipv4.tcp_ecn": "2",
+    "net.ipv4.tcp_dsack": "1"
+  },
+  "offload": [
+    "tcp-segmentation-offload: off",
+    "generic-segmentation-offload: off"
+  ],
+  "args": {
+    "iface": "lima0",
+    "bind_device": "True",
+    "list": "/home/helios.guest/pqbench/scripts/realnet/tranco-382KL-top1000.csv",
+    "start": "1",
+    "stop": "1000",
+    "reps": "2",
+    "out": "/home/helios.guest/realnet/full",
+    "seed": "20261210",
+    "cleanup": "False"
+  },
+  "routes": "default via 192.168.64.1 dev lima0 proto dhcp src 192.168.64.2 metric 100 \ndefault via 192.168.5.2 dev eth0 proto dhcp src 192.168.5.15 metric 200 \n192.168.5.0/24 dev eth0 proto kernel scope link src 192.168.5.15 metric 200 \n192.168.5.2 dev eth0 proto dhcp scope link src 192.168.5.15 metric 200 \n192.168.64.0/24 dev lima0 proto kernel scope link src 192.168.64.2 metric 100 \n192.168.64.1 dev lima0 proto dhcp scope link src 192.168.64.2 metric 100 \n",
+  "list": "tranco-382KL-top1000.csv",
+  "gso_max_segs_restored_to": "65535"
+}

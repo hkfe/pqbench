@@ -231,6 +231,19 @@ def main() -> int:
     L.append(f"- among PQ-negotiating sites: quick-ACK {pct(sum(1 for s in pq_an if s['quick_ack']), len(pq_an))}, "
              f"penalty {pct(sum(1 for s in pq_an if s['penalty_imposed']), len(pq_an))}")
     L.append(f"- retransmission mechanism (kernel counters, drop trials): {dict(Counter(d['mech'] for d in conns if d['cond'] == 'D' and d['valid']))}")
+    vd = [d for d in conns if d["cond"] == "D" and d["valid"]]
+    pk = [d["m_partial_ack_ms"] - d["m_rtt_ms"] for d in vd if d["m_partial_ack"]]
+    L.append(f"- partial-ACK arrival minus RTT (ms; ≈ server hold time): p10 {fmt(q(pk, .1), 1)}, median "
+             f"{fmt(med(pk), 1)}, p90 {fmt(q(pk, .9), 1)}, max {fmt(max(pk) if pk else None, 1)}")
+    rx = [d["m_tail_first_seen_ms"] for d in vd if d["m_tail_first_seen_ms"] is not None]
+    L.append(f"- tail retransmission after the head (ms): p10 {fmt(q(rx, .1))}, median {fmt(med(rx))}, "
+             f"p90 {fmt(q(rx, .9))}")
+    rap = [d["retx_after_pack_ms"] - (2 * d["m_rtt_ms"] + 200) for d in vd if d["retx_after_pack_ms"] is not None]
+    L.append(f"- retransmission after the partial ACK minus the model 2·RTT + 200 ms (ms): p10 {fmt(q(rap, .1))}, "
+             f"median {fmt(med(rap))}, p90 {fmt(q(rap, .9))}")
+    vc = [d for d in conns if d["cond"] == "C" and d["valid"]]
+    L.append(f"- control trials with a separate ACK of the head before the tail's ACK: "
+             f"{pct(sum(1 for d in vc if d['m_partial_ack']), len(vc))}")
     L.append(f"- server SACK-permitted: {pct(sum(1 for s in reach if s['srv_sack']), len(reach))}; "
              f"timestamps: {pct(sum(1 for s in reach if s['srv_ts']), len(reach))}\n")
 

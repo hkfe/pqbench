@@ -1,0 +1,15 @@
+{
+  "n_sites": 1000,
+  "reachable": 775,
+  "kex": {
+    "pq": 492,
+    "tls12": 126,
+    "unreachable": 225,
+    "classical": 143,
+    "hrr": 14
+  },
+  "analysable": 690,
+  "quick_ack": 658,
+  "quick_ack_all": 640,
+  "penalty_imposed": 668
+}

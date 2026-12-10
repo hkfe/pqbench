@@ -144,7 +144,7 @@ def pick_port(rng: random.Random) -> int:
 
 def start_capture(iface: str, ip: str, sport: int, path: Path) -> subprocess.Popen:
     flt = f"host {ip} and tcp port {sport}"
-    p = subprocess.Popen(["tcpdump", "-i", iface, "-n", "-U", "-s", "0", "-w", str(path), flt],
+    p = subprocess.Popen(["tcpdump", "-i", iface, "-n", "-U", "--immediate-mode", "-s", "0", "-w", str(path), flt],
                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     # tcpdump prints "listening on ..." once the BPF filter is attached
     t_end = time.monotonic() + 5
@@ -185,9 +185,10 @@ def handshake(host: str, ip: str, sport: int, iface: str | None) -> dict:
             s = ctx.wrap_socket(raw, server_hostname=host, do_handshake_on_connect=True)
         except ssl.SSLCertVerificationError as e:
             # the ServerHello and certificate arrived; only our verification failed (recorded, harmless)
-            res.update(ok=True, verify_error=str(e.verify_message), hs_s=time.monotonic() - t0)
+            res.update(ok=True, verify_error=str(e.verify_message), hs_s=time.monotonic() - t0,
+                       k_after=netstat_counters())
             return res
-        res.update(ok=True, hs_s=time.monotonic() - t0, version=s.version(), cipher=s.cipher()[0],
+        res.update(ok=True, hs_s=time.monotonic() - t0, k_after=netstat_counters(), version=s.version(), cipher=s.cipher()[0],
                    alpn=s.selected_alpn_protocol())
         try:
             s.settimeout(0.5)
@@ -236,7 +237,7 @@ def one_connection(args, pacer: Pacer, rng: random.Random, site: dict, host: str
     pacer.done()
     stop_capture(cap)
     set_cfg(0)
-    after = netstat_counters()
+    after = hs.pop("k_after", None) or netstat_counters()  # snapshot taken before close, if the handshake finished
     stats = read_stats()
     return {"rank": site["rank"], "domain": site["domain"], "host": host, "ip": ip, "cond": cond, "rep": rep,
             "sport": sport, "t_wall": t_wall, "pcap": str(pcap.relative_to(args.out)), **hs,
@@ -313,10 +314,17 @@ def main() -> int:
     if any(ln.endswith(": on") for ln in seg_lines):
         print(f"segmentation offload is on for {args.iface}: {seg_lines}; turn it off first", file=sys.stderr)
         return 2
+    # Linux TCP always builds GSO skbs (sk_setup_caps forces NETIF_F_GSO), segmented in software AFTER the
+    # clsact egress hook, so the ClientHello head and tail would reach the BPF program as ONE skb. With
+    # gso_max_segs = 1 every skb carries one MSS; the wire is unchanged (the same back-to-back segments).
+    link = sh(["ip", "-d", "link", "show", "dev", args.iface]).stdout.split()
+    old_segs = link[link.index("gso_max_segs") + 1] if "gso_max_segs" in link else "65535"
+    sh(["ip", "link", "set", "dev", args.iface, "gso_max_segs", "1"])
     meta = {"started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "iface": args.iface,
             "kernel": os.uname().release, "openssl": ssl.OPENSSL_VERSION, "python": sys.version.split()[0],
             "sysctl": sysctl_snapshot(), "offload": seg_lines, "args": {k: str(v) for k, v in vars(args).items()},
-            "routes": sh(["ip", "route"]).stdout, "list": args.list.name}
+            "routes": sh(["ip", "route"]).stdout, "list": args.list.name,
+            "gso_max_segs_restored_to": old_segs}
     (args.out / f"meta-{args.start}-{args.stop}.json").write_text(json.dumps(meta, indent=2))
 
     results = args.out / "connections.jsonl"
@@ -350,6 +358,8 @@ def main() -> int:
         except Exception:
             pass
         cleanup(args.iface, remove_clsact=created)
+        sh(["ip", "link", "set", "dev", args.iface, "gso_max_segs", old_segs], check=False)
+        print(f"[cleanup] gso_max_segs on {args.iface} restored to {old_segs}", flush=True)
     return 0
 
 
