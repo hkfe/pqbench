@@ -1,0 +1,67 @@
+# sweep-double-loss-forced.yaml: PRE-REGISTERED test of whether ack_hold2 (DESIGN §13.45, PR #23) removes the
+# double-loss regression of ack_hold. File 1 of 2. Written and committed 2026-12-10 BEFORE any trial of either
+# file runs. Fresh data only: nothing from earlier databases is pooled with it.
+# Companion: sweep-double-loss-natural.yaml (H3). Analysis: scripts/analyse_double_loss.py, committed with this
+# header, before any data exist.
+#
+# Disclosure: the forced target ch_all_probe (DESIGN §13.46, PR #27) was checked in a 24-trial VM pilot (n = 2
+# per arm and RTT after warm-up), which already showed ack_hold slow and ack_hold2 near base. That pilot is in
+# PR #27 and is NOT pooled here. Three base-only sizing pilots of the natural cell were also run (GE burst-3 10 %:
+# 2 co-loss in 77; GE burst-4 14 % and burst-5 20 % aborted on CAPTURE_FAILURES, i.e. 20 s handshake
+# timeouts). They are used only to choose and size the natural cell.
+#
+# Cells (this file): hybrid, RTT 20 and 100, 0 % random loss, drop_targets none | ch_seg2 | ch_all_probe.
+#   ch_all_probe: the ClientHello head's first transmission and its tail's first two transmissions (the
+#   original and the TLP probe) are stolen at the client veth, so the client RTO-resends the head and the
+#   server's partial ACK of that re-sent head is the only way forward. That is the overnight regression
+#   mechanism, made deterministic.
+# Arms: base (B), ack_hold (A), ack_hold2 (A2), rto_low (R, prior art).
+# Excess = handshake - median handshake of the same RTT x arm `none` cell of this run. Failed trials (no handshake
+# within the 20 s timeout) enter every forced median test at 20,000 ms - baseline. The analysis is
+# scripts/analyse_double_loss.py exactly as committed with this file. It was smoke-tested on a 24-trial throwaway
+# database (1 repetition per cell), which is not data for any test.
+#
+# Manipulation check M (pre-registered, not in the alpha sequence): the forced cell reproduces the mechanism if
+#   >= 90 % of A's ch_all_probe trials have server_acks_withheld = 1 AND A's median excess exceeds B's by
+#   >= 200 ms at both RTTs. If M fails, H1/H2 are reported but declared uninformative about the mechanism.
+# Harness check Q (gate): drop_done = 3 on >= 95 % of ch_all_probe trials and = 1 on >= 95 % of ch_seg2
+#   trials, tc_gso_skipped = 0 on every trial. If Q fails, the run is a harness failure: no hypothesis is
+#   evaluated.
+#
+# Hypotheses, FIXED SEQUENCE H1 -> H2 -> K -> H3 (H3 lives in the companion file), one-sided alpha = 0.05 each,
+# stop at the first failure. A test with sub-parts at both RTTs passes only if BOTH RTTs pass (intersection-union,
+# no adjustment). Percentile bootstrap of the difference of medians, B = 2000, seed 20261211.
+#   H1 (primary) ch_all_probe: A2 non-inferior to B on median excess, margin +50 ms: upper 95 % bound of
+#      median(A2) - median(B) < +50 ms, at RTT 20 AND at RTT 100.
+#   H2 ch_all_probe: A2 < A on median excess: upper 95 % bound of median(A2) - median(A) < 0, at both RTTs.
+#   K  ch_seg2 (the single-loss win is unchanged): A2 < B on median excess: upper 95 % bound < 0, at both RTTs.
+#   H3 natural co-loss trials (companion file): A2 non-inferior to B, margin +100 ms.
+# Descriptive only (no test): R on every cell; withheld / DSACK / RTO counters per cell.
+# Failure statements fixed in advance:
+#   H1 fails -> ack_hold2 is not shown to remove the double-loss regression on the forced mechanism.
+#   H2 fails -> ack_hold2 is not shown to be better than ack_hold on the forced mechanism.
+#   K fails  -> the single-loss win of ack_hold2 is not shown on this run.
+#   H3 fails or not reached -> no claim about natural double-loss events beyond the forced mechanism.
+# Stopping rule: this file runs to completion (4 waves). If it has not finished 40 min after its start, it is
+# stopped with SIGTERM and only COMPLETE waves are analysed. Then the companion file starts.
+recovery_arms: [base, ack_hold, ack_hold2, rto_low]
+rto_min_us: 8000
+drop_targets: [none, ch_seg2, ch_all_probe]
+mtu: 1500
+latencies_ms: [20, 100]
+jitter_ms: [0]
+losses_pct: [0]
+kex_configs: [hybrid]
+cert_profiles: [rsa2048]
+chain_depths: [2]
+client_hello_extra_bytes: 307
+client_fallback_x25519: true
+repetitions: 40
+warmup: 2
+waves: 4
+pcap: true
+capture_packets: false
+loss_probe: false
+rtt_tolerance: {abs_ms: 15.0, rel: 0.10}
+trial_timeout_s: 20
+notes: "sweep-double-loss-forced.yaml: PRE-REGISTERED double-loss test (H1, H2, K), forced ch_all_probe/ch_seg2 + 0 % baselines; Lima VM, timer keeper on, guestagent stopped"
