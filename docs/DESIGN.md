@@ -2778,3 +2778,19 @@ depend on it, so I7 writes it from the storage contract).
       `gates_hold_on_fresh_head` (Python; Rust only needs the tag), `TcConfig.for_trial` sets `fresh_ms`.
       `fresh_ms = 0` is the original `ack_hold` byte for byte. Schema v9 is a CHECK-only rebuild like v8.
       Not done: an `ack_hold2_tlp_floor_cs` combination.
+
+46. **The forced double-loss cell `ch_all_probe`** (`docs/swarm/RESULTS-DOUBLE-LOSS.md`).
+    * **Why.** The ack_hold2 confirmation could not settle the double-loss question with natural loss (12 vs
+      19 co-loss trials). `ch_all_probe` reproduces the regression mechanism of ACKHOLD-REGRESSION.md §3
+      deterministically, so every trial of the cell is the event.
+    * **Definition.** `c_egress` steals the ClientHello head's FIRST transmission (rel 0) and the tail's
+      first TWO transmissions (the same tail test as `ch_seg2`): the original flight and the client's
+      tail-loss probe. The client must RTO-resend the head with `cwnd = 1`, and the server's partial ACK of
+      that re-sent head is the only way forward. The handshake ACK is never dropped, so `ack_hold2`'s gate
+      decides on head freshness, not on a missing ACK. Segments between head and tail are never dropped; a
+      one-segment hello loses only its head. If an RTO re-sends the head before any probe (possible with
+      `rto_low`), the second tail drop hits whichever tail copy comes next. `drop_done = 3` on a two-segment
+      hello; `drop_seq_rel` is the tail's.
+    * **Plumbing.** `DT_CH_ALL_PROBE = 4`; state in three new `cflow` flag bits (8 head, 16/32 tail once/twice),
+      so no map layout changes. `trials.drop_target` has no CHECK, so no schema change. The other targets
+      are unchanged byte for byte.

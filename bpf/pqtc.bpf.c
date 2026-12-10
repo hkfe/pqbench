@@ -8,7 +8,10 @@
  *   c_egress  -- veth-c clsact EGRESS (client -> server, in ns_client). Forced drops of a chosen
  *                ClientHello segment: ch_seg1 (the first client data segment, at ISN+1) or ch_seg2
  *                (the ClientHello TAIL: the segment that completes the record, when it is not also
- *                the first one; a one-segment ClientHello has no tail and nothing is dropped).
+ *                the first one; a one-segment ClientHello has no tail and nothing is dropped), or
+ *                ch_all_probe (DESIGN §13.46: the head's FIRST transmission and the tail's first TWO
+ *                transmissions -- the original and the tail-loss probe -- so the client must RTO-resend
+ *                the head; the ack_hold double-loss regression, reproduced deterministically).
  *   s_ingress -- veth-s clsact INGRESS (client -> server, in ns_server). Learns, per flow, the
  *                client ISN from the SYN and the ClientHello record end from the 5-byte TLS record
  *                header of the data segment at ISN+1.
@@ -48,6 +51,7 @@
 #define DT_CH_SEG1 1
 #define DT_CH_SEG2 2
 #define DT_SRV_TAIL 3
+#define DT_CH_ALL_PROBE 4
 
 #define TLS_HANDSHAKE 0x16
 #define TCPOPT_EOL 0
@@ -86,7 +90,8 @@ struct flow_key { /* always client -> server orientation, network byte order */
 struct cflow {
 	__u32 isn;
 	__u32 ch_end;   /* seq one past the ClientHello record; valid only with flag 4 */
-	__u32 flags;    /* 1 = have_isn, 2 = dropped, 4 = have_ch (ch_end parsed from the record head) */
+	__u32 flags;    /* 1 = have_isn, 2 = dropped (all drops done), 4 = have_ch (ch_end parsed from the record
+			 * head); ch_all_probe only: 8 = head dropped, 16 = tail dropped once, 32 = tail dropped twice */
 };
 
 struct sflow {
@@ -102,7 +107,7 @@ struct sflow {
 };
 
 struct stats {
-	__u64 drops_done;          /* forced drops performed (0 or 1 per trial) */
+	__u64 drops_done;          /* forced drops performed (0 or 1 per trial; 3 for ch_all_probe) */
 	__u64 drop_seq_rel;        /* relative seq of the dropped segment (from the sender's ISN+1) */
 	__u64 acks_withheld;       /* server_acks_withheld */
 	__u64 acks_passed_partial; /* partial ACKs seen but NOT withheld (bound reached, SACK, window) */
@@ -312,14 +317,27 @@ int c_egress(struct __sk_buff *skb)
 	if (f->flags & 2)
 		return TC_ACT_OK; /* once per connection */
 	int drop = 0;
+	int is_tail = (f->flags & 4) && rel > 0 && (__s32)(p.seq - f->ch_end) < 0 &&
+		      (__s32)(p.seq + p.payload_len - f->ch_end) >= 0; /* starts inside the record, after its head, and reaches its end */
 	if (cfg->drop_target == DT_CH_SEG1 && rel == 0)
 		drop = 1;
-	else if (cfg->drop_target == DT_CH_SEG2 && (f->flags & 4) && rel > 0 && (__s32)(p.seq - f->ch_end) < 0 &&
-		 (__s32)(p.seq + p.payload_len - f->ch_end) >= 0)
-		drop = 1; /* starts inside the record, after its head, and reaches its end: the tail */
+	else if (cfg->drop_target == DT_CH_SEG2 && is_tail)
+		drop = 1;
+	else if (cfg->drop_target == DT_CH_ALL_PROBE) {
+		if (rel == 0 && !(f->flags & 8)) {
+			f->flags |= 8;
+			drop = 1;
+		} else if (is_tail && !(f->flags & 32)) {
+			f->flags |= (f->flags & 16) ? 32 : 16;
+			drop = 1;
+		}
+		if (drop && (f->flags & 8) && (f->flags & 32))
+			f->flags |= 2; /* head once + tail twice: done */
+	}
 	if (!drop)
 		return TC_ACT_OK;
-	f->flags |= 2;
+	if (cfg->drop_target != DT_CH_ALL_PROBE)
+		f->flags |= 2;
 	struct stats *st = get_stats();
 	if (st) {
 		__sync_fetch_and_add(&st->drops_done, 1);
