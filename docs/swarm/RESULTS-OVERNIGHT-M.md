@@ -37,7 +37,7 @@ This is a **mistake in how the invariant was written in the pre-registration, no
 | server flight tail | 100 | 406.3 | 406.6 | 313.3 | **314.6** | 313.6 | 406.8 | 405.3 | 314.7 |
 | hybrid ClientHello seg 1 | 20 / 100 | 29 / 130 | all arms equal (already fast: SACK → RACK) | | | | | | |
 
-p90 is within about 3 ms of the median in every cell; the spread is tiny because forced drops are deterministic.
+p90 is within about 5 ms of the median in every cell (largest gap: classical hello loss at 100 ms on base, 307.0 vs 311.7 ms); the spread is small because forced drops are deterministic.
 
 ## What M shows
 
