@@ -2757,3 +2757,24 @@ depend on it, so I7 writes it from the storage contract).
       rule costs no alpha. `waves: 1` consumes the RNG exactly as before (plans and canonical JSON of
       older configs unchanged). Warm-up repetitions fall in wave 1. The estimator now counts one netem
       setup per executed block rather than per profile.
+
+45. **`ack_hold2`: the hold with a fresh-head gate (and `tail_guard_ack_hold2`), schema v9.
+    Exploratory, post hoc** (`docs/swarm/ACKHOLD-REGRESSION.md`).
+    * **Why.** The overnight N run showed `ack_hold` roughly doubling recovery on double-loss trials. The
+      pcaps pin it: GE burst loss takes the ClientHello head AND tail (and the client's tail-loss probe);
+      the client's RTO re-sends the head with `cwnd = 1`; the server's partial ACK of that re-sent head is
+      the client's only way forward, and `s_egress` withheld it (it is still the first partial ACK, and the
+      200 ms window counts from the head's FIRST arrival, which here is the re-sent copy). The client then
+      waits a second, doubled RTO, re-sends the head again (DSACK), and only then the tail. 52 of the 57
+      slow co-loss trials that withheld (A and AF, both RTTs) had a head re-sent by RTO.
+    * **The gate.** `struct cfg` gains `fresh_ms` (7 x u32). `s_ingress` records the arrival of the client's
+      first pure ACK before the record head (the handshake-completing ACK; `sflow.tack_ns`, flag 64). With
+      `fresh_ms != 0`, `s_egress` withholds only if that ACK was seen AND the head arrived less than
+      `fresh_ms` after it; otherwise the partial ACK passes and counts in `acks_passed_partial`. In every
+      overnight pcap a fresh head follows the ACK by 0-1 ms; a re-sent head by >= 267 ms (>= `TCP_RTO_MIN`).
+      `ACK_HOLD_FRESH_MS = 50`. A head whose handshake ACK was lost is never held (47 overnight trials, 5 with
+      any excess). All 57 overnight tail-only wins had a fresh head and keep the hold.
+    * **Plumbing** follows §13.44: one enum value each, `holds_server_acks` true, the new predicate
+      `gates_hold_on_fresh_head` (Python; Rust only needs the tag), `TcConfig.for_trial` sets `fresh_ms`.
+      `fresh_ms = 0` is the original `ack_hold` byte for byte. Schema v9 is a CHECK-only rebuild like v8.
+      Not done: an `ack_hold2_tlp_floor_cs` combination.
