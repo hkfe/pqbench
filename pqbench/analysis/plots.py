@@ -138,6 +138,8 @@ ARM_STYLE: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
         "tail_guard_ack_hold": ("#c5b0d5", "v"),
         "tail_guard_delack_srv": ("#ffbb78", "P"),
         "tail_guard_ack_hold_tlp_floor_cs": ("#c49c94", "*"),
+        "ack_hold2": ("#393b79", "<"),
+        "tail_guard_ack_hold2": ("#9c9ede", "<"),
     }
 )
 """``{arm: (colour, marker)}``; the control is grey, ``rto_low`` red, the TLP-only floor arms blue / green,

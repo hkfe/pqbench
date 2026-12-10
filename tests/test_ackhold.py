@@ -20,6 +20,7 @@ from pqbench.runner import CoreResult
 from pqbench.sweep import SweepConfig, SweepPlanner, build_trial
 from pqbench.tcbpf import IDLE
 from pqbench.tcbpf import (
+    ACK_HOLD_FRESH_MS,
     ACK_HOLD_WINDOW_MS,
     CFG_FIELDS,
     DROP_TARGET_CODES,
@@ -76,6 +77,69 @@ def server_saw(m: AckHoldModel, segs: list[Segment], isn: int = C_ISN) -> None:
     m.s_ingress(syn(isn))
     for seg in segs:
         m.s_ingress(seg)
+
+
+def handshake_ack(t_ms: float) -> Segment:
+    """The client's handshake-completing pure ACK, as the server ingress sees it."""
+    return Segment(seq=C_ISN + 1, ack=S_ISN + 1, flags=TCP_ACK, t_ms=t_ms)
+
+
+class TestFreshHeadGate:
+    """``ack_hold2`` (DESIGN.md §13.45): withhold only a partial ACK of a head that followed the handshake ACK."""
+
+    HEAD = segments_of(client_hello(1744))[0]
+
+    def gated(self, fresh_ms: int = ACK_HOLD_FRESH_MS) -> AckHoldModel:
+        return AckHoldModel(config=TcConfig(ack_hold=True, observe=True, fresh_ms=fresh_ms))
+
+    def test_a_fresh_head_is_held_as_by_ack_hold(self) -> None:
+        m = self.gated()
+        m.s_ingress(syn())
+        m.s_ingress(handshake_ack(0.0))
+        m.s_ingress(Segment(**{**_seg_kw(self.HEAD), "t_ms": 0.2}))
+        assert m.s_egress(pure_ack(C_ISN + 1 + MSS, t_ms=0.7)) is True
+        assert m.stats["acks_withheld"] == 1
+
+    def test_a_head_resent_by_rto_is_never_held(self) -> None:
+        # trial-002285 of overnight-N: head and tail lost, the RTO re-sends the head 270 ms after the ACK
+        m = self.gated()
+        m.s_ingress(syn())
+        m.s_ingress(handshake_ack(0.0))
+        m.s_ingress(Segment(**{**_seg_kw(self.HEAD), "t_ms": 270.0}))
+        assert m.s_egress(pure_ack(C_ISN + 1 + MSS, t_ms=270.5)) is False
+        assert m.stats["acks_withheld"] == 0 and m.stats["acks_passed_partial"] == 1
+
+    def test_without_the_handshake_ack_nothing_is_held(self) -> None:
+        m = self.gated()
+        server_saw(m, [self.HEAD])
+        assert m.s_egress(pure_ack(C_ISN + 1 + MSS)) is False
+        assert m.stats["acks_passed_partial"] == 1
+
+    def test_gate_off_reproduces_the_original_hold(self) -> None:
+        m = self.gated(fresh_ms=0)
+        m.s_ingress(syn())
+        m.s_ingress(handshake_ack(0.0))
+        m.s_ingress(Segment(**{**_seg_kw(self.HEAD), "t_ms": 270.0}))
+        assert m.s_egress(pure_ack(C_ISN + 1 + MSS, t_ms=270.5)) is True
+
+    def test_only_the_first_pure_ack_is_the_reference_and_a_new_syn_clears_it(self) -> None:
+        m = self.gated()
+        m.s_ingress(syn())
+        m.s_ingress(handshake_ack(0.0))
+        m.s_ingress(handshake_ack(260.0))  # a later pure ACK (e.g. a window update) does not refresh it
+        assert m.s_tack_ms == 0.0
+        m.s_ingress(syn())
+        assert m.s_tack_ms is None
+
+    def test_the_arm_predicates(self) -> None:
+        assert RecoveryArm.ACK_HOLD2.holds_server_acks and RecoveryArm.ACK_HOLD2.gates_hold_on_fresh_head
+        assert RecoveryArm.TAIL_GUARD_ACK_HOLD2.without_tail_guard is RecoveryArm.ACK_HOLD2
+        assert not RecoveryArm.ACK_HOLD.gates_hold_on_fresh_head
+        assert not RecoveryArm.ACK_HOLD2.late_floor_client and not RecoveryArm.ACK_HOLD2.lowers_rto_floor
+
+
+def _seg_kw(seg: Segment) -> dict[str, Any]:
+    return {"seq": seg.seq, "ack": seg.ack, "flags": seg.flags, "payload": seg.payload}
 
 
 # ------------------------------------------------------------------ record boundary
@@ -312,7 +376,7 @@ class TestMatchesTheCSource:
 
     def test_cfg_layout(self) -> None:
         assert self._struct_fields(self.source, "cfg") == list(CFG_FIELDS)
-        assert re.search(r"struct cfg \{(.*?)\n\};", self.source, re.S).group(1).count("__u32") == 6  # type: ignore[union-attr]
+        assert re.search(r"struct cfg \{(.*?)\n\};", self.source, re.S).group(1).count("__u32") == 7  # type: ignore[union-attr]
 
     def test_stats_layout(self) -> None:
         assert self._struct_fields(self.source, "stats") == list(STATS_FIELDS)
@@ -353,10 +417,14 @@ def trial(arm: str = "base", drop: DropTarget = DropTarget.NONE, kex: str = "hyb
 class TestPlumbing:
     def test_config_encoding(self) -> None:
         cfg = TcConfig.for_trial(trial("ack_hold", DropTarget.CH_SEG2))
-        assert struct.unpack("<6I", cfg.pack()) == (2, 1, 0, 1, ACK_HOLD_WINDOW_MS, 1)
+        assert struct.unpack("<7I", cfg.pack()) == (2, 1, 0, 1, ACK_HOLD_WINDOW_MS, 1, 0)
+        cfg2 = TcConfig.for_trial(trial("ack_hold2"))
+        assert struct.unpack("<7I", cfg2.pack()) == (0, 1, 0, 1, ACK_HOLD_WINDOW_MS, 1, ACK_HOLD_FRESH_MS)
+        assert TcConfig.for_trial(trial("tail_guard_ack_hold2")).fresh_ms == ACK_HOLD_FRESH_MS
+        assert TcConfig.for_trial(trial("ack_hold_tlp_floor_cs")).fresh_ms == 0
         # every arm observes (counts partial ACKs, changes nothing); the idle config between trials does not
         assert all(TcConfig.for_trial(trial(a)).observe for a in ("base", "ack_hold", "delack_srv"))
-        assert struct.unpack("<6I", IDLE.pack()) == (0, 0, 0, 0, 0, 0)
+        assert struct.unpack("<7I", IDLE.pack()) == (0, 0, 0, 0, 0, 0, 0)
         assert TcConfig.for_trial(trial("base")).is_idle
         assert TcConfig.for_trial(trial("delack_srv")).is_idle  # delack is a socket option, not tc
         assert not TcConfig.for_trial(trial("base", DropTarget.CH_SEG1)).is_idle

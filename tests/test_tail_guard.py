@@ -41,7 +41,8 @@ def test_the_arms_mirror_the_rust_enum() -> None:
     assert [a.value for a in RecoveryArm] == [
         "base", "rto_low", "tlp_floor_c", "tlp_floor_cs", "ack_hold", "delack_srv", "ack_hold_tlp_floor_cs",
         "tail_guard", "tail_guard_rto_low", "tail_guard_tlp_floor_c", "tail_guard_tlp_floor_cs",
-        "tail_guard_ack_hold", "tail_guard_delack_srv", "tail_guard_ack_hold_tlp_floor_cs",
+        "tail_guard_ack_hold", "tail_guard_delack_srv", "tail_guard_ack_hold_tlp_floor_cs", "ack_hold2",
+        "tail_guard_ack_hold2",
     ]
 
     def parts(a: RecoveryArm) -> tuple[bool, ...]:
@@ -61,7 +62,8 @@ def test_the_arms_mirror_the_rust_enum() -> None:
     assert RecoveryArm.combine("tlp_floor_c", tail_guard=True) is RecoveryArm.TAIL_GUARD_TLP_FLOOR_C
     # the tc program is switched on for the ack_hold arms (alone, guarded, with the late floor) and nothing else
     assert TC_RECOVERY_ARMS == {RecoveryArm.ACK_HOLD, RecoveryArm.TAIL_GUARD_ACK_HOLD, RecoveryArm.ACK_HOLD_TLP_FLOOR_CS,
-                                RecoveryArm.TAIL_GUARD_ACK_HOLD_TLP_FLOOR_CS}
+                                RecoveryArm.TAIL_GUARD_ACK_HOLD_TLP_FLOOR_CS, RecoveryArm.ACK_HOLD2,
+                                RecoveryArm.TAIL_GUARD_ACK_HOLD2}
     # ack_hold_tlp_floor_cs (DESIGN §13.44) is exactly ack_hold + tlp_floor_cs
     both = RecoveryArm.ACK_HOLD_TLP_FLOOR_CS
     assert parts(both) == tuple(x or y for x, y in zip(parts(RecoveryArm.ACK_HOLD), parts(RecoveryArm.TLP_FLOOR_CS),
@@ -248,7 +250,8 @@ def test_combined_arms_get_both_interventions(tmp_path: Path) -> None:
         assert ("--tail-guard-variant" in client) == arm.sends_tail_guard
         # the tc program withholds on both ack_hold arms only; observe-only everywhere
         tc = TcConfig.for_trial(cfg)
-        assert tc.ack_hold == (arm.without_tail_guard in (RecoveryArm.ACK_HOLD, RecoveryArm.ACK_HOLD_TLP_FLOOR_CS))
+        assert tc.ack_hold == (arm.without_tail_guard in (RecoveryArm.ACK_HOLD, RecoveryArm.ACK_HOLD_TLP_FLOOR_CS,
+                                                                RecoveryArm.ACK_HOLD2))
         assert tc.observe
 
 

@@ -1,0 +1,36 @@
+# sweep-repair-forced.yaml -- EXPLORATORY / POST HOC (ack_hold double-loss repair, docs/swarm/ACKHOLD-REGRESSION.md).
+# Written 2026-12-10 ~06:10 UTC AFTER seeing the overnight N data; this is a repair check, NOT a confirmatory test.
+# File 1 of 2 (run first, own new database ~/pqbench-data/repair-forced.db, timer keeper on).
+#
+# Declared before running:
+#   H-keep: ack_hold2 keeps ack_hold's single-loss win. On the forced hybrid ch_seg2 cell (PQ ClientHello tail
+#           dropped once) the ClientHello head arrives right behind the handshake ACK, so the fresh-head gate is
+#           open and ack_hold2 must behave exactly like ack_hold: median excess ack_hold2 within 15 ms (RTT 20) /
+#           25 ms (RTT 100) of ack_hold, and both well below base (overnight M: A ~ 50 / 220 vs B ~ 250 / 430 ms).
+#           server_acks_withheld = 1 on every ack_hold2 ch_seg2 trial.
+#   The `none` cells give the 0 % baselines for the excess of file 2 (and a clean-link sanity check).
+# Arms: base | ack_hold | ack_hold2 (NEW, DESIGN §13.45) | rto_low. Descriptive only: medians, n reported, no p-values.
+recovery_arms: [base, ack_hold, ack_hold2, rto_low]
+rto_min_us: 8000
+drop_targets: [none, ch_seg2]
+
+mtu: 1500
+latencies_ms: [20, 100]
+jitter_ms: [0]
+losses_pct: [0]
+
+kex_configs: [hybrid]
+cert_profiles: [rsa2048]
+chain_depths: [2]
+client_hello_extra_bytes: 307
+client_fallback_x25519: true
+
+repetitions: 22
+warmup: 2
+waves: 2
+pcap: true
+capture_packets: false
+loss_probe: false
+rtt_tolerance: {abs_ms: 15.0, rel: 0.10}
+trial_timeout_s: 20
+notes: "sweep-repair-forced.yaml: EXPLORATORY post-hoc ack_hold2 repair check, forced ch_seg2 + 0 % baselines; Lima VM, timer keeper on"

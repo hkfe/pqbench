@@ -175,12 +175,23 @@ pub enum RecoveryArm {
     #[value(name = "tail_guard_ack_hold_tlp_floor_cs")]
     #[serde(rename = "tail_guard_ack_hold_tlp_floor_cs")]
     TailGuardAckHoldTlpFloorCS,
+    /// The repaired [`RecoveryArm::AckHold`] (DESIGN.md §13.45, exploratory): the same tc program
+    /// with its fresh-head gate on, so the partial ACK is withheld only when the ClientHello head
+    /// arrived right behind the handshake-completing ACK (never for a head the client re-sent by
+    /// RTO). A TAG on this side, like `ack_hold`.
+    #[value(name = "ack_hold2")]
+    #[serde(rename = "ack_hold2")]
+    AckHold2,
+    /// The tail guard AND [`RecoveryArm::AckHold2`].
+    #[value(name = "tail_guard_ack_hold2")]
+    #[serde(rename = "tail_guard_ack_hold2")]
+    TailGuardAckHold2,
 }
 
 impl RecoveryArm {
     /// Every arm, in declaration order (the CLI / database spelling is [`RecoveryArm::as_str`]).
     #[cfg_attr(not(test), allow(dead_code))]
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 16] = [
         Self::Base,
         Self::RtoLow,
         Self::TlpFloorC,
@@ -195,6 +206,8 @@ impl RecoveryArm {
         Self::TailGuardAckHold,
         Self::TailGuardDelackSrv,
         Self::TailGuardAckHoldTlpFloorCS,
+        Self::AckHold2,
+        Self::TailGuardAckHold2,
     ];
 
     /// The arm name as it appears in JSON, the CLI and the database: `base` | `rto_low` |
@@ -216,6 +229,8 @@ impl RecoveryArm {
             Self::TailGuardAckHold => "tail_guard_ack_hold",
             Self::TailGuardDelackSrv => "tail_guard_delack_srv",
             Self::TailGuardAckHoldTlpFloorCS => "tail_guard_ack_hold_tlp_floor_cs",
+            Self::AckHold2 => "ack_hold2",
+            Self::TailGuardAckHold2 => "tail_guard_ack_hold2",
         }
     }
 
@@ -271,6 +286,8 @@ impl RecoveryArm {
                 | Self::AckHoldTlpFloorCS
                 | Self::TailGuardAckHold
                 | Self::TailGuardAckHoldTlpFloorCS
+                | Self::AckHold2
+                | Self::TailGuardAckHold2
         )
     }
 
@@ -291,6 +308,7 @@ impl RecoveryArm {
             Self::TailGuardAckHold => Self::AckHold,
             Self::TailGuardDelackSrv => Self::DelackSrv,
             Self::TailGuardAckHoldTlpFloorCS => Self::AckHoldTlpFloorCS,
+            Self::TailGuardAckHold2 => Self::AckHold2,
             other => other,
         }
     }
@@ -1123,6 +1141,11 @@ mod tests {
             RecoveryArm::AckHoldTlpFloorCS.as_str(),
             "ack_hold_tlp_floor_cs"
         );
+        assert_eq!(
+            parts(RecoveryArm::AckHold2),
+            (false, false, false, false, true, false)
+        );
+        assert_eq!(RecoveryArm::AckHold2.as_str(), "ack_hold2");
         for arm in RecoveryArm::ALL {
             let inner = arm.without_tail_guard();
             assert!(!inner.sends_tail_guard(), "{arm:?}");

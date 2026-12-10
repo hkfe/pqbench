@@ -71,6 +71,9 @@ struct cfg {
 	__u32 hold_max;       /* ACKs withheld per connection at most (1) */
 	__u32 hold_window_ms; /* never withhold later than this after the ClientHello head arrived */
 	__u32 observe;        /* 1 = count partial ACKs and time the first one (every arm; no drops) */
+	__u32 fresh_ms;       /* ack_hold2 (DESIGN §13.45): 0 = off; else withhold only if the ClientHello
+			       * head arrived < fresh_ms after the handshake-completing ACK (a head the
+			       * client re-sent by RTO, or one whose ACK was never seen, is never held) */
 };
 
 struct flow_key { /* always client -> server orientation, network byte order */
@@ -92,9 +95,10 @@ struct sflow {
 	__u64 t0_ns;
 	__u32 held;
 	__u32 flags;    /* 1 = have_isn, 2 = have_ch, 4 = done (ClientHello fully ACKed), 8 = tail dropped,
-			 * 16 = first partial ACK timed, 32 = have_sisn */
+			 * 16 = first partial ACK timed, 32 = have_sisn, 64 = handshake ACK seen */
 	__u32 sisn;     /* the SERVER's ISN (from its SYN-ACK), for srv_tail's drop_seq_rel */
 	__u32 pad;
+	__u64 tack_ns;  /* arrival of the client's handshake-completing pure ACK (flag 64) */
 };
 
 struct stats {
@@ -343,11 +347,17 @@ int s_ingress(struct __sk_buff *skb)
 		bpf_map_update_elem(&pq_sflows, &key, &fresh, BPF_ANY);
 		return TC_ACT_OK;
 	}
-	if (p.payload_len == 0)
-		return TC_ACT_OK;
 	struct sflow *f = bpf_map_lookup_elem(&pq_sflows, &key);
 	if (!f || !(f->flags & 1) || (f->flags & 2))
 		return TC_ACT_OK;
+	if (p.payload_len == 0) {
+		/* the first pure ACK before the record head: the handshake-completing ACK (ack_hold2) */
+		if (p.flags == F_ACK && !(f->flags & 64)) {
+			f->tack_ns = bpf_ktime_get_ns();
+			f->flags |= 64;
+		}
+		return TC_ACT_OK;
+	}
 	/* Only the segment at ISN+1 starts the record. If the head was lost, the tail arrives first and
 	 * is NOT parsed (its first byte is mid-record); the head's retransmission is parsed later. */
 	if (p.seq != f->isn + 1)
@@ -428,7 +438,12 @@ int s_egress(struct __sk_buff *skb)
 	}
 	if (!cfg->ack_hold)
 		return TC_ACT_OK;
-	if (!only_timestamp_options(skb, &p) || f->held >= cfg->hold_max) {
+	/* ack_hold2: a head that did not follow the handshake ACK within fresh_ms was re-sent by RTO
+	 * (or its ACK was lost): the client is in loss recovery with cwnd 1 and needs this ACK to send
+	 * the tail, so withholding it would only force a second, backed-off RTO. */
+	int stale = cfg->fresh_ms &&
+		    (!(f->flags & 64) || f->t0_ns - f->tack_ns >= (__u64)cfg->fresh_ms * 1000000ULL);
+	if (stale || !only_timestamp_options(skb, &p) || f->held >= cfg->hold_max) {
 		if (st)
 			__sync_fetch_and_add(&st->acks_passed_partial, 1);
 		return TC_ACT_OK;

@@ -39,6 +39,7 @@ from pqbench.profiles import TC_RECOVERY_ARMS, DropTarget, RecoveryArm, TrialCon
 
 __all__ = [
     "ACK_HOLD_WINDOW_MS",
+    "ACK_HOLD_FRESH_MS",
     "ACK_HOLD_MAX_PER_CONNECTION",
     "AckHoldModel",
     "DROP_TARGET_CODES",
@@ -66,13 +67,19 @@ ACK_HOLD_MAX_PER_CONNECTION: Final[int] = 1
 #: RFC 9293 MUST-40 put the hard ceiling for a delayed ACK at 500 ms; 200 ms is the stock
 #: ``TCP_DELACK_MAX``).
 ACK_HOLD_WINDOW_MS: Final[int] = 200
+#: ``ack_hold2`` (DESIGN.md §13.45): withhold only when the ClientHello head arrived less than this
+#: after the client's handshake-completing ACK.  A fresh head follows that ACK back to back (0-1 ms
+#: in every overnight pcap); a head re-sent by RTO arrives at least ``TCP_RTO_MIN`` (200 ms) later.
+ACK_HOLD_FRESH_MS: Final[int] = 50
 
 TLS_HANDSHAKE: Final[int] = 0x16
 TCP_FIN, TCP_SYN, TCP_RST, TCP_PSH, TCP_ACK = 0x01, 0x02, 0x04, 0x08, 0x10
 
-#: ``struct cfg`` (6 x u32, little endian on every Linux this runs on: x86-64 and aarch64).
-_CFG: Final[struct.Struct] = struct.Struct("<6I")
-CFG_FIELDS: Final[tuple[str, ...]] = ("drop_target", "ack_hold", "port", "hold_max", "hold_window_ms", "observe")
+#: ``struct cfg`` (7 x u32, little endian on every Linux this runs on: x86-64 and aarch64).
+_CFG: Final[struct.Struct] = struct.Struct("<7I")
+CFG_FIELDS: Final[tuple[str, ...]] = (
+    "drop_target", "ack_hold", "port", "hold_max", "hold_window_ms", "observe", "fresh_ms",
+)
 #: ``struct stats`` (11 x u64).
 _STATS: Final[struct.Struct] = struct.Struct("<11Q")
 STATS_FIELDS: Final[tuple[str, ...]] = (
@@ -104,13 +111,16 @@ class TcConfig:
     hold_window_ms: int = ACK_HOLD_WINDOW_MS
     #: count (never drop) the server's partial ACKs on every arm, so the arms can be compared
     observe: bool = False
+    #: ``ack_hold2``'s fresh-head gate (0 = off, the original ``ack_hold``)
+    fresh_ms: int = 0
 
     @classmethod
     def for_trial(cls, trial: TrialConfig) -> TcConfig:
         """The config of ``trial``: its profile's forced drop, withholding iff its arm is ``ack_hold``,
         and the observe-only partial-ACK counters on every arm."""
         return cls(drop_target=trial.profile.drop_target, ack_hold=trial.recovery_arm in TC_RECOVERY_ARMS,
-                   observe=True)
+                   observe=True,
+                   fresh_ms=ACK_HOLD_FRESH_MS if trial.recovery_arm.gates_hold_on_fresh_head else 0)
 
     @property
     def is_idle(self) -> bool:
@@ -119,7 +129,7 @@ class TcConfig:
 
     def pack(self) -> bytes:
         return _CFG.pack(DROP_TARGET_CODES[self.drop_target], int(self.ack_hold), self.port, self.hold_max,
-                         self.hold_window_ms, int(self.observe))
+                         self.hold_window_ms, int(self.observe), self.fresh_ms)
 
     def hex_words(self) -> list[str]:
         """``bpftool map update ... value hex`` arguments."""
@@ -411,6 +421,7 @@ class AckHoldModel:
     s_tail_dropped: bool = False
     s_first_partial_timed: bool = False
     s_sisn: int | None = None
+    s_tack_ms: float | None = None  # the handshake-completing ACK's arrival (the C's flag 64)
 
     def _gso_skip(self, p: Segment) -> bool:
         if p.gso_segs <= 1:
@@ -448,9 +459,13 @@ class AckHoldModel:
         if (p.flags & TCP_SYN) and not (p.flags & TCP_ACK):
             self.s_isn, self.s_ch_end, self.s_held = p.seq, 0, 0
             self.s_have_ch = self.s_done = self.s_tail_dropped = self.s_first_partial_timed = False
-            self.s_sisn = None
+            self.s_sisn = self.s_tack_ms = None
             return False
-        if p.payload_len == 0 or self.s_isn is None or self.s_have_ch:
+        if self.s_isn is None or self.s_have_ch:
+            return False
+        if p.payload_len == 0:
+            if p.flags == TCP_ACK and self.s_tack_ms is None:
+                self.s_tack_ms = p.t_ms
             return False
         if p.seq != (self.s_isn + 1) & 0xFFFFFFFF:
             return False  # only the head carries the record header; a lone tail is never parsed
@@ -499,7 +514,8 @@ class AckHoldModel:
                 self.stats["first_partial_ack_ns"] = int(round(age_ms * 1e6))
         if not cfg.ack_hold:
             return False
-        if not only_timestamp_options(p.option_bytes()) or self.s_held >= cfg.hold_max:
+        stale = bool(cfg.fresh_ms) and (self.s_tack_ms is None or self.s_t0_ms - self.s_tack_ms >= cfg.fresh_ms)
+        if stale or not only_timestamp_options(p.option_bytes()) or self.s_held >= cfg.hold_max:
             self.stats["acks_passed_partial"] += 1
             return False
         if age_ms >= cfg.hold_window_ms:
