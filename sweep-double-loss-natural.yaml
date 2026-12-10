@@ -1,0 +1,44 @@
+# sweep-double-loss-natural.yaml: PRE-REGISTERED, file 2 of 2 (H3). Written and committed 2026-12-10 together
+# with sweep-double-loss-forced.yaml (which holds the full header: sequence, failure statements, disclosure),
+# BEFORE any trial of either file runs. Runs after file 1, in its own database.
+#
+# Cell: hybrid, RTT 100, Gilbert-Elliott burst-3 at 10 % loss. Arms: base (B) and ack_hold2 (A2) only, to
+# maximise co-loss events for the one comparison H3 makes.
+# Sizing: the base-only pilot gave 2 co-loss trials in 77 (about 2.6 %). The target of >= 100 co-loss trials
+# per arm would need about 3,800 trials per arm (about 3 h of VM), so it is NOT reachable in the time budget.
+# Expected: about 25-35 co-loss trials per arm. H3 is therefore expected to be underpowered. It is still tested
+# as written, and a failure is reported as a failure.
+# Stopping rule: SIGTERM 50 min after this file's start, or completion, whichever comes first. Only COMPLETE
+# waves are analysed (a wave = 50 repetitions of each arm).
+# If a harness guard aborts the sweep (e.g. CAPTURE_FAILURES), only the complete waves obtained are analysed.
+# If there are none, H3 is "not evaluable".
+#
+# H3 (fixed sequence position 4: reached only if H1, H2 and K pass): co-loss trials (ch_lost_count >= 2, or the
+#   ClientHello and the server flight both lost; the scripts/analyse_overnight.py definition):
+#   A2 non-inferior to B on median excess, margin +100 ms. Pass iff the upper 95 % bound of median(A2) - median(B)
+#   < +100 ms. Excess = handshake - median handshake of the same arm's no-loss trials in this cell
+#   (ch_lost_count = 0, sf_lost_count = 0, syn_phase_loss = 0), as in sweep-ackhold2-confirm.yaml.
+#   Bootstrap B = 2000, seed 20261211.
+# Descriptive: all-trial median / p90 / p99, tail-only trials, failures, withheld counts.
+recovery_arms: [base, ack_hold2]
+rto_min_us: 8000
+mtu: 1500
+latencies_ms: [100]
+jitter_ms: [0]
+losses_pct: [10]
+loss_burst_packets: 3
+bandwidth_mbit: null
+kex_configs: [hybrid]
+cert_profiles: [rsa2048]
+chain_depths: [2]
+client_hello_extra_bytes: 307
+client_fallback_x25519: true
+repetitions: 1500
+warmup: 4
+waves: 30
+pcap: true
+capture_packets: false
+loss_probe: true
+rtt_tolerance: {abs_ms: 15.0, rel: 0.10}
+trial_timeout_s: 20
+notes: "sweep-double-loss-natural.yaml: PRE-REGISTERED H3, GE burst-3 10 %, RTT 100, hybrid, B vs A2; Lima VM, timer keeper on, guestagent stopped"
