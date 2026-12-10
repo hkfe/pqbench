@@ -7,7 +7,14 @@ conditional excess, timer-band share with +-50 ms sensitivity, recovery-mode dis
 
 Usage:
   python -I scripts/analyse_overnight.py --M overnight-M.db --clean overnight-clean.db --N overnight-N.db \
+      [--run-id-M ID] [--run-id-clean ID] [--run-id-N ID] [--synctime M=0 --synctime clean=0 --synctime N=0] \
       [--json out.json] [--B 10000] [--seed 20261209] [--include-partial-waves]
+
+--run-id-*: analyse that run of the file (default: the latest run).  Pass it explicitly for the final report so
+a relaunched or stray run in the same file cannot be analysed by mistake; the run id is printed under Inputs.
+--synctime LABEL=K: the operator's SyncTime count for that file's window (`journalctl | grep -c SyncTime`
+after minus before).  It is the authoritative half of Q6's wall-clock check; when omitted the check is
+reported as PENDING (not supplied) and the report says so.
 
 Any of --M/--clean/--N may be omitted or point at a missing file: the tests that need it are reported
 as "not evaluable" and the report says why.  Markdown goes to stdout; every number goes to the JSON file.
@@ -16,9 +23,19 @@ Fixed analysis choices (stated here because the pre-registration leaves them ope
   * Trials analysed: measured (not warm-up), successful, in COMPLETE waves only (the stopping rule).
     A wave is complete when every planned cell holds all its repetitions//waves trials in that wave.
     --include-partial-waves is a development switch: it is printed as NOT CONFIRMATORY in the header.
+  * DEVIATION (labelled in the report): the pre-registration defines P4 (and S5-S7, "P4's statistic") over
+    "ALL measured trials (unconditional, no post-treatment selection)".  A failed trial has no handshake
+    time, so the test runs on the successful ones.  Because a failure can only be caused by the arm, the
+    report prints failed/measured per arm in every N 2 % / 5 % cell next to P4-S7, and a sensitivity line
+    that imputes every failed measured trial at trial_timeout_s (excess = timeout - baseline).  The
+    sensitivity is not part of the gatekeeping or the Holm family.
   * Excess baseline: the median handshake of the same RTT x kex x arm in the 0 % no-drop cell, from the
-    analysed trials (M: its own `none` cell; N: the clean run's cell).  The baseline is a fixed constant
-    in the bootstrap (it is part of the metric's definition, not of the comparison).
+    analysed trials (M: its own `none` cell; N: the clean run's cell).  The baseline is a FIXED constant in
+    the bootstrap, so the sampling error of the none-cell median is ignored.  That is mildly anti-conservative
+    where the CIs are narrow (the S3/S4 TOSTs); the report co-prints, for every M comparison, the bootstrap
+    SE of the two baseline medians combined (sqrt(se_x^2 + se_y^2)) so the reader can widen the interval.
+  * Timer band sensitivity: the pre-registration says "+-50 ms threshold sensitivity" without naming the
+    threshold, so BOTH cuts are varied, one at a time: lower 2*RTT + 150 -+ 50 ms, and upper 900 -+ 50 ms.
   * Median comparisons: estimate = difference of medians (Hodges-Lehmann shift co-reported); decision =
     percentile bootstrap (B resamples, each arm resampled independently WITHIN wave strata; N also within
     loss strata, P4 within RTT x loss x wave), one-sided at alpha: pass iff the upper 95 % bound < 0.
@@ -26,6 +43,10 @@ Fixed analysis choices (stated here because the pre-registration leaves them ope
   * S7 non-inferiority: pass iff the upper 95 % bound of mean(AF) - mean(R) < +5 ms.
   * S9 "RTT 20 and 100 pooled (stratified)": statistic = mean over RTT of the per-RTT median difference.
   * Holm: S1-S9 always form a family of 9; a test that cannot be evaluated enters with p = 1.
+  * P3 pools GE 2 % and 5 % within RTT as pre-registered; each arm's mix of the two differs, so the per-loss
+    n of each arm is printed in the P3 note column (and in the JSON).
+  * Q4 "restored to the default": compared with the default_us each process recorded in its recovery JSON
+    (getsockopt before the floor was set); 200000 us only where the JSON does not carry it (counted).
   * Invariant checks Q3-Q6 run on EVERY measured trial of a file (partial waves included: an executed trial
     that breaks an invariant is a harness fact whatever its wave); Q1/Q2 are comparisons and use complete waves.
   * Clopper-Pearson (Q1): one-sided 95 % upper bound (0/400 -> 0.75 %, as the pre-registration states).
@@ -118,10 +139,21 @@ class FileData:
     analysed: list[Row] = field(default_factory=list)
     partial_measured: int = 0
     include_partial: bool = False
+    run_id_explicit: bool = False
 
     @property
     def measured(self) -> list[Row]:
         return [r for r in self.all_rows if not r.warm]
+
+    @property
+    def kept_waves(self) -> set[int]:
+        return set(range(self.waves)) if self.include_partial else set(self.complete)
+
+    @property
+    def measured_kept(self) -> list[Row]:
+        """Measured trials in the analysed waves, failures INCLUDED (the pre-registered P4 population)."""
+        keep = self.kept_waves
+        return [r for r in self.all_rows if not r.warm and r.wave in keep]
 
 
 def cell_key(t: Any) -> tuple:
@@ -157,11 +189,40 @@ def load_file(label: str, path: str | None, *, include_partial: bool = False,
                 hs_ms=(t.handshake_ns / 1e6) if (t.success and t.handshake_ns) else None, t=t)
             for t in trials]
     complete = st.complete_waves(((cell_key(t), t.repetition_index) for t in trials), planned_cells(cfg), reps, waves)
-    fd = FileData(label, path, rid, run, cfg, waves, reps, rows, verifs, complete, include_partial=include_partial)
-    keep = set(range(waves)) if include_partial else set(complete)
+    fd = FileData(label, path, rid, run, cfg, waves, reps, rows, verifs, complete, include_partial=include_partial,
+                  run_id_explicit=run_id is not None)
+    keep = fd.kept_waves
     fd.analysed = [r for r in rows if not r.warm and r.success and r.hs_ms is not None and r.wave in keep]
     fd.partial_measured = sum(1 for r in rows if not r.warm and r.wave not in complete)
     return fd
+
+
+def recorded_default_us(raw_json: str | None) -> int | None:
+    """The TCP_RTO_MIN_US default the process read before setting a floor (recovery.default_us), if recorded."""
+    if not raw_json:
+        return None
+    try:
+        rec = json.loads(raw_json).get("recovery") or {}
+    except (ValueError, AttributeError):
+        return None
+    v = rec.get("default_us") if isinstance(rec, dict) else None
+    return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def baseline_se(fd: FileData, B: int = 1000, seed: int = st.DEFAULT_SEED) -> dict[tuple[int, str, str], float]:
+    """Bootstrap SE (ms) of each 0 % no-drop baseline median (reported, not propagated)."""
+    acc: dict[tuple[int, str, str], list[float]] = defaultdict(list)
+    for r in fd.analysed:
+        if r.drop == "none" and r.loss == 0:
+            acc[(r.rtt, r.kex, r.arm)].append(r.hs_ms)  # type: ignore[arg-type]
+    out = {}
+    for k, v in acc.items():
+        a = np.asarray(v, dtype=float)
+        if a.size < 2:
+            continue
+        rng = np.random.default_rng(st.seed_for(seed, "baseline-se/" + "/".join(map(str, k))))
+        out[k] = float(np.std(np.median(a[rng.integers(0, a.size, size=(B, a.size))], axis=1), ddof=1))
+    return out
 
 
 def baselines(fd: FileData) -> dict[tuple[int, str, str], float]:
@@ -228,9 +289,14 @@ def q(xs: list[float], p: float) -> float | None:
 
 
 class Analysis:
-    def __init__(self, M: FileData | None, C: FileData | None, N: FileData | None, *, B: int, seed: int) -> None:
+    def __init__(self, M: FileData | None, C: FileData | None, N: FileData | None, *, B: int, seed: int,
+                 synctime: dict[str, int] | None = None) -> None:
         self.M, self.C, self.N = M, C, N
         self.B, self.seed = B, seed
+        self.synctime = dict(synctime or {})
+        self.base_M: dict[tuple[int, str, str], float] = {}
+        self.base_C: dict[tuple[int, str, str], float] = {}
+        self.se_M: dict[tuple[int, str, str], float] = {}
         self.J: dict[str, Any] = {"prereg": "docs/swarm/PREREG-OVERNIGHT.md", "alpha": ALPHA, "bootstrap_B": B,
                                   "seed": seed}
         self.md: list[str] = []
@@ -252,10 +318,10 @@ class Analysis:
                 continue
             run = fd.run
             measured = fd.measured
-            rows.append([name, f"`{fd.path}`", fd.run_id, run.status, run.git_commit[:10], run.plan_seed,
+            rows.append([name, f"`{fd.path}`", f"{fd.run_id}" + ("" if fd.run_id_explicit else " (latest)"), run.status, run.git_commit[:10], run.plan_seed,
                          f"{len(fd.all_rows)} ({len(measured)} measured)",
                          f"{len(fd.complete)}/{fd.waves} {fd.complete}", fd.partial_measured])
-            jj[name] = {"path": fd.path, "run_id": fd.run_id, "status": run.status, "git_commit": run.git_commit,
+            jj[name] = {"path": fd.path, "run_id": fd.run_id, "run_id_explicit": fd.run_id_explicit, "status": run.status, "git_commit": run.git_commit,
                         "plan_seed": run.plan_seed, "started_at": run.started_at, "finished_at": run.finished_at,
                         "trials": len(fd.all_rows), "measured": len(measured), "waves_planned": fd.waves,
                         "complete_waves": fd.complete, "measured_in_partial_waves_excluded": fd.partial_measured,
@@ -305,6 +371,12 @@ class Analysis:
                                        "pass": not back,
                                        "note": "started_at is monotone in trial order; the authoritative check is "
                                                "the operator's `journalctl | grep -c SyncTime` before/after"}
+            if name in self.synctime:
+                k = self.synctime[name]
+                checks["Q6_synctime_operator"] = {"synctime_steps_in_window": k, "pass": k == 0}
+            else:
+                checks["Q6_synctime_operator"] = {"synctime_steps_in_window": None, "pass": None,
+                                                  "note": "PENDING: operator SyncTime count not supplied (--synctime)"}
             if name == "M":
                 bad5: Counter[str] = Counter()
                 n5 = 0
@@ -316,12 +388,15 @@ class Analysis:
                     if r.t.drop_done != want:
                         bad5[f"{r.kex}/{r.drop}/{r.arm}: drop_done={r.t.drop_done} (want {want})"] += 1
                 checks["Q5_drop_done"] = {"forced_trials": n5, "violations": dict(bad5), "pass": not bad5}
-            ok = all(c["pass"] for c in checks.values())
+            # a PENDING check (pass None: operator input not supplied) does not fail the file, but is shown
+            ok = all(c["pass"] is not False for c in checks.values())
+            pending = [cid for cid, c in checks.items() if c["pass"] is None]
             self.harness_ok[name] = ok
-            out[name] = {"checks": checks, "pass": ok}
+            out[name] = {"checks": checks, "pass": ok, "pending": pending}
             for cid, c in checks.items():
                 detail = {k: v for k, v in c.items() if k not in ("pass", "note")}
-                rows.append([name, cid, "PASS" if c["pass"] else "**FAIL**", json.dumps(detail, default=str)[:160]])
+                verdict = "PENDING (not supplied)" if c["pass"] is None else ("PASS" if c["pass"] else "**FAIL**")
+                rows.append([name, cid, verdict, json.dumps(detail, default=str)[:160]])
         self.p(table(["file", "check", "verdict", "detail"], rows))
         self.p()
         for name, ok in self.harness_ok.items():
@@ -329,6 +404,11 @@ class Analysis:
                 self.p(f"- **F6 applies to {name}**: {F_TEXT['F6']}")
         if self.harness_ok and all(self.harness_ok.values()):
             self.p("- F6 does not apply: every present file passes Q5/Q6.")
+        pend = [n for n, o in out.items() if o["pending"]]
+        if pend:
+            self.p(f"- **Q6 incomplete for {', '.join(pend)}**: the operator's SyncTime count (journalctl | grep -c "
+                   "SyncTime, after minus before the file's window) was not supplied; pass it with --synctime "
+                   "LABEL=K. The started_at monotonicity check alone cannot see a forward step.")
         self.p()
         self.J["harness"] = out
 
@@ -409,13 +489,15 @@ class Analysis:
                     continue
                 for r in bad:
                     self.safety_arm_fail[r.arm].add("Q3")
-                    if not self._no_partial(r):
+                    # the no-partial-ACK exclusion explains only a MISSING withhold (the withheld = 1 rule); a
+                    # withhold on a withheld = 0 rule is never explained by it
+                    if not rule.endswith("withheld = 1") or not self._no_partial(r):
                         self.q3_non_head[r.arm] += 1
                 byarm = dict(Counter(r.arm for r in bad))
                 vals = dict(Counter(str(r.t.server_acks_withheld) for r in bad))
                 head = sum(1 for r in bad if r.t.ch_head_lost)
                 nopa = sum(1 for r in bad if not r.t.ch_head_lost and r.t.server_partial_acks_seen == 0)
-                unexplained = [r.t.trial_id for r in bad if not self._no_partial(r)]
+                unexplained = [r.t.trial_id for r in bad if not rule.endswith("withheld = 1") or not self._no_partial(r)]
                 q3[f"{name}: {rule}"] = {"n": counts[rule], "violations": len(bad), "by_arm": byarm, "values": vals,
                                          "violations_with_ch_head_lost": head,
                                          "violations_without_partial_ack_seen": nopa,
@@ -447,29 +529,38 @@ class Analysis:
                 if not rs:
                     continue
                 bad: Counter[str] = Counter()
+                fallback = 0
                 for r in rs:
                     t = r.t
+                    c_def, s_def = recorded_default_us(t.client_json), recorded_default_us(t.server_json)
+                    if c_def is None:
+                        fallback += 1
                     if t.client_floor_before_restore_us != FLOOR_US:
                         bad["client floor != 8000"] += 1
-                    if t.client_rto_min_restored_us != DEFAULT_RTO_MIN_US:
-                        bad["client not restored to 200000"] += 1
+                    if t.client_rto_min_restored_us != (c_def if c_def is not None else DEFAULT_RTO_MIN_US):
+                        bad["client not restored to its recorded default"] += 1
                     if code in FLOOR_CS:
+                        if s_def is None:
+                            fallback += 1
                         if t.server_floor_before_restore_us != FLOOR_US:
                             bad["server floor != 8000"] += 1
-                        if t.server_rto_min_restored_us != DEFAULT_RTO_MIN_US:
-                            bad["server not restored to 200000"] += 1
+                        if t.server_rto_min_restored_us != (s_def if s_def is not None else DEFAULT_RTO_MIN_US):
+                            bad["server not restored to its recorded default"] += 1
                         if t.server_tcpi_unacked_at_restore != 0:
                             bad["server_tcpi_unacked_at_restore != 0"] += 1
                 prereg = code in FLOOR_ARMS_PREREG
                 if bad and prereg:
                     self.safety_arm_fail[code].add("Q4")
                 q4[f"{name}/{code}"] = {"n": len(rs), "violations": dict(bad), "pass": not bad,
-                                        "pre_registered_arm": prereg}
+                                        "pre_registered_arm": prereg,
+                                        "default_not_recorded_compared_with_200000": fallback}
                 q4_rows.append([name, code + ("" if prereg else " (not pre-registered)"), len(rs),
-                                json.dumps(dict(bad)) if bad else "-", "PASS" if not bad else "**FAIL**"])
+                                json.dumps(dict(bad)) if bad else "-", fallback, "PASS" if not bad else "**FAIL**"])
         out["Q4"] = {"arms": q4, "pass": all(v["pass"] for v in q4.values() if v["pre_registered_arm"]) if q4 else None}
-        self.p("**Q4 floor read-back and restore** (verdict counts F/Fc/AF only; guard floor arms shown for information)\n")
-        self.p(table(["file", "arm", "n", "violations", "verdict"], q4_rows))
+        self.p("**Q4 floor read-back and restore** (restored value compared with the default_us each process recorded "
+               "before setting the floor; verdict counts F/Fc/AF only; guard floor arms shown for information)\n")
+        self.p(table(["file", "arm", "n", "violations", "sockets with no recorded default (vs 200000)", "verdict"],
+                     q4_rows))
         self.p()
         self.J["safety"] = out
 
@@ -560,33 +651,94 @@ class Analysis:
             return "no complete wave in clean (N's excess baseline)"
         return None
 
+    def _base_se(self, res: st.ComponentResult, kex: str, rtt: int, x: str, y: str) -> st.ComponentResult:
+        """Co-report the baseline-median SE the fixed-baseline bootstrap ignores (sqrt(se_x^2 + se_y^2))."""
+        sx, sy = self.se_M.get((rtt, kex, x)), self.se_M.get((rtt, kex, y))
+        if sx is not None and sy is not None:
+            res.extra["baseline_se_combined_ms"] = math.hypot(sx, sy)
+            res.note = (res.note + " " if res.note else "") + f"baseline SE {math.hypot(sx, sy):.1f} ms (not in CI)"
+        return res
+
     def m_less(self, name: str, kex: str, drop: str, rtt: int, x: str, y: str) -> st.ComponentResult:
         why = self.m_unavailable()
         if why:
             return st.not_evaluable(name, "less", why)
-        return self._less(name, self.m_cell(kex, drop, rtt, x), self.m_cell(kex, drop, rtt, y), "excess",
-                          lambda r: r.wave)
+        return self._base_se(self._less(name, self.m_cell(kex, drop, rtt, x), self.m_cell(kex, drop, rtt, y),
+                                        "excess", lambda r: r.wave), kex, rtt, x, y)
 
     def m_tost(self, name: str, kex: str, drop: str, rtt: int, x: str, y: str, margin: float) -> st.ComponentResult:
         why = self.m_unavailable()
         if why:
             return st.not_evaluable(name, "tost", why)
-        return self._tost(name, self.m_cell(kex, drop, rtt, x), self.m_cell(kex, drop, rtt, y), "excess", margin,
-                          margin, lambda r: r.wave)
+        return self._base_se(self._tost(name, self.m_cell(kex, drop, rtt, x), self.m_cell(kex, drop, rtt, y),
+                                        "excess", margin, margin, lambda r: r.wave), kex, rtt, x, y)
 
     def n_tail(self, name: str, rtt: int, x: str, y: str) -> st.ComponentResult:
         why = self.n_unavailable()
         if why:
             return st.not_evaluable(name, "less", why)
-        return self._less(name, self.n_rows(x, rtt, tail_only), self.n_rows(y, rtt, tail_only), "excess",
-                          lambda r: (r.loss, r.wave))
+        xs, ys = self.n_rows(x, rtt, tail_only), self.n_rows(y, rtt, tail_only)
+        res = self._less(name, xs, ys, "excess", lambda r: (r.loss, r.wave))
+        per = {a: {f"{lo:g}": sum(1 for r in rows if r.loss == lo) for lo in sorted({r.loss for r in xs + ys})}
+               for a, rows in ((x, xs), (y, ys))}
+        res.extra["n_per_loss"] = per
+        res.note = (res.note + " " if res.note else "") + "n per loss %: " + "; ".join(
+            f"{a} " + ", ".join(f"{k}: {v}" for k, v in d.items()) for a, d in per.items())
+        return res
+
+    def n_failures(self, arm: str) -> dict[str, list[int]]:
+        """Per RTT/loss cell of N (loss > 0): [failed, measured] in the analysed waves."""
+        assert self.N is not None
+        out: dict[str, list[int]] = {}
+        for r in self.N.measured_kept:
+            if r.arm != arm or r.loss <= 0:
+                continue
+            c = out.setdefault(f"{r.rtt}/{r.loss:g}", [0, 0])
+            c[1] += 1
+            if not (r.success and r.hs_ms is not None):
+                c[0] += 1
+        return dict(sorted(out.items()))
+
+    def n_imputed(self, arm: str) -> list[Row]:
+        """Failed measured N trials of ``arm`` (loss > 0, analysed waves) with excess imputed at trial_timeout_s."""
+        assert self.N is not None
+        timeout_ms = 1000.0 * float(self.N.cfg.get("trial_timeout_s", 20.0) or 20.0)
+        out = []
+        for r in self.N.measured_kept:
+            if r.arm != arm or r.loss <= 0 or (r.success and r.hs_ms is not None):
+                continue
+            b = self.base_C.get((r.rtt, r.kex, r.arm))
+            if b is None:
+                continue
+            out.append(Row(arm=r.arm, kex=r.kex, rtt=r.rtt, loss=r.loss, drop=r.drop, wave=r.wave, warm=r.warm,
+                           success=False, hs_ms=timeout_ms, t=r.t, excess=timeout_ms - b))
+        return out
 
     def n_pop(self, name: str, x: str, y: str, margin: float = 0.0, kind: str = "less") -> st.ComponentResult:
         why = self.n_unavailable()
         if why:
             return st.not_evaluable(name, kind, why)
-        return self._less(name, self.n_rows(x), self.n_rows(y), "excess", lambda r: (r.rtt, r.loss, r.wave),
-                          stat="mean", margin=margin, kind=kind)
+        strat = lambda r: (r.rtt, r.loss, r.wave)  # noqa: E731
+        res = self._less(name, self.n_rows(x), self.n_rows(y), "excess", strat, stat="mean", margin=margin,
+                         kind=kind)
+        fx, fy = self.n_failures(x), self.n_failures(y)
+        res.extra["failed_measured_per_cell"] = {x: fx, y: fy}
+        kx, ky = sum(v[0] for v in fx.values()), sum(v[0] for v in fy.values())
+        nx, ny = sum(v[1] for v in fx.values()), sum(v[1] for v in fy.values())
+        res.note = (res.note + " " if res.note else "") + (
+            f"DEVIATION: successful trials only (failed/measured {x} {kx}/{nx}, {y} {ky}/{ny})")
+        ix, iy = self.n_imputed(x), self.n_imputed(y)
+        if ix or iy:
+            sens = self._less(name + " [sensitivity: failures imputed at trial_timeout_s]", self.n_rows(x) + ix,
+                              self.n_rows(y) + iy, "excess", strat, stat="mean", margin=margin, kind=kind)
+            res.extra["sensitivity_failures_imputed_at_timeout"] = {
+                "estimate": sens.estimate, "ci_high_95": sens.ci_high, "p": sens.p, "status": sens.status,
+                "imputed_x": len(ix), "imputed_y": len(iy)}
+            res.note += (f"; sensitivity with failures at timeout: diff {f(sens.estimate)} ms, "
+                         f"upper {f(sens.ci_high)}, {sens.status}")
+        else:
+            res.extra["sensitivity_failures_imputed_at_timeout"] = {"note": "no failed measured trial: identical"}
+        return res
 
     # --- hypotheses ---
     def primary(self) -> dict[str, st.CompositeResult]:
@@ -664,6 +816,7 @@ class Analysis:
             self.p()
         self.J["primary"] = {k: v.to_json() for k, v in P.items()}
         self.J["gatekeeping"] = gate
+        self.p4_deviation()
 
         S = self.secondary()
         h = st.holm({k: v.p for k, v in S.items()}, ALPHA)
@@ -683,6 +836,30 @@ class Analysis:
             self.p()
         self.J["secondary"] = {k: {**v.to_json(), "holm": h[k]} for k, v in S.items()}
         self.failure_criteria(P, gate, S, h)
+
+    def p4_deviation(self) -> None:
+        """The labelled P4/S5-S7 trial-selection deviation: failed/measured per arm per N 2 % / 5 % cell."""
+        if self.N is None:
+            return
+        self.p("**DEVIATION from the pre-registration (P4, S5, S6, S7).** The pre-registered population is ALL "
+               "measured trials of the 2 % and 5 % cells (unconditional). A failed trial has no handshake time, so "
+               "the tests above use the successful ones; since only the arm can cause a failure, this can drop "
+               "an arm's worst outcomes. Failed / measured per arm and cell (analysed waves), and the sensitivity "
+               "that imputes each failure at trial_timeout_s "
+               f"({float(self.N.cfg.get('trial_timeout_s', 20.0) or 20.0):g} s), are in the component notes above "
+               "and here:\n")
+        cells = sorted({f"{r.rtt}/{r.loss:g}" for r in self.N.measured_kept if r.loss > 0},
+                       key=lambda c: tuple(float(x) for x in c.split("/")))
+        rows, jj = [], {}
+        for a in ("B", "A", "F", "AF", "R"):
+            fc = self.n_failures(a)
+            if not fc:
+                continue
+            jj[a] = fc
+            rows.append([a] + [f"{fc[c][0]}/{fc[c][1]}" if c in fc else "-" for c in cells])
+        self.p(table(["arm"] + [f"RTT/loss {c} %: failed/measured" for c in cells], rows))
+        self.p()
+        self.J["p4_selection_deviation"] = jj
 
     def failure_criteria(self, P: dict[str, st.CompositeResult], gate: list[dict[str, str]],
                          S: dict[str, st.CompositeResult], h: dict[str, dict[str, Any]]) -> None:
@@ -860,7 +1037,8 @@ class Analysis:
         if why:
             self.p(f"> {why}. Descriptive only.\n")
         self.p("Excess = handshake minus the clean run's median for the same RTT x arm. Timer band: "
-               "2*RTT + 150 < excess < 900 ms, with the lower cut moved -50 / +50 ms (sensitivity); 95 % "
+               "2*RTT + 150 < excess < 900 ms; sensitivity (the pre-registration does not name the threshold, so "
+               "both are varied, one at a time): lower cut -50 / +50 ms, upper cut 850 / 950 ms; 95 % "
                "Clopper-Pearson interval. Tail-only: ch_tail_lost = 1, ch_lost_count = 1, sf_lost_count = 0, "
                "syn_phase_loss = 0. Server-tail-only: sf_tail_lost = 1, sf_lost_count = 1, ch_lost_count = 0. "
                "The **mean** column is the P4 statistic (a mean by design).\n")
@@ -877,6 +1055,8 @@ class Analysis:
                     k, n = st.band_share(xs, rtt)
                     km, _ = st.band_share(xs, rtt, shift_ms=-50)
                     kp, _ = st.band_share(xs, rtt, shift_ms=+50)
+                    ku_lo, _ = st.band_share(xs, rtt, upper_ms=850.0)
+                    ku_hi, _ = st.band_share(xs, rtt, upper_ms=950.0)
                     lo, hi = st.clopper_pearson(k, n)
                     to = [r for r in rs if tail_only(r)]
                     so = [r for r in rs if server_tail_only(r)]
@@ -885,15 +1065,18 @@ class Analysis:
                         "n": n, "median": st.median(xs), "p90": q(xs, 0.9), "p95": q(xs, 0.95), "p99": q(xs, 0.99),
                         "mean": float(np.mean(xs)), "band": {"k": k, "n": n, "share": k / n, "cp95": [lo, hi]},
                         "band_minus50": {"k": km, "share": km / n}, "band_plus50": {"k": kp, "share": kp / n},
+                        "band_upper850": {"k": ku_lo, "share": ku_lo / n},
+                        "band_upper950": {"k": ku_hi, "share": ku_hi / n},
                         "tail_only": {"n": len(to), "median": st.median([r.excess for r in to]),
                                       "pi": len(to) / n, "undetermined": und},
                         "server_tail_only": {"n": len(so), "median": st.median([r.excess for r in so])}}
                     rows.append([rtt, f"{loss:g}", a, n, f(st.median(xs)), f(q(xs, 0.9)), f(q(xs, 0.95)), f(q(xs, 0.99)),
                                  f(float(np.mean(xs)), 2), f"{pct(k, n)} [{100 * lo:.2f}, {100 * hi:.2f}]",
-                                 f"{pct(km, n)} / {pct(kp, n)}", f"{len(to)} ({pct(len(to), n, 1)} %)",
+                                 f"{pct(km, n)} / {pct(kp, n)}", f"{pct(ku_lo, n)} / {pct(ku_hi, n)}",
+                                 f"{len(to)} ({pct(len(to), n, 1)} %)",
                                  f(st.median([r.excess for r in to])), len(so), f(st.median([r.excess for r in so]))])
         self.p(table(["RTT", "loss %", "arm", "n", "median", "p90", "p95", "p99", "mean (P4 stat)",
-                      "band % [95 % CI]", "band % at -50 / +50", "tail-only n (pi)", "tail-only median",
+                      "band % [95 % CI]", "band % lower -50 / +50", "band % upper 850 / 950", "tail-only n (pi)", "tail-only median",
                       "srv-tail-only n", "srv-tail-only median"], rows))
         self.p()
         self.p("Single-segment-hello analogue: absent (N is hybrid only).\n")
@@ -958,9 +1141,12 @@ class Analysis:
                 self.p(f"- **{name} missing**: every test that needs it is reported as not evaluable.")
         self.p()
         if self.M is not None:
-            attach_excess(self.M, baselines(self.M))
+            self.base_M = baselines(self.M)
+            self.se_M = baseline_se(self.M, seed=self.seed)
+            attach_excess(self.M, self.base_M)
+            self.J["M_baseline_se_ms"] = {f"{k[0]}/{k[1]}/{k[2]}": v for k, v in self.se_M.items()}
         if self.C is not None:
-            cb = baselines(self.C)
+            cb = self.base_C = baselines(self.C)
             attach_excess(self.C, cb)
             self.J["clean_baselines_ms"] = {f"{k[0]}/{k[1]}/{k[2]}": v for k, v in cb.items()}
             if self.N is not None:
@@ -989,14 +1175,28 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", default="overnight-analysis.json", help="where to write the JSON blob")
     ap.add_argument("--B", type=int, default=st.DEFAULT_B)
     ap.add_argument("--seed", type=int, default=st.DEFAULT_SEED)
+    ap.add_argument("--run-id-M", type=int, default=None, help="run id in the M file (default: latest)")
+    ap.add_argument("--run-id-clean", type=int, default=None, help="run id in the clean file (default: latest)")
+    ap.add_argument("--run-id-N", type=int, default=None, help="run id in the N file (default: latest)")
+    ap.add_argument("--synctime", action="append", default=[], metavar="LABEL=K",
+                    help="operator SyncTime count in the file's window (LABEL is M, clean or N); repeatable")
     ap.add_argument("--include-partial-waves", action="store_true",
                     help="DEVELOPMENT ONLY: include trials of incomplete waves (not confirmatory)")
     a = ap.parse_args(argv)
+    sync: dict[str, int] = {}
+    for item in a.synctime:
+        label, sep, val = item.partition("=")
+        if not sep or label not in ("M", "clean", "N"):
+            ap.error(f"--synctime expects M=K, clean=K or N=K (got {item!r})")
+        try:
+            sync[label] = int(val)
+        except ValueError:
+            ap.error(f"--synctime count must be an integer (got {item!r})")
     ip = a.include_partial_waves
-    M = load_file("M", a.m, include_partial=ip)
-    C = load_file("clean", a.clean, include_partial=ip)
-    N = load_file("N", a.n, include_partial=ip)
-    md, J = Analysis(M, C, N, B=a.B, seed=a.seed).run()
+    M = load_file("M", a.m, include_partial=ip, run_id=a.run_id_M)
+    C = load_file("clean", a.clean, include_partial=ip, run_id=a.run_id_clean)
+    N = load_file("N", a.n, include_partial=ip, run_id=a.run_id_N)
+    md, J = Analysis(M, C, N, B=a.B, seed=a.seed, synctime=sync).run()
     print(md)
     Path(a.json).write_text(json.dumps(J, indent=1, default=_jsonable, allow_nan=True))
     print(f"\n_JSON with every number: `{a.json}`_")

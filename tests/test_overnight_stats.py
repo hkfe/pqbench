@@ -233,14 +233,15 @@ def _write_db(path: Path, cfg: dict[str, Any], gen: Any, *, truncate_after: int 
                                     repo.close()
                                     return
                                 rep = wave * pw + i
-                                extra = gen(lat, loss, drop, kex, arm, rng)
-                                repo.insert_trial(Trial(
+                                kw: dict[str, Any] = dict(
                                     run_id=rid, profile_id=pid, latency_ms=float(lat), jitter_ms=0.0,
                                     loss_pct=float(loss), mtu=1500, configured_rtt_ms=float(lat), kex_group=kex,
                                     cert_profile="rsa2048", chain_depth=2, recovery_arm=arm, repetition_index=rep,
                                     is_warmup=rep < cfg["warmup"], started_at=f"2026-12-09T23:{n // 600:02d}:"
                                     f"{(n // 10) % 60:02d}.{n % 10}Z", success=True,
-                                    drop_target=None if drop == "none" else drop, tc_gso_skipped=0, **extra))
+                                    drop_target=None if drop == "none" else drop, tc_gso_skipped=0)
+                                kw.update(gen(lat, loss, drop, kex, arm, rng))
+                                repo.insert_trial(Trial(**kw))
                                 n += 1
     repo.close()
 
@@ -372,3 +373,96 @@ def test_cli_writes_json(synthetic: dict[str, Path], capsys: pytest.CaptureFixtu
     J = json.loads(out.read_text())
     assert J["bootstrap_B"] == 100 and "primary" in J
     assert "# Overnight combined-interventions sweep" in capsys.readouterr().out
+
+
+# ---- review fixes: P4 selection deviation, Q4 recorded default, Q3 rule scope, CLI run id / SyncTime --------
+
+
+def test_p4_reports_failures_and_timeout_sensitivity(synthetic: dict[str, Path], tmp_path: Path) -> None:
+    mod = _load_script()
+    calls = {"n": 0}
+
+    def gen(lat: float, loss: float, drop: str, kex: str, arm: str, rng: random.Random) -> dict[str, Any]:
+        d = _gen_n(lat, loss, drop, kex, arm, rng)
+        if arm == "ack_hold_tlp_floor_cs" and loss == 5.0 and lat == 20.0:
+            calls["n"] += 1
+            if 2 <= calls["n"] <= 7:  # six measured failures in wave 0 (rep 0 is the warm-up): < 0.5 % of the file
+                d.update(success=False, handshake_ns=None, error_kind="timeout")
+        return d
+
+    ncfg = {"latencies_ms": [20.0, 100.0], "jitter_ms": [0.0], "kex_configs": ["hybrid"], "warmup": 1,
+            "losses_pct": [2.0, 5.0], "recovery_arms": ARMS7, "repetitions": 60, "waves": 3, "trial_timeout_s": 20}
+    _write_db(tmp_path / "Nf.db", ncfg, gen)
+    C = mod.load_file("clean", str(synthetic["C"]))
+    N = mod.load_file("N", str(tmp_path / "Nf.db"))
+    md, J = mod.Analysis(None, C, N, B=200, seed=1).run()
+    assert J["harness"]["N"]["pass"]
+    p4 = J["primary"]["P4"]["components"][0]
+    assert p4["failed_measured_per_cell"]["AF"]["20/5"] == [6, 60 * 1 - 1]
+    assert p4["failed_measured_per_cell"]["B"]["20/5"][0] == 0
+    sens = p4["sensitivity_failures_imputed_at_timeout"]
+    assert sens["imputed_x"] == 6 and sens["imputed_y"] == 0
+    assert sens["estimate"] > p4["estimate"] + 100  # six 20 s failures dominate the mean
+    assert "DEVIATION" in p4["note"] and "DEVIATION from the pre-registration" in md
+    assert J["p4_selection_deviation"]["AF"]["20/5"] == [6, 59]
+    # S5/S6/S7 carry the same accounting
+    assert "failed_measured_per_cell" in J["secondary"]["S7"]["components"][0]
+    # P3: per-loss n visible; band: both cuts varied
+    assert set(J["primary"]["P3"]["components"][0]["n_per_loss"]["AF"]) == {"2", "5"}
+    assert "band_upper850" in J["metrics_N"]["cells"]["20/2.0/B"]
+
+
+def test_recorded_default_us() -> None:
+    mod = _load_script()
+    assert mod.recorded_default_us(json.dumps({"recovery": {"default_us": 150000}})) == 150000
+    assert mod.recorded_default_us(json.dumps({"recovery": {"default_us": None}})) is None
+    assert mod.recorded_default_us(None) is None and mod.recorded_default_us("not json") is None
+
+
+def test_q4_uses_recorded_default_and_q3_scope(tmp_path: Path) -> None:
+    mod = _load_script()
+
+    def gen(lat: float, loss: float, drop: str, kex: str, arm: str, rng: random.Random) -> dict[str, Any]:
+        d = _gen_m(lat, loss, drop, kex, arm, rng)
+        if arm == "tlp_floor_cs":  # restored to 200000, but the process recorded a 150000 default
+            d["client_json"] = json.dumps({"recovery": {"default_us": 150000}})
+        if arm == "ack_hold_tlp_floor_cs":  # restored to the recorded (non-200000) default: fine
+            d["client_json"] = json.dumps({"recovery": {"default_us": 150000}})
+            d["client_rto_min_restored_us"] = 150000
+        if arm == "base" and kex == "hybrid" and drop == "ch_seg1":
+            d["server_acks_withheld"] = 1  # a withhold where none is allowed; head lost, but that excuses nothing
+        return d
+
+    cfg = {"latencies_ms": [20.0, 100.0], "jitter_ms": [0.0], "kex_configs": ["classical", "hybrid"], "warmup": 1,
+           "losses_pct": [0.0], "drop_targets": ["none", "ch_seg1", "ch_seg2", "srv_tail"],
+           "recovery_arms": ["base", "ack_hold", "tlp_floor_cs", "ack_hold_tlp_floor_cs"], "repetitions": 12,
+           "waves": 2}
+    _write_db(tmp_path / "M.db", cfg, gen)
+    a = mod.Analysis(mod.load_file("M", str(tmp_path / "M.db")), None, None, B=100, seed=1)
+    _, J = a.run()
+    q4 = J["safety"]["Q4"]["arms"]
+    assert q4["M/F"]["violations"] == {"client not restored to its recorded default": 12 * 2 * 4 * 2 - 2 * 4 * 2}
+    assert q4["M/AF"]["pass"] and q4["M/AF"]["default_not_recorded_compared_with_200000"] > 0  # server side
+    rule = J["safety"]["Q3"]["rules"]["M: non-ack_hold arms: withheld = 0"]
+    assert rule["violations"] == len(rule["unexplained_trial_ids"]) > 0
+    assert a.q3_non_head["B"] == rule["violations"]
+
+
+def test_cli_run_id_and_synctime(synthetic: dict[str, Path], capsys: pytest.CaptureFixture[str]) -> None:
+    mod = _load_script()
+    out = synthetic["dir"] / "out2.json"
+    assert mod.main(["--M", str(synthetic["M"]), "--run-id-M", "1", "--synctime", "M=0", "--json", str(out),
+                     "--B", "50"]) == 0
+    J = json.loads(out.read_text())
+    assert J["inputs"]["M"]["run_id"] == 1 and J["inputs"]["M"]["run_id_explicit"] is True
+    assert J["harness"]["M"]["checks"]["Q6_synctime_operator"]["pass"] is True
+    capsys.readouterr()
+    assert mod.main(["--M", str(synthetic["M"]), "--json", str(out), "--B", "50"]) == 0
+    md = capsys.readouterr().out
+    J = json.loads(out.read_text())
+    assert J["harness"]["M"]["checks"]["Q6_synctime_operator"]["pass"] is None
+    assert J["harness"]["M"]["pass"] and "Q6 incomplete for M" in md and "1 (latest)" in md
+    assert mod.main(["--M", str(synthetic["M"]), "--synctime", "M=2", "--json", str(out), "--B", "50"]) == 0
+    assert json.loads(out.read_text())["harness"]["M"]["pass"] is False
+    with pytest.raises(SystemExit):
+        mod.main(["--synctime", "X=1"])
