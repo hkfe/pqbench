@@ -73,6 +73,18 @@ impl Handshaker for ServerHandshaker {
 
         // 2. Configuration and bind (errors here → Err → exit 2, no READY line).
         let (cfg, chain) = build_server_config(self.config.kex, &self.cert_dir)?;
+        // PRELIMINARY prototype (docs/swarm/prelim/PRELIM-SRV-TRAILER.md), not an arm: with
+        // PQBENCH_SRV_TRAILER=1 in the environment the server sends one ack-eliciting 0.5-RTT
+        // application-data record (1 byte of plaintext) in its OWN segment right after its first
+        // flight, so a lost flight tail shows up at the client as a SACK hole. Unset = unchanged.
+        let trailer = srv_trailer_enabled();
+        let cfg = if trailer {
+            let mut c = (*cfg).clone();
+            c.send_half_rtt_data = true;
+            Arc::new(c)
+        } else {
+            cfg
+        };
         // Pay aws-lc's one-time RNG seeding (~16 ms) here, before READY, so it can never
         // land inside the timed ClientHello -> first-flight window. See `warm_up_crypto`.
         let _crypto_warm_up = warm_up_crypto(cfg.crypto_provider());
@@ -198,7 +210,11 @@ impl Handshaker for ServerHandshaker {
         };
 
         // 4. Handshake.
-        let hs = drive_handshake(&mut conn, &mut *io, deadline, timeout);
+        let hs = if trailer {
+            drive_handshake_with_trailer(&mut conn, &mut *io, deadline, timeout)
+        } else {
+            drive_handshake(&mut conn, &mut *io, deadline, timeout)
+        };
         let handshake_end = Instant::now();
         let snap = counters.snapshot();
         result.read_calls = snap.read_calls;
@@ -277,4 +293,66 @@ impl Handshaker for ServerHandshaker {
             }
         }
     }
+}
+
+/// `PQBENCH_SRV_TRAILER=1` (PRELIMINARY prototype only; see `ServerHandshaker::run`).
+fn srv_trailer_enabled() -> bool {
+    std::env::var_os("PQBENCH_SRV_TRAILER").is_some_and(|v| v == "1")
+}
+
+/// `drive_handshake` for the server-flight trailer prototype: identical I/O, except that right after
+/// the first write round (the server's whole first flight, ServerHello..Finished) it queues one byte
+/// of half-RTT application data and writes that record in a separate `write()` (TCP_NODELAY is set,
+/// so it leaves as its own segment behind the flight), exactly once per connection.
+fn drive_handshake_with_trailer(
+    conn: &mut rustls::ServerConnection,
+    io: &mut dyn crate::transport::ReadWrite,
+    deadline: Instant,
+    budget: std::time::Duration,
+) -> Result<(), PqbenchError> {
+    use std::io::Write;
+    let map = |e: std::io::Error| PqbenchError::from_io(e, budget);
+    let mut wrote = false;
+    let mut trailer_sent = false;
+    while conn.is_handshaking() {
+        if Instant::now() >= deadline {
+            return Err(PqbenchError::Timeout(budget));
+        }
+        while conn.wants_write() {
+            if conn.write_tls(io).map_err(map)? > 0 {
+                wrote = true;
+            }
+        }
+        io.flush().map_err(map)?;
+        if wrote && !trailer_sent {
+            trailer_sent = true;
+            conn.writer().write_all(&[0u8]).map_err(map)?;
+            let mut n = 0;
+            while conn.wants_write() {
+                n += conn.write_tls(io).map_err(map)?;
+            }
+            io.flush().map_err(map)?;
+            eprintln!("srv_trailer: {n} bytes after the first flight");
+        }
+        if !conn.is_handshaking() {
+            break;
+        }
+        if conn.wants_read() {
+            let n = conn.read_tls(io).map_err(map)?;
+            if n == 0 {
+                return Err(map(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "peer closed during the handshake",
+                )));
+            }
+            if let Err(e) = conn.process_new_packets() {
+                let _ = conn.write_tls(io);
+                return Err(PqbenchError::Tls(e));
+            }
+        }
+    }
+    while conn.wants_write() {
+        conn.write_tls(io).map_err(map)?;
+    }
+    io.flush().map_err(map)
 }

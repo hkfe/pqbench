@@ -1,0 +1,27 @@
+# PRELIMINARY / exploratory (not pre-registered): ClientHello size emulation, MLKEM-INTERNAL-VARIANTS.md section 6.
+# Target T1b: ClientHello 1653 B = classical X25519 hello (220 B) + client_hello_extra_bytes 1433.
+# Forced tail drop (ch_seg2) and GE burst-2 2 % loss, crossed with none / 0 %; arms base and ack_hold2.
+# Each target runs as its own parallel worker (--worker-id), own --db. n = 100 per cell (5 waves x 20).
+recovery_arms: [base, ack_hold2]
+rto_min_us: 8000
+drop_targets: [none, ch_seg2]
+mtu: 1500
+latencies_ms: [20, 100]
+jitter_ms: [0]
+losses_pct: [0, 2]
+loss_burst_packets: 2
+bandwidth_mbit: null
+kex_configs: [classical]
+cert_profiles: [rsa2048]
+chain_depths: [2]
+client_hello_extra_bytes: 1433
+client_fallback_x25519: true
+repetitions: 100
+warmup: 2
+waves: 5
+pcap: true
+capture_packets: false
+loss_probe: false
+rtt_tolerance: {abs_ms: 15.0, rel: 0.10}
+trial_timeout_s: 20
+notes: "sweep-prelim-var-T1b.yaml: PRELIMINARY variant-size emulation, CH 1653 B (classical + 1433), forced ch_seg2 x GE2%, base/ack_hold2; Lima VM"
