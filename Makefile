@@ -16,8 +16,9 @@ PORT       ?= 8787
 
 BPF_SRC     = bpf/pqtc.bpf.c
 BPF_OBJ     = bpf/build/pqtc.bpf.o
+BPF_OBJ_L3  = bpf/build/pqtc_l3.bpf.o
 
-.PHONY: help venv build-core bpf test-core certs test check-env check-env-full smoke sweep sweep-dry-run analyse analyze list-runs watch watch-demo clean
+.PHONY: help venv build-core bpf bpf-l3 test-core certs test check-env check-env-full smoke sweep sweep-dry-run analyse analyze list-runs watch watch-demo clean
 
 help:
 	@echo "make venv           create .venv with SYS_PYTHON=$(SYS_PYTHON) (>= 3.11 required) and install pqbench (editable) with test deps"
@@ -45,6 +46,13 @@ build-core:
 	@ls -l $(CORE_BIN)
 
 bpf: $(BPF_OBJ)
+
+# the same programs for an L3 device without a link-layer header (a TUN such as tailscale0)
+bpf-l3: $(BPF_OBJ_L3)
+
+$(BPF_OBJ_L3): $(BPF_SRC)
+	mkdir -p $(dir $(BPF_OBJ_L3))
+	clang -O2 -g -Wall -Werror -target bpf -DPQTC_L3 -I/usr/include/$$(uname -m)-linux-gnu -c $(BPF_SRC) -o $(BPF_OBJ_L3)
 
 $(BPF_OBJ): $(BPF_SRC)
 	mkdir -p $(dir $(BPF_OBJ))
