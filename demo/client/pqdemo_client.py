@@ -44,8 +44,9 @@ import tlsgroups  # noqa: E402
 
 DROP_SRC = REPO / "scripts" / "realnet" / "rn_drop.bpf.c"
 MODES = ["classical", "pq-baseline", "pq-ack2"]
-MODE_GROUPS = {"classical": "X25519", "pq-baseline": "X25519MLKEM768:X25519", "pq-ack2": "X25519MLKEM768:X25519"}
-# ^ the PQ modes send OpenSSL 3.5's default key shares (X25519MLKEM768 + X25519), like the real-server test
+# The PQ modes keep OpenSSL 3.5's DEFAULT ClientHello (key shares X25519MLKEM768 + X25519, about 1.5 kB),
+# exactly what the real-server test measured; classical offers X25519 only (about 0.3 kB).
+MODE_GROUPS = {"classical": "X25519", "pq-baseline": None, "pq-ack2": None}
 SNI = "pqdemo.local"
 TIMEOUT_S = 10.0
 
@@ -75,6 +76,7 @@ class Dropper:
         self.pin = Path(f"/sys/fs/bpf/pqdemo_drop_{iface}")
         self.obj = build_dir / "rn_drop.bpf.o"
         self.created_clsact = False
+        self.old_gso_segs: str | None = None
         if not self.obj.exists():
             build_dir.mkdir(parents=True, exist_ok=True)
             sh(["clang", "-O2", "-g", "-Wall", "-Werror", "-target", "bpf", f"-I/usr/include/{os.uname().machine}-linux-gnu",
@@ -94,11 +96,27 @@ class Dropper:
         sh(["tc", "filter", "add", "dev", self.iface, "egress", "pref", str(self.pref), "bpf", "da", "pinned",
             str(self.pin / "rn_egress")])
         self.set(0, 0)
+        self.ensure()
         log(f"rn_drop attached: dev {self.iface} egress pref {self.pref}")
 
+    def gso_segs(self) -> str:
+        link = sh(["ip", "-d", "link", "show", "dev", self.iface]).stdout.split()
+        return link[link.index("gso_max_segs") + 1] if "gso_max_segs" in link else "65535"
+
     def ensure(self) -> None:
+        """Attached, and one skb = one TCP segment at the tc hook.
+
+        With GSO "off" the stack still hands tc egress multi-segment skbs (they are split later), and
+        rn_drop passes those untouched. gso_max_segs 1 makes every skb one segment, as rs_client.py does.
+        It is re-checked before every drop connection because another tool may restore it meanwhile.
+        """
         if not self.attached():
             self.attach()
+        cur = self.gso_segs()
+        if cur != "1":
+            if self.old_gso_segs is None:
+                self.old_gso_segs = cur
+            sh(["ip", "link", "set", "dev", self.iface, "gso_max_segs", "1"])
 
     def detach(self, quiet: bool = False) -> None:
         sh(["tc", "filter", "del", "dev", self.iface, "egress", "pref", str(self.pref)], check=False)
@@ -109,6 +127,12 @@ class Dropper:
             if not left.strip():
                 sh(["tc", "qdisc", "del", "dev", self.iface, "clsact"], check=False)
                 self.created_clsact = False
+        if self.old_gso_segs is not None and not quiet:
+            # restore only if no other drop tool (e.g. realnet's rn_drop at pref 4917) still relies on it
+            others = sh(["tc", "filter", "show", "dev", self.iface, "egress"], check=False).stdout.strip()
+            if not others:
+                sh(["ip", "link", "set", "dev", self.iface, "gso_max_segs", self.old_gso_segs], check=False)
+                self.old_gso_segs = None
         if not quiet:
             log(f"rn_drop detached from {self.iface}")
 
@@ -290,7 +314,8 @@ class Client:
             ctx = ssl.create_default_context(cafile=str(ca))
             ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
             ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-            tlsgroups.set_groups(ctx, MODE_GROUPS[m])
+            if MODE_GROUPS[m]:
+                tlsgroups.set_groups(ctx, MODE_GROUPS[m])
             self.ctx[m] = ctx
 
     def fetch_ca(self) -> Path:

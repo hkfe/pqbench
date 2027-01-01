@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import socket
 import ssl
@@ -87,6 +88,8 @@ class AckHold:
         if l3 != ("l3" in self.obj.name):
             raise SystemExit(f"{self.iface} l3={l3} but object {self.obj.name}: build the matching object")
         self.detach(quiet=True, keep_clsact=True)
+        if not os.path.ismount("/sys/fs/bpf"):  # `ip netns exec` remounts /sys without bpffs
+            sh(["mount", "-t", "bpf", "bpf", "/sys/fs/bpf"])
         rs.PIN.mkdir(parents=True)
         sh([rs.bpftool(), "prog", "loadall", str(self.obj), str(rs.PIN / "progs"), "pinmaps", str(rs.PIN / "maps"),
             "type", "classifier"])
