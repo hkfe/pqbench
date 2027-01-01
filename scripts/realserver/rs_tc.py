@@ -130,6 +130,7 @@ def cmd_attach(a: argparse.Namespace) -> int:
         raise SystemExit(f"{a.iface} has a link-layer header: use the default object, not {obj}")
     if PIN.exists():
         raise SystemExit(f"{PIN} exists: detach first")
+    PIN.mkdir(parents=True)
     sh([bpftool(), "prog", "loadall", str(obj), str(PIN / "progs"), "pinmaps", str(PIN / "maps"), "type",
         "classifier"])
     qdiscs = sh([tc(), "qdisc", "show", "dev", a.iface]).stdout

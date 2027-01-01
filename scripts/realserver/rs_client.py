@@ -46,6 +46,9 @@ def condition_order(n_drop: int, n_ctl: int, seed: int, block: int) -> list[str]
 def handshake(ip: str, port: int, sport: int, ca: str, sni: str, iface: str) -> dict:
     res: dict = {"ok": False, "error": None, "version": None, "cipher": None, "group": None}
     ctx = ssl.create_default_context(cafile=ca)
+    # Python >= 3.13 sets VERIFY_X509_STRICT, which rejects the rcgen test chain (no Authority Key
+    # Identifier). Chain and hostname are still verified; only that RFC 5280 strictness is dropped.
+    ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
     raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         raw.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
