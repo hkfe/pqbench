@@ -3,3 +3,4 @@ certs/
 *.o
 __pycache__/
 state/
+server.conf

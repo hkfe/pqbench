@@ -329,6 +329,7 @@ class Client:
             ctx = ssl.create_default_context(cafile=str(ca))
             ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
             ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            ctx.set_alpn_protocols(["h2", "http/1.1"])  # as browsers and apps do (the server ignores it)
             if MODE_GROUPS[m]:
                 tlsgroups.set_groups(ctx, MODE_GROUPS[m])
             self.ctx[m] = ctx
