@@ -73,10 +73,10 @@ def classify(e: BaseException) -> str:
     return f"os:{type(e).__name__}"
 
 
-def handshake_bio(host: str, ip: str, sport: int, iface: str | None, guard: bool) -> dict:
+def handshake_bio(host: str, ip: str, sport: int, iface: str | None, guard: bool, gap_us: int = 0) -> dict:
     res: dict = {"ok": False, "error": None, "err_class": None, "verify_error": None, "version": None,
                  "cipher": None, "alpn": None, "guard": guard, "ccs_sent_early": 0, "ccs_stripped": 0,
-                 "srv_kind": None, "srv_version": None}
+                 "srv_kind": None, "srv_version": None, "gap_us": gap_us if guard else 0}
     ctx = ssl.create_default_context()
     ctx.set_alpn_protocols(["h2", "http/1.1"])
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -111,6 +111,8 @@ def handshake_bio(host: str, ip: str, sport: int, iface: str | None, guard: bool
                     if n != len(data):
                         raw.sendall(data[n:])
                     if guard:
+                        if gap_us:
+                            time.sleep(gap_us / 1e6)
                         raw.sendmsg([CCS])
                         res["ccs_sent_early"] = 1
                     first = False
@@ -176,7 +178,7 @@ def one_connection(args, pacer: rn.Pacer, rng: random.Random, site: dict, host: 
     before = rn.netstat_counters()
     pacer.wait()
     t_wall = time.time()
-    hs = handshake_bio(host, ip, sport, args.iface if args.bind_device else None, cond in GUARD)
+    hs = handshake_bio(host, ip, sport, args.iface if args.bind_device else None, cond in GUARD, args.gap_us)
     pacer.done()
     rn.stop_capture(cap)
     rn.set_cfg(0)
@@ -202,14 +204,16 @@ def measure_site(args, pacer, rng, site, log) -> None:
     if not chosen:
         return
     host, ip = chosen
-    # rep 1: the remaining three conditions, rotated by rank; later reps: all four, rotated
-    k = site["rank"] % 3
-    rest = ["D", "G", "H"][k:] + ["D", "G", "H"][:k]
-    order = list(rest)
+    conds = args.conds
+    # rep 1: the remaining conditions, rotated by rank; later reps: all of them, rotated
+    rest = [c for c in conds if c != "C"]
+    k = site["rank"] % max(1, len(rest))
+    order = rest[k:] + rest[:k]
     for r in range(2, args.reps + 1):
-        j = (site["rank"] + r) % 4
-        order += list(CONDS[j:] + CONDS[:j])
-    rep = {"C": 1, "D": 0, "G": 0, "H": 0}
+        j = (site["rank"] + r) % len(conds)
+        order += conds[j:] + conds[:j]
+    rep = {c: 0 for c in conds}
+    rep["C"] = 1
     for cond in order:
         rep[cond] += 1
         log(one_connection(args, pacer, rng, site, host, ip, cond, rep[cond]))
@@ -225,7 +229,12 @@ def main() -> int:
     ap.add_argument("--reps", type=int, default=2, choices=[1, 2, 3])
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--seed", type=int, default=20270101)
+    ap.add_argument("--conds", default="C,D,G,H", help="subset of C,D,G,H (C is always first)")
+    ap.add_argument("--gap-us", type=int, default=0, help="sleep between the ClientHello write and the sentinel")
     args = ap.parse_args()
+    args.conds = [c for c in args.conds.split(",") if c]
+    if "C" not in args.conds or any(c not in CONDS for c in args.conds):
+        ap.error("--conds must include C and only use C,D,G,H")
     if os.geteuid() != 0:
         print("must run as root", file=sys.stderr)
         return 2
