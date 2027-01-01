@@ -70,3 +70,73 @@ def test_the_l3_build_reads_the_ip_header_at_offset_zero() -> None:
     assert "bpf_skb_load_bytes(skb, L2_LEN, &ip" in src
     assert "skb->protocol != bpf_htons(ETH_P_IP)" in src
     assert "-DPQTC_L3" in (ROOT / "Makefile").read_text()
+
+
+# ------------------------------------------------------------------ frozen analysis
+
+import math  # noqa: E402
+
+import numpy as np  # noqa: E402
+
+import analyse_realserver as AR  # noqa: E402
+
+
+def _rec(block: int, idx: int) -> dict:
+    return {"block": block, "idx": idx}
+
+
+def test_complete_blocks_keeps_the_last_complete_run() -> None:
+    run = [_rec(0, i) for i in range(AR.BLOCK_SIZE)]
+    partial = [_rec(1, i) for i in range(5)]
+    rerun = [_rec(1, i) for i in range(AR.BLOCK_SIZE)]
+    out = AR.complete_blocks(run + partial + rerun + [_rec(2, 0)])
+    assert len(out) == 2 * AR.BLOCK_SIZE
+    assert out[AR.BLOCK_SIZE] is rerun[0]
+
+
+def test_join_is_by_time_with_a_clock_offset() -> None:
+    client = [{"t_wall": 100.0 + 2 * i} for i in range(5)]
+    server = [{"t_exit": 0.0, "server": {"timestamps": {"epoch_start_ns": int((100.0 + 2 * i + 7.0) * 1e9),
+                                                       "accept_ns": int((0.3 + 0.004 * (i % 2)) * 1e9)}}}
+              for i in range(5) if i != 0]
+    j = AR.join(client, server)
+    assert 0 not in j and len(j) == 4
+    assert j[3] is server[2]
+
+
+def _row(**kw: object) -> dict:
+    base = {"pcap_reason": "", "joined": True, "srv_ack_hold": 0, "arm": "base", "ch_segments": 2, "cond": "D",
+            "rn_drops": 1}
+    base.update(kw)
+    return base
+
+
+@pytest.mark.parametrize(("kw", "status"), [
+    ({}, "valid"),
+    ({"pcap_reason": "no_synack"}, "excl_path"),
+    ({"srv_ack_hold": 1}, "excl_arm_mismatch"),
+    ({"ch_segments": 3}, "excl_not_2_segments"),
+    ({"rn_drops": 0}, "excl_drop_manipulation"),
+    ({"cond": "C", "rn_drops": 1}, "excl_drop_manipulation"),
+    ({"cond": "C", "rn_drops": 0}, "valid"),
+    ({"joined": False, "srv_ack_hold": None}, "valid"),
+])
+def test_classify(kw: dict, status: str) -> None:
+    assert AR.classify(_row(**kw)) == status
+
+
+def test_a_valid_trial_without_server_hello_is_a_worst_ranked_failure() -> None:
+    assert AR.outcome({"status": "valid", "sh_ms": None}) == math.inf
+    assert AR.outcome({"status": "excl_path", "sh_ms": 5.0}) is None
+
+
+def test_fixed_sequence_stops_after_a_failure() -> None:
+    rng = np.random.default_rng(1)
+    c = {("base", "D"): 480 + rng.normal(0, 3, 50), ("ack_hold2", "D"): 480 + rng.normal(0, 3, 50),
+         ("base", "C"): 95 + rng.normal(0, 1, 50), ("ack_hold2", "C"): 95 + rng.normal(0, 1, 50)}
+    res = AR.tests(c, 86 + rng.normal(0, 1, 100))
+    assert res["H1"]["verdict"] == "FAIL"
+    assert res["H2"]["verdict"].startswith("NOT TESTED") and res["H3"]["verdict"].startswith("NOT TESTED")
+    c[("ack_hold2", "D")] = 277 + rng.normal(0, 3, 50)
+    res = AR.tests(c, 86 + rng.normal(0, 1, 100))
+    assert res["H1"]["verdict"] == "PASS" and res["H2"]["verdict"] == "PASS"
