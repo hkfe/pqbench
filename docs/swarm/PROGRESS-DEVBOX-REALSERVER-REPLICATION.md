@@ -1,0 +1,10 @@
+# Progress log: large replication of devbox test 1 (health and counts only)
+
+Pre-registration: `PREREG-DEVBOX-REALSERVER-REPLICATION.md` (PR #40, merged 2027-01-01 14:25:33Z). Run launched 14:25:58Z; 500 blocks of 20 planned; ETA about 17:20Z (cap 20:26Z).
+This log deliberately contains **no outcome values** (no handshake or ServerHello times), only counts and health, so nothing here can steer a decision about the run. Results come in `RESULTS-DEVBOX-REALSERVER-REPLICATION.md`.
+
+Columns: client connections logged, complete blocks, last block, by arm (base/ack_hold2), by condition (D/C), handshakes ok, client errors, drop-manipulation mismatches (D without exactly one steal or C with one); server records, server idle timeouts, devbox load; Tailscale path.
+
+| time (UTC) | conns | complete blocks | last block | base/ack_hold2 | D/C | ok | errors | drop mismatch | server | path |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 14:26Z  54 idle timeouts 0 load average: 6.40, 7.05, 6.92  | active; direct 104.41.139.243:41641 |
