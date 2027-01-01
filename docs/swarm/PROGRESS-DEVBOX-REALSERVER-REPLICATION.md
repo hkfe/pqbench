@@ -11,3 +11,4 @@ Columns: client connections logged, complete blocks, last block, by arm (base/ac
 | 15:27Z 3486 | 174 | 174 | 1746/1740 | 1745/1741 | 3486 | - | 0 | 3487 idle timeouts 0 load average: 6.97, 6.76, 6.94  | active; direct 104.41.139.243:41641 |
 | 15:40Z 4240 | 212 | 211 | 2120/2120 | 2120/2120 | 4240 | - | 0 | 4240 idle timeouts 0 load average: 10.04, 7.59, 7.13  | active; direct 104.41.139.243:41641 |
 | 16:41Z 7667 | 383 | 383 | 3840/3827 | 3832/3835 | 7667 | - | 0 | 7668 idle timeouts 1 load average: 10.30, 7.89, 7.39  | active; direct 104.41.139.243:41641 |
+| 17:22Z 10000 | 500 | 499 | 5000/5000 | 5000/5000 | 10000 | - | 0 | 10000 idle timeouts 3 load average: 5.64, 6.68, 7.25  | active; direct 104.41.139.243:41641 |
