@@ -101,7 +101,7 @@ _YAML_KEYS: frozenset[str] = frozenset(
         "chain_depths", "repetitions", "warmup", "capture_packets", "pcap", "rtt_tolerance", "trial_timeout_s",
         "loss_probe", "notes", "recovery_arms", "rto_min_us", "client_hello_extra_bytes",
         "client_fallback_x25519", "loss_burst_packets", "client_sysctls", "server_sysctls", "drop_targets",
-        "tail_guard_variant", "waves",
+        "tail_guard_variant", "waves", "pcap_retain",
     }
 )
 
@@ -227,6 +227,9 @@ class SweepConfig:
     waves: int = 1
     capture_packets: bool = False  # store per-packet rows in `packets` (SPEC §4.4 opt-in); requires pcap
     pcap: bool = True  # run tcpdump + PcapAnalyzer per trial (packet-level trials columns + pcap emulation checks)
+    #: keep each trial's pcap file after it was analysed (default).  ``false`` deletes the file once its
+    #: columns are stored: the packet-level columns and emulation guards stay, the disk cost goes.
+    pcap_retain: bool = True
     rtt_tolerance: RttTolerance = RttTolerance()
     trial_timeout_s: float = 20.0
     loss_probe: bool = True
@@ -338,6 +341,9 @@ class SweepConfig:
             raise ValueError("trial_timeout_s must be > 0")
         set_(self, "capture_packets", bool(self.capture_packets))
         set_(self, "pcap", bool(self.pcap))
+        set_(self, "pcap_retain", bool(self.pcap_retain))
+        if self.capture_packets and not self.pcap_retain:
+            raise ValueError("capture_packets: true requires pcap_retain: true")
         if self.capture_packets and not self.pcap:
             raise ValueError("capture_packets: true requires pcap: true (per-packet rows come from the pcap)")
         set_(self, "loss_probe", bool(self.loss_probe))
@@ -423,6 +429,7 @@ class SweepConfig:
             # Only when set: every pre-§13.33 config keeps a byte-identical canonical JSON, so
             # `--resume` of an older run is unaffected.
             **({"client_hello_extra_bytes": self.client_hello_extra_bytes} if self.client_hello_extra_bytes else {}),
+            **({} if self.pcap_retain else {"pcap_retain": False}),
             **({"client_fallback_x25519": True} if self.client_fallback_x25519 else {}),
             # Only when a guard arm runs: configs without one keep a byte-identical canonical JSON.
             **(
@@ -941,6 +948,9 @@ class SweepExecutor:
                 state.executed += 1
                 if not outcome.success:
                     state.failed += 1
+                if not self._config.pcap_retain and outcome.pcap_path is not None:
+                    self._discard_pcap(outcome.pcap_path)
+                    outcome = dataclasses.replace(outcome, pcap_path=None)
                 self._adopt_outputs(outcome, state)
 
                 if trial.capture_packets:  # a capture was attempted for this trial
@@ -1091,6 +1101,14 @@ class SweepExecutor:
         if records:
             self._repository.insert_packets(trial_id, records)
         return trial_id
+
+    @staticmethod
+    def _discard_pcap(path: Path) -> None:
+        """``pcap_retain: false``: delete an analysed pcap (its columns are already committed)."""
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError as exc:
+            _LOG.warning("could not delete pcap %s: %s", path, exc)
 
     def _adopt_outputs(self, outcome: TrialOutcome, state: _ExecState) -> None:
         """Ownership hook: the database once, then every pcap file (order relative to the commit is irrelevant)."""
