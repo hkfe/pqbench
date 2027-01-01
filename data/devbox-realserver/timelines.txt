@@ -1,0 +1,71 @@
+== base D block 30 idx 12 sport 36117: RTT 89.2 ms, ServerHello 480.6 ms after the first ClientHello segment, server withheld 0, TLP
+       0.00 ms  C>S S seq=ISN len=0
+      89.23 ms  S>C SA ack=0 len=0
+      89.35 ms  C>S A seq=0 len=0
+      90.25 ms  C>S A seq=0 len=1228
+     182.86 ms  S>C A ack=1228 len=0
+     481.18 ms  C>S PA seq=1228 len=327
+     570.82 ms  S>C A ack=1555 len=0
+     570.82 ms  S>C PA ack=1555 len=2456
+     570.82 ms  S>C PA ack=1555 len=799
+     570.95 ms  C>S A seq=1555 len=0
+     571.02 ms  C>S A seq=1555 len=0
+     572.78 ms  C>S PA seq=1555 len=64
+     706.84 ms  S>C A ack=1619 len=0
+     706.96 ms  C>S PA seq=1619 len=24
+     796.64 ms  S>C A ack=1643 len=0
+     796.64 ms  S>C PA ack=1643 len=24
+
+== base C block 30 idx 7 sport 55193: RTT 90.9 ms, ServerHello 93.8 ms after the first ClientHello segment, server withheld 0, none
+       0.00 ms  C>S S seq=ISN len=0
+      90.90 ms  S>C SA ack=0 len=0
+      91.03 ms  C>S A seq=0 len=0
+      91.92 ms  C>S A seq=0 len=1228
+      92.06 ms  C>S PA seq=1228 len=327
+     185.66 ms  S>C A ack=1555 len=0
+     185.67 ms  S>C PA ack=1555 len=2456
+     185.67 ms  S>C PA ack=1555 len=799
+     185.82 ms  C>S A seq=1555 len=0
+     185.89 ms  C>S A seq=1555 len=0
+     187.73 ms  C>S PA seq=1555 len=64
+     325.32 ms  S>C A ack=1619 len=0
+     325.44 ms  C>S PA seq=1619 len=24
+     410.91 ms  S>C A ack=1643 len=0
+     410.92 ms  S>C PA ack=1643 len=24
+     410.92 ms  S>C FA ack=1643 len=0
+
+== ack_hold2 D block 25 idx 12 sport 45361: RTT 86.6 ms, ServerHello 276.2 ms after the first ClientHello segment, server withheld 1, TLP
+       0.00 ms  C>S S seq=ISN len=0
+      86.63 ms  S>C SA ack=0 len=0
+      86.77 ms  C>S A seq=0 len=0
+      87.82 ms  C>S A seq=0 len=1228
+     273.90 ms  C>S PA seq=1228 len=327
+     364.01 ms  S>C A ack=1555 len=0
+     364.01 ms  S>C PA ack=1555 len=2456
+     364.01 ms  S>C PA ack=1555 len=799
+     364.16 ms  C>S A seq=1555 len=0
+     364.22 ms  C>S A seq=1555 len=0
+     366.09 ms  C>S PA seq=1555 len=64
+     503.33 ms  S>C A ack=1619 len=0
+     503.42 ms  C>S PA seq=1619 len=24
+     592.30 ms  S>C A ack=1643 len=0
+     592.30 ms  S>C PA ack=1643 len=24
+     592.30 ms  S>C FA ack=1643 len=0
+
+== ack_hold2 C block 3 idx 0 sport 42532: RTT 89.0 ms, ServerHello 94.1 ms after the first ClientHello segment, server withheld 1, none
+       0.00 ms  C>S S seq=ISN len=0
+      88.96 ms  S>C SA ack=0 len=0
+      89.01 ms  C>S A seq=0 len=0
+      90.02 ms  C>S A seq=0 len=1228
+      90.07 ms  C>S PA seq=1228 len=327
+     184.17 ms  S>C A ack=1555 len=0
+     184.17 ms  S>C PA ack=1555 len=2456
+     184.17 ms  S>C PA ack=1555 len=799
+     184.22 ms  C>S A seq=1555 len=0
+     184.24 ms  C>S A seq=1555 len=0
+     184.69 ms  C>S PA seq=1555 len=64
+     313.41 ms  S>C A ack=1619 len=0
+     313.45 ms  C>S PA seq=1619 len=24
+     410.99 ms  S>C A ack=1643 len=0
+     410.99 ms  S>C PA ack=1643 len=24
+     410.99 ms  S>C FA ack=1643 len=0
