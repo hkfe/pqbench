@@ -6,6 +6,15 @@ SACK/RACK/TLP defaults) over the Mac's vzNAT path (`lima0`, TSO/GSO off, `gso_ma
 65535), the Mac on home Wi-Fi in Ireland. Idea: WILD-IDEAS.md #1 (the `tail_guard` / `guard_ccs` arm of DESIGN §13.42,
 tested here client-only against real servers).
 
+> **Read this first (path artifact).** On this vantage point (Mac vzNAT path), adding the sentinel made the
+> ClientHello **head get lost on the path in 41 % of sentinel connections** (C/D: about 1 %). See §4. Headline numbers
+> are therefore given two ways:
+> - **All connections, artifact included: tail-loss penalty with the sentinel is a median 32 ms** (H − C, 202 sites),
+>   against 252 ms without it (D − C, 227 sites).
+> - **Clean subset (head not lost, chosen post hoc): median 30 ms** (H − G, 141 sites; 140 / 141 sites faster,
+>   median saving 224 ms).
+> - On loss-free handshakes the artifact made the sentinel cost a median **+16 ms** (G − C) on this path.
+
 ## What ran
 
 - **Sites:** Tranco 382KL ranks 1–300 (`scripts/realnet/tranco-382KL-top1000.csv`, the REALNET list), IPv4. 227 sites gave
