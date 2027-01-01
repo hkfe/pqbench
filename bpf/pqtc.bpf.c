@@ -37,6 +37,12 @@
  * One skb is assumed to be one TCP segment. That holds because the harness turns segmentation
  * offloads off on both veths; a GSO skb (gso_segs > 1) is passed untouched and counted in
  * stats.gso_skipped, which must be 0 in every trial.
+ *
+ * Link layer: by default every skb starts with an Ethernet header (the veths). Built with
+ * -DPQTC_L3 the object is for an L3 device with no link-layer header at all (a TUN such as
+ * tailscale0, where skb->data starts at the IPv4 header): the IPv4 check then uses skb->protocol
+ * and the IP version nibble instead of h_proto. Without this a TUN's packets would never parse and
+ * every program would silently pass everything (docs/swarm/PREREG-DEVBOX-REALSERVER.md).
  */
 #include <linux/bpf.h>
 #include <linux/pkt_cls.h>
@@ -46,6 +52,13 @@
 #include <linux/tcp.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_endian.h>
+
+/* bytes before the IPv4 header: an Ethernet header, or none on an L3 (TUN) device */
+#ifdef PQTC_L3
+#define L2_LEN 0
+#else
+#define L2_LEN ((__u32)sizeof(struct ethhdr))
+#endif
 
 #define DT_NONE 0
 #define DT_CH_SEG1 1
@@ -162,24 +175,29 @@ struct pkt {
 /* 0 = parsed IPv4/TCP, -1 = not ours */
 static __always_inline int parse(struct __sk_buff *skb, struct pkt *p)
 {
-	struct ethhdr eth;
 	struct iphdr ip;
 	struct tcphdr tcp;
 
+#ifdef PQTC_L3
+	if (skb->protocol != bpf_htons(ETH_P_IP))
+		return -1;
+#else
+	struct ethhdr eth;
 	if (bpf_skb_load_bytes(skb, 0, &eth, sizeof(eth)) < 0)
 		return -1;
 	if (eth.h_proto != bpf_htons(ETH_P_IP))
 		return -1;
-	if (bpf_skb_load_bytes(skb, sizeof(eth), &ip, sizeof(ip)) < 0)
+#endif
+	if (bpf_skb_load_bytes(skb, L2_LEN, &ip, sizeof(ip)) < 0)
 		return -1;
-	if (ip.protocol != IPPROTO_TCP)
+	if (ip.version != 4 || ip.protocol != IPPROTO_TCP)
 		return -1;
 	if (ip.frag_off & bpf_htons(0x3fff)) /* MF or a fragment offset */
 		return -1;
 	__u32 ihl = ip.ihl * 4;
 	if (ihl < sizeof(ip))
 		return -1;
-	__u32 l4 = sizeof(eth) + ihl;
+	__u32 l4 = L2_LEN + ihl;
 	if (bpf_skb_load_bytes(skb, l4, &tcp, sizeof(tcp)) < 0)
 		return -1;
 	__u32 doff = tcp.doff * 4;
