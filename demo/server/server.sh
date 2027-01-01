@@ -15,8 +15,8 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
-STATE=$HERE/state
-mkdir -p "$STATE"
+STATE=${PQDEMO_STATE:-$HERE/state}
+mkdir -p "$STATE" 2>/dev/null && [[ -w $STATE ]] || { STATE=/var/tmp/pqdemo-server; mkdir -p "$STATE"; }
 CMD=${1:-status}; shift || true
 ARGS=("$@")
 
