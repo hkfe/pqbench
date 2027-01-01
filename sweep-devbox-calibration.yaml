@@ -1,0 +1,27 @@
+# sweep-devbox-calibration.yaml: the SINGLE-WORKER calibration of the devbox population test (validity gate V,
+# docs/swarm/PREREG-DEVBOX-POPULATION.md). Same cells, arms and settings as sweep-devbox-population.yaml; run
+# alone (worker 0, CPU 4, seed 20270100) BEFORE the parallel run, with pcaps kept.
+# 8 cells x 400 repetitions (4 warm-up) = 3,200 trials, 3,168 measured.
+recovery_arms: [base, ack_hold2]
+rto_min_us: 8000
+mtu: 1500
+latencies_ms: [20, 100]
+jitter_ms: [0]
+losses_pct: [2, 5]
+loss_burst_packets: 2
+bandwidth_mbit: null
+kex_configs: [hybrid]
+cert_profiles: [rsa2048]
+chain_depths: [2]
+client_hello_extra_bytes: 307
+client_fallback_x25519: true
+warmup: 4
+pcap: true
+capture_packets: false
+loss_probe: true
+rtt_tolerance: {abs_ms: 15.0, rel: 0.10}
+trial_timeout_s: 20
+repetitions: 400
+waves: 4
+pcap_retain: true
+notes: "sweep-devbox-calibration.yaml: single-worker calibration for the devbox population test; H7 devbox (Azure VM, NixOS, kernel 6.12.93), netns emulation, timer keeper off"
