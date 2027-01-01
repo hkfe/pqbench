@@ -42,6 +42,7 @@ CCS = b"\x14\x03\x03\x00\x01\x01"
 CONDS = ("C", "D", "G", "H")
 DROP = {"D", "H"}
 GUARD = {"G", "H"}
+PORT = 443  # --port (diagnostics against a local test server only)
 
 
 def strip_ccs(data: bytes) -> tuple[bytes, int]:
@@ -89,7 +90,7 @@ def handshake_bio(host: str, ip: str, sport: int, iface: str | None, guard: bool
             raw.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, iface.encode())
         raw.bind(("0.0.0.0", sport))
         raw.settimeout(rn.CONNECT_TIMEOUT_S)
-        raw.connect((ip, 443))
+        raw.connect((ip, PORT))
         raw.settimeout(rn.HANDSHAKE_TIMEOUT_S)
         inc, outg = ssl.MemoryBIO(), ssl.MemoryBIO()
         obj = ctx.wrap_bio(inc, outg, server_hostname=host)
@@ -173,7 +174,7 @@ def one_connection(args, pacer: rn.Pacer, rng: random.Random, site: dict, host: 
     pcap = args.out / "pcap" / f"{site['rank']:04d}_{cond}{rep}_{sport}.pcap"
     rn.sh(["ip", "tcp_metrics", "delete", ip], check=False)
     rn.reset_state()
-    rn.set_cfg(sport if cond in DROP else 0)
+    rn.set_cfg(sport if cond in DROP else 0, PORT)
     cap = rn.start_capture(args.iface, ip, sport, pcap)
     before = rn.netstat_counters()
     pacer.wait()
@@ -231,7 +232,10 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=20270101)
     ap.add_argument("--conds", default="C,D,G,H", help="subset of C,D,G,H (C is always first)")
     ap.add_argument("--gap-us", type=int, default=0, help="sleep between the ClientHello write and the sentinel")
+    ap.add_argument("--port", type=int, default=443, help="server port (443; other values only for a local test server)")
     args = ap.parse_args()
+    global PORT
+    PORT = args.port
     args.conds = [c for c in args.conds.split(",") if c]
     if "C" not in args.conds or any(c not in CONDS for c in args.conds):
         ap.error("--conds must include C and only use C,D,G,H")
