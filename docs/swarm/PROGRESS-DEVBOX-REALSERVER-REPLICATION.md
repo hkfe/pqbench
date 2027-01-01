@@ -8,3 +8,4 @@ Columns: client connections logged, complete blocks, last block, by arm (base/ac
 | time (UTC) | conns | complete blocks | last block | base/ack_hold2 | D/C | ok | errors | drop mismatch | server | path |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 14:27Z 63 | 3 | 3 | 40/23 | 31/32 | 63 | - | 0 | 64 idle timeouts 0 load average: 6.20, 6.98, 6.90  | active; direct 104.41.139.243:41641 |
+| 15:27Z 3486 | 174 | 174 | 1746/1740 | 1745/1741 | 3486 | - | 0 | 3487 idle timeouts 0 load average: 6.97, 6.76, 6.94  | active; direct 104.41.139.243:41641 |
