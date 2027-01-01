@@ -636,6 +636,13 @@ SELFTEST_GAP_CLIENT_SRC = (
 )
 
 
+#: Where NixOS keeps the running kernel's modules (``/lib/modules`` does not exist there).
+NIXOS_MODULES_ROOTS: tuple[Path, ...] = (
+    Path("/run/booted-system/kernel-modules/lib/modules"),
+    Path("/run/current-system/kernel-modules/lib/modules"),
+)
+
+
 class EnvChecker:
     """Implements ``pqbench check-env``.
 
@@ -839,12 +846,23 @@ class EnvChecker:
         else:
             self._emit(CheckResult("kernel config", PASS, detail))
 
+    def _module_roots(self) -> list[Path]:
+        """``modules_root``, plus NixOS's module trees when it is the FHS default (NixOS has no ``/lib/modules``)."""
+        roots = [self.modules_root]
+        if self.modules_root == Path("/lib/modules"):
+            roots += list(NIXOS_MODULES_ROOTS)
+        return roots
+
     def netem_module_paths(self) -> list[Path]:
-        sched = self.modules_root / self.kernel_release / "kernel" / "net" / "sched"
-        try:
-            return sorted(sched.glob("sch_netem.ko*"))
-        except OSError:
-            return []
+        for root in self._module_roots():
+            sched = root / self.kernel_release / "kernel" / "net" / "sched"
+            try:
+                found = sorted(sched.glob("sch_netem.ko*"))
+            except OSError:
+                found = []
+            if found:
+                return found
+        return []
 
     def netem_loaded(self) -> bool:
         """True when ``sch_netem`` is loaded or built in (``/sys/module/sch_netem`` exists)."""
@@ -1529,6 +1547,7 @@ class SweepInvocation:
     allow_env_drift: bool = False
     timer_keeper: str = "auto"
     allow_clock_steps: bool = False
+    worker_id: int | None = None
 
     def to_argv(self, *, seed: int | None = None) -> list[str]:
         """Subcommand argv for the root re-exec (absolute paths, explicit seed)."""
@@ -1550,6 +1569,8 @@ class SweepInvocation:
         argv += ["--timer-keeper", self.timer_keeper]
         if self.allow_clock_steps:
             argv.append("--allow-clock-steps")
+        if self.worker_id is not None:
+            argv += ["--worker-id", str(self.worker_id)]
         argv += ["--verbose"] * self.verbose
         return argv
 
@@ -1580,7 +1601,50 @@ class SweepInvocation:
             allow_env_drift=bool(getattr(args, "allow_env_drift", False)),
             timer_keeper=str(getattr(args, "timer_keeper", None) or "auto"),
             allow_clock_steps=bool(getattr(args, "allow_clock_steps", False)),
+            worker_id=_worker_id(getattr(args, "worker_id", None)),
         )
+
+
+#: ``--worker-id`` range: the id is the third octet of the worker's /24 and part of the
+#: (15-character-limited) interface names, so it must stay small.
+WORKER_ID_MAX = 199
+
+
+def _worker_id(value: Any) -> int | None:
+    if value is None:
+        return None
+    wid = int(value)
+    if not 0 <= wid <= WORKER_ID_MAX:
+        raise CliError(f"--worker-id must be within [0, {WORKER_ID_MAX}] (got {wid})", EXIT_CONFIG)
+    return wid
+
+
+def worker_namespace_kwargs(worker_id: int | None) -> dict[str, str]:
+    """``NamespaceManager`` names/addresses of one parallel worker (``{}``: the classic fixed names).
+
+    Each worker gets its own namespace pair, veth pair and /24 (``10.78.<id>.0/24``), so N sweeps can run
+    at once without touching each other's state: the stale-state cleanup of ``NamespaceManager`` removes
+    only these names.  The server port is already ephemeral (announced by the core) and the tc/BPF pin
+    directory is per PID.  The classic ``ns_client``/``ns_server`` and ``10.0.0.0/24`` are never used by a
+    worker, so a worker cannot collide with an unprefixed sweep or ``check-env --full`` either.
+    """
+    if worker_id is None:
+        return {}
+    wid = int(worker_id)
+    return {
+        "client_ns": f"pqw{wid}_client",
+        "server_ns": f"pqw{wid}_server",
+        "veth_client": f"pqw{wid}-c",
+        "veth_server": f"pqw{wid}-s",
+        "client_ip": f"10.78.{wid}.1",
+        "server_ip": f"10.78.{wid}.2",
+    }
+
+
+def worker_note(worker_id: int) -> str:
+    """The ``runs.notes`` entry identifying a parallel worker (parsed by the merge/analysis scripts)."""
+    kw = worker_namespace_kwargs(worker_id)
+    return f"worker_id={worker_id} (netns {kw['client_ns']}/{kw['server_ns']}, {kw['client_ip']}/{kw['server_ip']})"
 
 
 @dataclass(frozen=True, slots=True)
@@ -2071,6 +2135,9 @@ def create_run(
             f"segmentation_guard={netns_mod.SEGMENTATION_GUARD_ID}",
             f"calibration={calibration_path or 'defaults'}",
             "" if config.pcap else "pcap=off (no tcpdump; packet-level trials columns NULL, pcap emulation guards off)",
+            "" if (not config.pcap or config.pcap_retain)
+            else "pcap_retain=false (each pcap analysed, its columns stored, then the file deleted)",
+            "" if inv.worker_id is None else worker_note(inv.worker_id),
         )
         if n
     )
@@ -2123,7 +2190,7 @@ def build_executor(
 
     def namespace_factory() -> NamespaceManager:
         # The first MTU of the axis; SweepExecutor calls ns.set_mtu() per profile block for the rest.
-        return netns_mod.NamespaceManager(runner, mtu=int(config.mtu))
+        return netns_mod.NamespaceManager(runner, mtu=int(config.mtu), **worker_namespace_kwargs(inv.worker_id))
 
     def netem_factory(ns: NamespaceManager, profile: NetworkProfile) -> NetemController:
         return netns_mod.NetemController(runner, ns, profile, float(config.loss_burst_packets))
@@ -2849,6 +2916,11 @@ def _add_sweep_options(parser: argparse.ArgumentParser, *, smoke: bool) -> None:
     parser.add_argument(
         "--allow-clock-steps", action="store_true",
         help="start although the wall clock was stepped within the last 300 s (e.g. Lima SyncTime); recorded in runs.notes",
+    )
+    parser.add_argument(
+        "--worker-id", type=int, default=None, metavar="N",
+        help=f"parallel worker 0..{WORKER_ID_MAX}: private netns pqw<N>_client/pqw<N>_server, veth pqw<N>-c/-s and "
+             "10.78.<N>.0/24, so several sweeps (each with its own --db) can run at once; recorded in runs.notes",
     )
     if smoke:
         parser.add_argument("--out", type=Path, default=None, metavar="DIR", help="figure directory (default: figures/smoke)")

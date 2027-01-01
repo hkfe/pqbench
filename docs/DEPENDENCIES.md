@@ -49,6 +49,22 @@ Toolchain: rustc/cargo 1.98.1 (edition 2024), rustfmt, clippy. The first build c
 
 No other Python dependency is used; anything beyond this table must be recorded here.
 
+## NixOS (the H7 devbox, 2027-01-01)
+
+Nothing is installed system-wide. `scripts/devbox/shell.nix` provides the toolchain (Rust 1.91, clang 21
+unwrapped, libbpf 1.6, bpftool 7.6, iproute2 6.17, tcpdump 4.99, tshark 4.6, Python 3.13) and sets
+`LD_LIBRARY_PATH` so the pip wheels (numpy, matplotlib) find `libstdc++`; run everything through
+`nix-shell scripts/devbox/shell.nix --run '...'`. Differences from the Ubuntu recipe:
+
+* `make bpf` hard-codes `-I/usr/include/<arch>-linux-gnu`, which does not exist; build the object with
+  `clang -O2 -g -Wall -Werror -target bpf $BPF_CFLAGS -c bpf/pqtc.bpf.c -o bpf/build/pqtc.bpf.o`
+  (`BPF_CFLAGS` comes from the shell: libbpf and linux-headers include dirs).
+* A system-wide `CARGO_HOME` may be read-only: build with `CARGO_HOME=<your dir> cargo build --release`.
+* Kernel modules live under `/run/booted-system/kernel-modules/lib/modules`; `check-env` looks there
+  when `/lib/modules` is absent.
+* sudo strips `LD_LIBRARY_PATH` and resets `PATH`: run root commands as
+  `sudo env PATH=$PATH LD_LIBRARY_PATH=$LD_LIBRARY_PATH .venv/bin/python -m pqbench ...`.
+
 ## Not dependencies (deliberately)
 
 * No pandas, no seaborn, no pytest plugins.
