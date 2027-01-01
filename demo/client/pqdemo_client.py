@@ -27,10 +27,13 @@ import os
 import queue
 import random
 import select
+import signal
 import socket
 import ssl
 import struct
 import subprocess
+import fcntl
+import termios
 import sys
 import threading
 import time
@@ -75,7 +78,7 @@ class Dropper:
 
     def __init__(self, iface: str, pref: int, build_dir: Path) -> None:
         self.iface, self.pref = iface, pref
-        self.pin = Path(f"/sys/fs/bpf/pqdemo_drop_{iface}")
+        self.pin = Path(f"/sys/fs/bpf/pqdemo_drop_{iface}_{pref}")
         self.obj = build_dir / "rn_drop_passthru.bpf.o"
         self.created_clsact = False
         self.old_gso_segs: str | None = None
@@ -166,7 +169,13 @@ class Dropper:
 def tcp_info(s: socket.socket) -> dict:
     raw = s.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 232)
     g = lambda off: struct.unpack_from("<I", raw, off)[0] if len(raw) >= off + 4 else 0  # noqa: E731
-    return {"rtt_us": g(68), "total_retrans": g(100), "data_segs_out": g(156)}
+    return {"snd_mss": g(16), "rtt_us": g(68), "total_retrans": g(100), "data_segs_out": g(156)}
+
+
+def unacked_bytes(s: socket.socket) -> int:
+    """Bytes in the send queue (written, not yet acknowledged): SIOCOUTQ."""
+    buf = fcntl.ioctl(s.fileno(), termios.TIOCOUTQ, b"\0\0\0\0")
+    return struct.unpack("<i", buf)[0]
 
 
 def pick_port() -> int:
@@ -213,7 +222,7 @@ class Conn:
             s = cli.ctx[self.mode].wrap_socket(raw, server_hostname=SNI, do_handshake_on_connect=False)
             deadline = time.monotonic() + TIMEOUT_S
             t_ch = time.perf_counter_ns()
-            ch_segs = None
+            ch_segs = ch_bytes = None
             while True:
                 try:
                     s.do_handshake()
@@ -222,8 +231,12 @@ class Conn:
                     want = ([s], [])
                 except ssl.SSLWantWriteError:
                     want = ([], [s])
-                if ch_segs is None:  # the first call wrote the whole ClientHello
-                    ch_segs = tcp_info(s)["data_segs_out"]
+                if ch_segs is None:
+                    # the first call wrote the whole ClientHello and nothing can be acknowledged yet
+                    # (no round trip has passed): ClientHello bytes / MSS = its number of TCP segments
+                    ch_bytes = unacked_bytes(s)
+                    mss = tcp_info(s)["snd_mss"] or 1
+                    ch_segs = -(-ch_bytes // mss)
                 left = deadline - time.monotonic()
                 if left <= 0:
                     raise TimeoutError("handshake timed out")
@@ -247,7 +260,7 @@ class Conn:
             "total_ms": (t_done - t_syn) / 1e6, "rtt_ms": rtt_us / 1000, "group": tlsgroups.negotiated_group(s),
             "ch_segments": ch_segs, "retransmits": info["total_retrans"],
             "dropped": bool(dst.get("drops_done")), "drop_len": dst.get("drop_len"),
-            "ch_bytes": (dst.get("ch_record_len") or 0) + 5 if dst.get("ch_record_len") else None,
+            "ch_bytes": ch_bytes, "mss": info["snd_mss"],
         }
         return self.timing
 
@@ -557,6 +570,10 @@ def main() -> int:
            for ln in offload.splitlines()):
         sh(["ethtool", "-K", a.iface, "tso", "off", "gso", "off"])
         log(f"turned TSO/GSO off on {a.iface} (one packet = one TCP segment)")
+    def _term(*_: object) -> None:
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _term)
     cli = Client(a)
     threading.Thread(target=cli.inbox_loop, daemon=True).start()
     host, port = a.http.rsplit(":", 1)

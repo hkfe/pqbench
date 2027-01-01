@@ -69,7 +69,7 @@ start() {
   local tcargs=(--tc-iface "$iface" --bpf-obj "$obj")
   [[ -n $notc ]] && tcargs=(--no-tc)
   : >"$LOG"
-  sudo env PATH="$PATH" PYTHONUNBUFFERED=1 setsid "${pre[@]}" python3 "$HERE/pqdemo_server.py" --bind "$bind" \
+  sudo env PATH="$PATH" PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 setsid "${pre[@]}" python3 "$HERE/pqdemo_server.py" --bind "$bind" \
     --cert-dir "$STATE/certs" "${tcargs[@]}" --pidfile "$PIDFILE" >>"$LOG" 2>&1 < /dev/null &
   for _ in $(seq 60); do grep -q "ready" "$LOG" 2>/dev/null && break; sleep 0.25; done
   if ! grep -q ready "$LOG"; then echo "server failed to start:"; cat "$LOG"; exit 1; fi

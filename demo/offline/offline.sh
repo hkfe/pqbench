@@ -42,7 +42,7 @@ stop() {
     fi
   done
   ip netns del "$NS" 2>/dev/null || true   # also removes the veth pair
-  rm -rf "/sys/fs/bpf/pqdemo_${VS}_18446" "/sys/fs/bpf/pqdemo_drop_${VH}"
+  rm -rf "/sys/fs/bpf/pqdemo_${VS}_18446" /sys/fs/bpf/pqdemo_drop_${VH}_*
   echo "offline demo $ID stopped"
 }
 
