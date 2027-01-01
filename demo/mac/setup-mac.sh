@@ -4,7 +4,7 @@
 #   demo/mac/setup-mac.sh
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
-VM=${PQDEMO_VM:-pqdemo}
+VM=$(pick_vm)   # an existing "pqbench" VM is reused; otherwise "pqdemo" is created
 if ! command -v limactl >/dev/null; then
   command -v brew >/dev/null || { echo "Install Homebrew first: https://brew.sh (then run this again)"; exit 1; }
   echo "== installing Lima"
