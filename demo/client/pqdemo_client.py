@@ -42,7 +42,7 @@ REPO = HERE.parents[1]
 sys.path.insert(0, str(HERE.parent / "common"))
 import tlsgroups  # noqa: E402
 
-DROP_SRC = REPO / "scripts" / "realnet" / "rn_drop.bpf.c"
+DROP_SRC = REPO / "demo" / "bpf" / "rn_drop_passthru.bpf.c"  # scripts/realnet/rn_drop.bpf.c, pass-through build
 MODES = ["classical", "pq-baseline", "pq-ack2"]
 # The PQ modes keep OpenSSL 3.5's DEFAULT ClientHello (key shares X25519MLKEM768 + X25519, about 1.5 kB),
 # exactly what the real-server test measured; classical offers X25519 only (about 0.3 kB).
@@ -68,13 +68,15 @@ class Dropper:
     """rn_drop.bpf.c on our interface's egress, under our own pin and tc preference.
 
     The program acts on ONE connection (source port cfg.cport -> cfg.dport); cport 0 = do nothing.
-    Other filters on the interface (e.g. another test's rn_drop at pref 4917) are never touched.
+    It is the pass-through build (demo/bpf/rn_drop_passthru.bpf.c) at a lower preference: it runs
+    first, and every packet it does not steal goes on to the next filter, so other filters on the
+    interface (e.g. another test's rn_drop at pref 4917) see all their traffic and are never touched.
     """
 
     def __init__(self, iface: str, pref: int, build_dir: Path) -> None:
         self.iface, self.pref = iface, pref
         self.pin = Path(f"/sys/fs/bpf/pqdemo_drop_{iface}")
-        self.obj = build_dir / "rn_drop.bpf.o"
+        self.obj = build_dir / "rn_drop_passthru.bpf.o"
         self.created_clsact = False
         self.old_gso_segs: str | None = None
         if not self.obj.exists():
@@ -542,7 +544,7 @@ def main() -> int:
     ap.add_argument("--name", default=socket.gethostname())
     ap.add_argument("--ca", type=Path, help="demo CA (default: fetched from the server once and kept)")
     ap.add_argument("--http", default="127.0.0.1:8480")
-    ap.add_argument("--pref", type=int, default=4921, help="tc preference of our rn_drop filter")
+    ap.add_argument("--pref", type=int, default=4903, help="tc preference of our rn_drop filter (runs before realnet's 4917)")
     ap.add_argument("--state-dir", type=Path, default=Path("/var/lib/pqdemo"))
     ap.add_argument("--build-dir", type=Path, default=Path("/var/tmp/pqdemo-build"))
     a = ap.parse_args()

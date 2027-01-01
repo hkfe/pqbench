@@ -15,12 +15,13 @@ Every client connection sends one JSON line per request and gets one JSON line b
 Messages are relayed to every listener on every port, so two laptops in different modes still chat.
 
 ack_hold2 is attached with scripts/realserver/rs_tc.py's machinery, under its OWN bpffs pin and tc
-filter preference (so another test's filters on the same interface are never touched), and scoped
-to the pq-ack2 port by the program's port filter. A watchdog re-attaches it if it disappears (for
+filter preference, and scoped to the pq-ack2 port by the program's port filter. The object is the
+pass-through build (demo/bpf/pqtc_passthru.bpf.c): it runs first and hands every packet it does not
+steal to the next filter, so another test's filters on the same interface keep seeing all traffic. A watchdog re-attaches it if it disappears (for
 example if someone deletes the clsact qdisc), and it is detached on exit. The clsact qdisc is
 removed on exit only if this process created it AND no other filter is left on it.
 
-    sudo python3 pqdemo_server.py --cert-dir certs --tc-iface tailscale0 --bpf-obj pqtc_l3.bpf.o
+    sudo python3 pqdemo_server.py --cert-dir certs --tc-iface tailscale0 --bpf-obj pqtc_passthru_l3.bpf.o
 """
 from __future__ import annotations
 
@@ -49,7 +50,7 @@ MODES = {  # default port -> (mode, server group list)
     18445: ("pq-baseline", "X25519MLKEM768"),
     18446: ("pq-ack2", "X25519MLKEM768"),
 }
-DEMO_PREF = 4931  # tc filter preference for OUR two filters (test 1 uses 4915, realnet 4917)
+DEMO_PREF = 4901  # tc preference of OUR two filters: runs BEFORE test 1 (4915); see demo/bpf/pqtc_passthru.bpf.c
 HISTORY = 50
 MAX_LINE = 8192
 
@@ -267,10 +268,13 @@ def main() -> int:
     ap.add_argument("--base-port", type=int, default=18444, help="classical; +1 pq-baseline; +2 pq-ack2")
     ap.add_argument("--cert-dir", type=Path, default=HERE / "certs")
     ap.add_argument("--tc-iface", help="interface for ack_hold2 (omit with --no-tc)")
-    ap.add_argument("--bpf-obj", type=Path, help="pqtc.bpf.o (pqtc_l3.bpf.o for a TUN such as tailscale0)")
+    ap.add_argument("--bpf-obj", type=Path, help="demo/bpf/pqtc_passthru.bpf.c built (-DPQTC_L3, *_l3.bpf.o, for a TUN such as tailscale0)")
     ap.add_argument("--pref", type=int, default=DEMO_PREF)
     ap.add_argument("--no-tc", action="store_true", help="run without ack_hold2 (pq-ack2 then behaves as baseline)")
+    ap.add_argument("--pidfile", type=Path)
     args = ap.parse_args()
+    if args.pidfile:
+        args.pidfile.write_text(f"{os.getpid()}\n")
     tlsgroups.require_pq_openssl()
     args.ca_pem = (args.cert_dir / "ca.pem").read_text()
     ports = {args.base_port + i: MODES[18444 + i] for i in range(3)}

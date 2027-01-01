@@ -72,10 +72,10 @@ start() {
   ip netns exec "$NS" tc qdisc add dev "$VS" root netem delay "${HALF}ms" limit 10000
   # certificates and the ack_hold2 object (Ethernet build: a veth has a link-layer header)
   "$DEMO/server/make-certs.sh" "$RUN/certs" "IP:$SIP" >/dev/null
-  [[ -f $BUILD/pqtc.bpf.o ]] || clang -O2 -g -Wall -Werror -target bpf -I/usr/include/"$(uname -m)"-linux-gnu \
-      -c "$REPO/bpf/pqtc.bpf.c" -o "$BUILD/pqtc.bpf.o"
+  [[ -f $BUILD/pqtc_passthru.bpf.o ]] || clang -O2 -g -Wall -Werror -target bpf -I/usr/include/"$(uname -m)"-linux-gnu \
+      -c "$DEMO/bpf/pqtc_passthru.bpf.c" -o "$BUILD/pqtc_passthru.bpf.o"
   ip netns exec "$NS" setsid python3 -u "$DEMO/server/pqdemo_server.py" --bind "$SIP" --cert-dir "$RUN/certs" \
-      --tc-iface "$VS" --bpf-obj "$BUILD/pqtc.bpf.o" >"$RUN/server.log" 2>&1 &
+      --tc-iface "$VS" --bpf-obj "$BUILD/pqtc_passthru.bpf.o" >"$RUN/server.log" 2>&1 &
   echo $! >"$RUN/server.pid"
   for _ in $(seq 50); do grep -q ready "$RUN/server.log" && break; sleep 0.2; done
   grep -q ready "$RUN/server.log" || { echo "server failed:"; cat "$RUN/server.log"; stop; exit 1; }
