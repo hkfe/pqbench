@@ -1,0 +1,35 @@
+# sweep-srv-trailer.yaml: PRE-REGISTERED lab test of the server-flight trailer arm (srv_trailer, DESIGN §13.47).
+# Pre-registration: docs/swarm/PREREG-SRV-TRAILER.md. Frozen analysis: scripts/analyse_srv_trailer.py.
+# Written and committed 2027-01-02 BEFORE any counted trial (calibration or parallel run). Fresh data only.
+#
+# Run as 28 parallel workers (pqbench sweep --worker-id 0..27, one DB each, worker w pinned to CPU 4+w, seed
+# 20270102+w) with scripts/devbox/run_workers.sh. Each worker runs this WHOLE design: all 6 network cells
+# (RTT 20/100 x {srv_tail forced drop at 0 %, no drop at 0 %, GE burst-2 2 %}), both arms interleaved inside
+# every block, the same shuffled-wave plan with its own seed.
+# Per worker: 12 cells x 300 repetitions (2 warm-up) = 3,600 trials; 28 workers -> 100,800 trials, 100,128 measured
+# (8,344 per arm per cell).
+# Stopping rule: natural end, or SIGTERM to every worker's python PID 60 min after launch; complete waves only.
+recovery_arms: [base, srv_trailer]
+rto_min_us: 8000
+drop_targets: [none, srv_tail]
+mtu: 1500
+latencies_ms: [20, 100]
+jitter_ms: [0]
+losses_pct: [0, 2]
+loss_burst_packets: 2
+bandwidth_mbit: null
+kex_configs: [hybrid]
+cert_profiles: [rsa2048]
+chain_depths: [2]
+client_hello_extra_bytes: 307
+client_fallback_x25519: true
+warmup: 2
+pcap: true
+capture_packets: false
+loss_probe: true
+rtt_tolerance: {abs_ms: 15.0, rel: 0.10}
+trial_timeout_s: 20
+repetitions: 300
+waves: 5
+pcap_retain: false
+notes: "sweep-srv-trailer.yaml: PRE-REGISTERED srv_trailer lab test; H7 devbox (Azure VM, NixOS, kernel 6.12.93), netns emulation, 28 parallel workers, timer keeper off"

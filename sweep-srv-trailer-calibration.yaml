@@ -1,0 +1,28 @@
+# sweep-srv-trailer-calibration.yaml: the SINGLE-WORKER calibration of the srv_trailer lab test (validity gate V,
+# docs/swarm/PREREG-SRV-TRAILER.md). Same cells, arms and settings as sweep-srv-trailer.yaml; run alone (worker 0,
+# CPU 4, seed 20270199) BEFORE the parallel run, with pcaps kept. 12 cells x 60 repetitions (2 warm-up) = 720 trials,
+# 696 measured.
+recovery_arms: [base, srv_trailer]
+rto_min_us: 8000
+drop_targets: [none, srv_tail]
+mtu: 1500
+latencies_ms: [20, 100]
+jitter_ms: [0]
+losses_pct: [0, 2]
+loss_burst_packets: 2
+bandwidth_mbit: null
+kex_configs: [hybrid]
+cert_profiles: [rsa2048]
+chain_depths: [2]
+client_hello_extra_bytes: 307
+client_fallback_x25519: true
+warmup: 2
+pcap: true
+capture_packets: false
+loss_probe: true
+rtt_tolerance: {abs_ms: 15.0, rel: 0.10}
+trial_timeout_s: 20
+repetitions: 60
+waves: 1
+pcap_retain: true
+notes: "sweep-srv-trailer-calibration.yaml: single-worker calibration for the srv_trailer lab test; H7 devbox (Azure VM, NixOS, kernel 6.12.93), netns emulation, timer keeper off"
