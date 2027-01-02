@@ -13,6 +13,7 @@ Start with the [project overview](../README.md) for the current findings. Docume
 ## Results
 
 - [Real-server replication](swarm/RESULTS-DEVBOX-REALSERVER-REPLICATION.md): 10,000 connections to an Azure server, with all pre-registered checks passing.
+- [Server-flight trailer test](swarm/RESULTS-SRV-TRAILER.md): 100,128 interleaved lab trials; a lost server-flight tail drops from 245 to 29 ms (RTT 20) and 405 to 129 ms (RTT 100) at no loss-free cost; the natural-loss mean benefit was not shown.
 - [Population test](swarm/RESULTS-DEVBOX-POPULATION.md): 2,015,104 measured lab trials; the predicted population mean improvement failed.
 - [Real-internet survey](swarm/REALNET-MEASUREMENT.md): partial ACK behaviour and induced tail-loss penalties across the top 1,000 sites.
 - [First real-server test](swarm/RESULTS-DEVBOX-REALSERVER.md): the initial 800-connection Azure experiment and its pre-registered verdicts.
