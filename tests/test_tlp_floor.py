@@ -61,7 +61,7 @@ def _recovery(arm: str, *, floor: bool) -> dict[str, object]:
 
 def test_the_arm_predicates_mirror_the_rust_enum() -> None:
     late = {a: (a.late_floor_client, a.late_floor_server, a.needs_rto_min_us)
-            for a in RecoveryArm if not a.sends_tail_guard}
+            for a in RecoveryArm if not a.sends_tail_guard and not a.fits_server_iw}
     assert late == {
         RecoveryArm.BASE: (False, False, False),
         RecoveryArm.RTO_LOW: (False, False, True),

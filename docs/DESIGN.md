@@ -2818,3 +2818,20 @@ depend on it, so I7 writes it from the storage contract).
       is on the client veth, so both are exact at 0 % loss and in `srv_tail` cells only.
     * **Notes.** `server_flight_bytes` / `server_server_flight_bytes` include the 23 trailer bytes on this arm.
       `srv_tail` still steals the first PSH data segment, which is the flight's last (the trailer is a later write).
+
+48. **The PQ-sized server initial window `iw_fit` (PRELIMINARY)** (`docs/swarm/prelim/PRELIM-IW-FIT.md`).
+    * **Why.** An ML-DSA chain can push the server's first flight past IW10 (about 14.5 KB at MSS 1448). The
+      server then sends 10 segments and waits for ACKs before the rest: one extra RTT on EVERY handshake.
+      Per-route `initcwnd` is a known technique; this arm measures it for PQ chains next to the other fixes.
+    * **Definition.** Arms `iw_fit`, `iw_fit_ack_hold2`, `iw_fit_srv_trailer` are a Python-side modifier like the
+      tail guard (`RecoveryArm.fits_server_iw`, `.core_arm`): the cores run the core arm (`base`, `ack_hold2`,
+      `srv_trailer`), so no Rust change. Before every trial of a sweep that contains an `iw_fit` arm the orchestrator
+      re-installs the connected route in the SERVER namespace with `initcwnd N` (`iw_fit` arms) or without the
+      metric (every other arm), and reads it back (`NamespaceManager.set_server_initcwnd`; a mismatch aborts).
+      `N = max(10, ceil(flight_bytes / MSS) + 1)` with `flight_bytes` from the sweep key `iw_fit_flight_bytes`
+      (`"kex|cert|depth": bytes`, measured) or the duration model's rough default, so the window is never lowered
+      below the default and a flight that fits IW10 runs exactly as the control.
+    * **Receive side.** No `initrwnd` is set: Linux's initial receive window is ~64 KB by default, above any flight
+      here; the experiment checks the client's SYN window in the pcap.
+    * **Schema v11.** `trials.server_initcwnd` (INTEGER, CHECK 1..1000; the read-back, 10 on non-iw arms of an iw
+      sweep, NULL when the sweep has no iw arm) and the arm CHECK admits the three arm names (rebuild).

@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS trials (
   kex_group TEXT NOT NULL,                    -- CONFIG name: classical|hybrid|pq_only (spec column; see decisions)
   kex_group_name TEXT, kex_codepoint INTEGER, -- + negotiated IANA name / codepoint
   cert_profile TEXT NOT NULL, chain_depth INTEGER NOT NULL,
-  recovery_arm TEXT NOT NULL DEFAULT 'base' CHECK (recovery_arm IN ('base','rto_low','tlp_floor_c','tlp_floor_cs','ack_hold','delack_srv','ack_hold_tlp_floor_cs','tail_guard','tail_guard_rto_low','tail_guard_tlp_floor_c','tail_guard_tlp_floor_cs','tail_guard_ack_hold','tail_guard_delack_srv','tail_guard_ack_hold_tlp_floor_cs','ack_hold2','tail_guard_ack_hold2','srv_trailer')),  -- + schema v3: comparative recovery arm; v5: the tlp_floor arms; v6: ack_hold, delack_srv; v7: tail_guard and the combined tail_guard_<arm> arms; v8: ack_hold_tlp_floor_cs (+ guard); v9: ack_hold2 (+ guard); v10: srv_trailer
+  recovery_arm TEXT NOT NULL DEFAULT 'base' CHECK (recovery_arm IN ('base','rto_low','tlp_floor_c','tlp_floor_cs','ack_hold','delack_srv','ack_hold_tlp_floor_cs','tail_guard','tail_guard_rto_low','tail_guard_tlp_floor_c','tail_guard_tlp_floor_cs','tail_guard_ack_hold','tail_guard_delack_srv','tail_guard_ack_hold_tlp_floor_cs','ack_hold2','tail_guard_ack_hold2','srv_trailer','iw_fit','iw_fit_ack_hold2','iw_fit_srv_trailer')),  -- + schema v3: comparative recovery arm; v5: the tlp_floor arms; v6: ack_hold, delack_srv; v7: tail_guard and the combined tail_guard_<arm> arms; v8: ack_hold_tlp_floor_cs (+ guard); v9: ack_hold2 (+ guard); v10: srv_trailer; v11: iw_fit (+ ack_hold2, srv_trailer)
   repetition_index INTEGER NOT NULL, is_warmup INTEGER NOT NULL CHECK (is_warmup IN (0,1)),
   tcp_connect_ns INTEGER, handshake_ns INTEGER, total_ns INTEGER,          -- client-side
   server_handshake_ns INTEGER, server_total_ns INTEGER,                     -- +
@@ -165,6 +165,9 @@ CREATE TABLE IF NOT EXISTS trials (
   -- base; NULL when not captured.
   srv_trailer_records INTEGER, srv_trailer_bytes INTEGER, srv_trailer_eor_writes INTEGER,
   srv_trailer_wire_records INTEGER, srv_trailer_wire_frames INTEGER,
+  -- + schema v11: the SERVER route's initcwnd (segments) read back before the trial by the iw_fit arms'
+  -- orchestrator step (DESIGN.md §13.48); 10 = kernel default.  NULL when the sweep has no iw_fit arm.
+  server_initcwnd INTEGER CHECK (server_initcwnd IS NULL OR server_initcwnd BETWEEN 1 AND 1000),
   UNIQUE (run_id, profile_id, kex_group, cert_profile, chain_depth, recovery_arm, repetition_index)  -- recovery_arm since schema v3
 );
 CREATE INDEX IF NOT EXISTS idx_trials_condition ON trials (run_id, profile_id, kex_group, cert_profile, recovery_arm);

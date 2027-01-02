@@ -400,6 +400,8 @@ class Trial:
     srv_trailer_eor_writes: int | None = None
     srv_trailer_wire_records: int | None = None
     srv_trailer_wire_frames: int | None = None
+    # schema v11: the server route's initcwnd read back before the trial (NULL: no iw_fit arm in the sweep)
+    server_initcwnd: int | None = None
 
     def __post_init__(self) -> None:
         _coerce_fields(self, bool_fields=self._BOOL_FIELDS, json_fields=self._JSON_FIELDS,
