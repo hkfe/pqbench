@@ -1,0 +1,413 @@
+{
+ "rows": [
+  {
+   "chain": "hybrid|mldsa44|d1",
+   "rtt_ms": 20,
+   "arm": "base",
+   "n": 20,
+   "flight_segments_median": 6.0,
+   "flight_bytes_median": 7789.0,
+   "one_burst_share": 1.0,
+   "first_burst_segments_median": 6.0,
+   "max_gap_ms_median": 0.01,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    10
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 20.7
+  },
+  {
+   "chain": "hybrid|mldsa44|d1",
+   "rtt_ms": 20,
+   "arm": "iw_fit",
+   "n": 20,
+   "flight_segments_median": 6.0,
+   "flight_bytes_median": 7789.0,
+   "one_burst_share": 1.0,
+   "first_burst_segments_median": 6.0,
+   "max_gap_ms_median": 0.01,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    10
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 20.71
+  },
+  {
+   "chain": "hybrid|mldsa44|d1",
+   "rtt_ms": 100,
+   "arm": "base",
+   "n": 20,
+   "flight_segments_median": 6.0,
+   "flight_bytes_median": 7789.0,
+   "one_burst_share": 1.0,
+   "first_burst_segments_median": 6.0,
+   "max_gap_ms_median": 0.02,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    10
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 100.89
+  },
+  {
+   "chain": "hybrid|mldsa44|d1",
+   "rtt_ms": 100,
+   "arm": "iw_fit",
+   "n": 20,
+   "flight_segments_median": 6.0,
+   "flight_bytes_median": 7789.0,
+   "one_burst_share": 1.0,
+   "first_burst_segments_median": 6.0,
+   "max_gap_ms_median": 0.02,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    10
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 100.9
+  },
+  {
+   "chain": "hybrid|mldsa44|d2",
+   "rtt_ms": 20,
+   "arm": "base",
+   "n": 20,
+   "flight_segments_median": 9.0,
+   "flight_bytes_median": 11819.0,
+   "one_burst_share": 1.0,
+   "first_burst_segments_median": 9.0,
+   "max_gap_ms_median": 0.01,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    10
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 20.78
+  },
+  {
+   "chain": "hybrid|mldsa44|d2",
+   "rtt_ms": 20,
+   "arm": "iw_fit",
+   "n": 20,
+   "flight_segments_median": 9.0,
+   "flight_bytes_median": 11819.0,
+   "one_burst_share": 1.0,
+   "first_burst_segments_median": 9.0,
+   "max_gap_ms_median": 0.01,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    11
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 20.77
+  },
+  {
+   "chain": "hybrid|mldsa44|d2",
+   "rtt_ms": 100,
+   "arm": "base",
+   "n": 20,
+   "flight_segments_median": 9.0,
+   "flight_bytes_median": 11819.0,
+   "one_burst_share": 1.0,
+   "first_burst_segments_median": 9.0,
+   "max_gap_ms_median": 0.02,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    10
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 100.97
+  },
+  {
+   "chain": "hybrid|mldsa44|d2",
+   "rtt_ms": 100,
+   "arm": "iw_fit",
+   "n": 20,
+   "flight_segments_median": 9.0,
+   "flight_bytes_median": 11819.0,
+   "one_burst_share": 1.0,
+   "first_burst_segments_median": 9.0,
+   "max_gap_ms_median": 0.02,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    11
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 100.95
+  },
+  {
+   "chain": "hybrid|mldsa44|d3",
+   "rtt_ms": 20,
+   "arm": "base",
+   "n": 20,
+   "flight_segments_median": 11.0,
+   "flight_bytes_median": 15849.0,
+   "one_burst_share": 0.0,
+   "first_burst_segments_median": 10.0,
+   "max_gap_ms_median": 20.04,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    10
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 40.77
+  },
+  {
+   "chain": "hybrid|mldsa44|d3",
+   "rtt_ms": 20,
+   "arm": "iw_fit",
+   "n": 20,
+   "flight_segments_median": 11.0,
+   "flight_bytes_median": 15849.0,
+   "one_burst_share": 1.0,
+   "first_burst_segments_median": 11.0,
+   "max_gap_ms_median": 0.01,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    15
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 20.87
+  },
+  {
+   "chain": "hybrid|mldsa44|d3",
+   "rtt_ms": 100,
+   "arm": "base",
+   "n": 20,
+   "flight_segments_median": 11.0,
+   "flight_bytes_median": 15849.0,
+   "one_burst_share": 0.0,
+   "first_burst_segments_median": 10.0,
+   "max_gap_ms_median": 100.12,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    10
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 201.06
+  },
+  {
+   "chain": "hybrid|mldsa44|d3",
+   "rtt_ms": 100,
+   "arm": "iw_fit",
+   "n": 20,
+   "flight_segments_median": 11.0,
+   "flight_bytes_median": 15849.0,
+   "one_burst_share": 1.0,
+   "first_burst_segments_median": 11.0,
+   "max_gap_ms_median": 0.02,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    15
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 101.05
+  },
+  {
+   "chain": "hybrid|rsa2048|d1",
+   "rtt_ms": 20,
+   "arm": "base",
+   "n": 20,
+   "flight_segments_median": 2.0,
+   "flight_bytes_median": 2425.0,
+   "one_burst_share": 1.0,
+   "first_burst_segments_median": 2.0,
+   "max_gap_ms_median": 0.01,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    10
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 21.08
+  },
+  {
+   "chain": "hybrid|rsa2048|d1",
+   "rtt_ms": 20,
+   "arm": "iw_fit",
+   "n": 20,
+   "flight_segments_median": 2.0,
+   "flight_bytes_median": 2425.0,
+   "one_burst_share": 1.0,
+   "first_burst_segments_median": 2.0,
+   "max_gap_ms_median": 0.01,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    10
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 21.08
+  },
+  {
+   "chain": "hybrid|rsa2048|d1",
+   "rtt_ms": 100,
+   "arm": "base",
+   "n": 20,
+   "flight_segments_median": 2.0,
+   "flight_bytes_median": 2425.0,
+   "one_burst_share": 1.0,
+   "first_burst_segments_median": 2.0,
+   "max_gap_ms_median": 0.02,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    10
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 101.3
+  },
+  {
+   "chain": "hybrid|rsa2048|d1",
+   "rtt_ms": 100,
+   "arm": "iw_fit",
+   "n": 20,
+   "flight_segments_median": 2.0,
+   "flight_bytes_median": 2425.0,
+   "one_burst_share": 1.0,
+   "first_burst_segments_median": 2.0,
+   "max_gap_ms_median": 0.02,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    10
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 101.29
+  },
+  {
+   "chain": "hybrid|rsa2048|d2",
+   "rtt_ms": 20,
+   "arm": "base",
+   "n": 20,
+   "flight_segments_median": 3.0,
+   "flight_bytes_median": 3255.0,
+   "one_burst_share": 1.0,
+   "first_burst_segments_median": 3.0,
+   "max_gap_ms_median": 0.01,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    10
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 21.11
+  },
+  {
+   "chain": "hybrid|rsa2048|d2",
+   "rtt_ms": 20,
+   "arm": "iw_fit",
+   "n": 20,
+   "flight_segments_median": 3.0,
+   "flight_bytes_median": 3255.0,
+   "one_burst_share": 1.0,
+   "first_burst_segments_median": 3.0,
+   "max_gap_ms_median": 0.01,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    10
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 21.12
+  },
+  {
+   "chain": "hybrid|rsa2048|d2",
+   "rtt_ms": 100,
+   "arm": "base",
+   "n": 20,
+   "flight_segments_median": 3.0,
+   "flight_bytes_median": 3255.0,
+   "one_burst_share": 1.0,
+   "first_burst_segments_median": 3.0,
+   "max_gap_ms_median": 0.02,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    10
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 101.31
+  },
+  {
+   "chain": "hybrid|rsa2048|d2",
+   "rtt_ms": 100,
+   "arm": "iw_fit",
+   "n": 20,
+   "flight_segments_median": 3.0,
+   "flight_bytes_median": 3255.0,
+   "one_burst_share": 1.0,
+   "first_burst_segments_median": 3.0,
+   "max_gap_ms_median": 0.02,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    10
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 101.31
+  },
+  {
+   "chain": "hybrid|rsa2048|d3",
+   "rtt_ms": 20,
+   "arm": "base",
+   "n": 20,
+   "flight_segments_median": 3.0,
+   "flight_bytes_median": 4085.0,
+   "one_burst_share": 1.0,
+   "first_burst_segments_median": 3.0,
+   "max_gap_ms_median": 0.01,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    10
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 21.14
+  },
+  {
+   "chain": "hybrid|rsa2048|d3",
+   "rtt_ms": 20,
+   "arm": "iw_fit",
+   "n": 20,
+   "flight_segments_median": 3.0,
+   "flight_bytes_median": 4085.0,
+   "one_burst_share": 1.0,
+   "first_burst_segments_median": 3.0,
+   "max_gap_ms_median": 0.01,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    10
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 21.13
+  },
+  {
+   "chain": "hybrid|rsa2048|d3",
+   "rtt_ms": 100,
+   "arm": "base",
+   "n": 20,
+   "flight_segments_median": 3.0,
+   "flight_bytes_median": 4085.0,
+   "one_burst_share": 1.0,
+   "first_burst_segments_median": 3.0,
+   "max_gap_ms_median": 0.02,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    10
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 101.35
+  },
+  {
+   "chain": "hybrid|rsa2048|d3",
+   "rtt_ms": 100,
+   "arm": "iw_fit",
+   "n": 20,
+   "flight_segments_median": 3.0,
+   "flight_bytes_median": 4085.0,
+   "one_burst_share": 1.0,
+   "first_burst_segments_median": 3.0,
+   "max_gap_ms_median": 0.02,
+   "syn_window_min": 64240,
+   "server_initcwnd": [
+    10
+   ],
+   "retransmits_max": 0,
+   "handshake_ms_median": 101.34
+  }
+ ],
+ "missing": 0
+}

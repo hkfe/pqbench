@@ -153,8 +153,26 @@ def main() -> None:
     ap.add_argument("--B", type=int, default=2000)
     ap.add_argument("--seed", type=int, default=20270302)
     ap.add_argument("--partial", action="store_true")
+    ap.add_argument("--drop-failures", action="store_true",
+                    help="secondary view: analyse the successful trials only (the default imputes failures at the timeout)")
     args = ap.parse_args()
     D, meta = load(args.workers_dir, args.partial)
+    fail_mask = D["success"] != 1
+    failures = {"total": int(fail_mask.sum())}
+    by_arm: dict[str, list[int]] = {}
+    for arm in ARMS:
+        ma = D["arm"] == arm
+        by_arm[arm] = [int((fail_mask & ma).sum()), int(ma.sum())]
+    failures["by_arm"] = by_arm
+    failures["by_chain_and_iw_effect"] = {}
+    for label, chain_sel in (("window differs (ML-DSA d3)", "hybrid|mldsa44|d3"), ("window identical (other chains)", None)):
+        cm = (D["chain"] == chain_sel) if chain_sel else (D["chain"] != "hybrid|mldsa44|d3")
+        for fam, arms_ in (("iw arms", ("iw_fit", "iw_fit_ack_hold2", "iw_fit_srv_trailer")), ("non-iw arms", ("base", "ack_hold2", "srv_trailer"))):
+            m = cm & np.isin(D["arm"], arms_)
+            failures["by_chain_and_iw_effect"][f"{label} / {fam}"] = [int((fail_mask & m).sum()), int(m.sum())]
+    failures["list"] = [[int(D["worker"][i]), int(D["rtt"][i]), D["chain"][i], D["arm"][i], D["error"][i]] for i in np.nonzero(fail_mask)[0]]
+    if args.drop_failures:
+        D = {k: v[~fail_mask] for k, v in D.items()}
     rng = np.random.default_rng(args.seed)
     B = args.B
 
@@ -227,6 +245,55 @@ def main() -> None:
                 out["contrasts"][label] = {"mean_diff_ms": out["arms"][a]["mean_ms"] - out["arms"][b]["mean_ms"], "ci": ci(da - db)}
         return out
 
+    # loss-induced excess of an arm = mean handshake at 2 % loss minus the SAME arm's mean at 0 % loss (same RTT, chain);
+    # the window's cost under loss (a bigger burst) is the iw arm's loss-induced excess minus its counterpart's
+    loss_pairs = (("iw_fit", "base"), ("iw_fit_ack_hold2", "ack_hold2"), ("iw_fit_srv_trailer", "srv_trailer"))
+    loss_levels = sorted({l for _, l, _ in cells} - {0.0})
+    lossx: dict[str, Any] = {"per_cell": {}, "pooled": {}}
+    for lv in loss_levels:
+        for a, b in loss_pairs:
+            per = []
+            for rtt, chain in sorted({(r, c) for r, _, c in cells}):
+                k = {x: (rtt, lv, chain, x) for x in (a, b)}
+                z = {x: (rtt, 0.0, chain, x) for x in (a, b)}
+                if not all(v in boots for v in (*k.values(), *z.values())):
+                    continue
+                ea = boots[k[a]][0] - boots[z[a]][0]
+                eb = boots[k[b]][0] - boots[z[b]][0]
+                pt = (stats[k[a]]["mean_ms"] - stats[z[a]]["mean_ms"], stats[k[b]]["mean_ms"] - stats[z[b]]["mean_ms"])
+                lossx["per_cell"][f"{rtt}|{lv:g}|{chain}|{a} vs {b}"] = {
+                    "loss_excess_a_ms": pt[0], "loss_excess_a_ci": ci(ea), "loss_excess_b_ms": pt[1],
+                    "loss_excess_b_ci": ci(eb), "diff_ms": pt[0] - pt[1], "diff_ci": ci(ea - eb)}
+                per.append((ea, eb, pt))
+            if per:
+                ea = np.mean([x[0] for x in per], axis=0)
+                eb = np.mean([x[1] for x in per], axis=0)
+                lossx["pooled"][f"{lv:g} %|{a} vs {b}"] = {
+                    "cells": len(per), "loss_excess_a_ms": float(np.mean([x[2][0] for x in per])),
+                    "loss_excess_b_ms": float(np.mean([x[2][1] for x in per])),
+                    "diff_ms": float(np.mean([x[2][0] - x[2][1] for x in per])), "diff_ci": ci(ea - eb)}
+
+    # the window differs from the control only on ML-DSA d3 (flight 15.8 KB > IW10); on every other chain the iw arms
+    # run the SAME window as their counterparts, so those cells are a placebo for the loss-cost estimate
+    lossx["combined"] = {}
+    for lv in loss_levels:
+        for name, sel in (("window differs (ML-DSA d3 cells, 3 arm pairs)", lambda c: c == "hybrid|mldsa44|d3"),
+                          ("window identical (placebo: other 6 chain-pairs x arms)", lambda c: c != "hybrid|mldsa44|d3")):
+            reps, pts = [], []
+            for a, b in loss_pairs:
+                for rtt, chain in sorted({(r, c) for r, _, c in cells}):
+                    if not sel(chain):
+                        continue
+                    k = {x: (rtt, lv, chain, x) for x in (a, b)}
+                    z = {x: (rtt, 0.0, chain, x) for x in (a, b)}
+                    if not all(v in boots for v in (*k.values(), *z.values())):
+                        continue
+                    reps.append((boots[k[a]][0] - boots[z[a]][0]) - (boots[k[b]][0] - boots[z[b]][0]))
+                    pts.append((stats[k[a]]["mean_ms"] - stats[z[a]]["mean_ms"]) - (stats[k[b]]["mean_ms"] - stats[z[b]]["mean_ms"]))
+            if reps:
+                lossx["combined"][f"{lv:g} %|{name}"] = {"cells_x_pairs": len(reps), "diff_ms": float(np.mean(pts)),
+                                                          "diff_ci": ci(np.mean(reps, axis=0))}
+
     chains = sorted({c for _, _, c in cells})
     fams = {"all cells": cells}
     for loss in sorted({l for _, l, _ in cells}):
@@ -242,6 +309,12 @@ def main() -> None:
         return f"{x:.1f}"
     print(f"# iw_fit analysis (PRELIMINARY)  workers={meta['workers']} waves={meta['waves_analysed']}/{meta['waves_planned']} "
           f"trials={len(hs)} commits={meta['commits']}")
+    print("\n## failures (trials that did not complete; imputed at 20 s unless --drop-failures)")
+    print(f"total {failures['total']}")
+    for arm, (f, n) in failures["by_arm"].items():
+        print(f"  {arm:22s} {f:3d} / {n}")
+    for k, (f, n) in failures["by_chain_and_iw_effect"].items():
+        print(f"  {k:60s} {f:3d} / {n}")
     print("\n## per-cell arm levels (handshake ms; excess = over the base 0 %-loss median of that RTT and chain)")
     print("rtt\tloss\tchain\tarm\tn\tfail\tmedian\tmean\tmed_excess\tmean_excess\tp95\tp99\tiw\tsrv_rto_share")
     for cell in cells:
@@ -266,13 +339,20 @@ def main() -> None:
             print(f"  {arm:22s} mean {a['mean_ms']:8.2f} ms  CI [{a['ci'][0]:.2f}, {a['ci'][1]:.2f}]")
         for label, c in p["contrasts"].items():
             print(f"  diff {label:34s} {c['mean_diff_ms']:+8.2f} ms  CI [{c['ci'][0]:+.2f}, {c['ci'][1]:+.2f}]")
+    print("\n## loss-induced excess (mean at loss minus the same arm's mean at 0 %), iw arm minus its counterpart")
+    for key, c in lossx["per_cell"].items():
+        print(f"  {key:70s} a {c['loss_excess_a_ms']:+7.2f}  b {c['loss_excess_b_ms']:+7.2f}  diff {c['diff_ms']:+7.2f} [{c['diff_ci'][0]:+.2f}, {c['diff_ci'][1]:+.2f}]")
+    for key, c in lossx["pooled"].items():
+        print(f"  POOLED {key:50s} a {c['loss_excess_a_ms']:+7.2f}  b {c['loss_excess_b_ms']:+7.2f}  diff {c['diff_ms']:+7.2f} [{c['diff_ci'][0]:+.2f}, {c['diff_ci'][1]:+.2f}] ({c['cells']} cells)")
+    for key, c in lossx["combined"].items():
+        print(f"  COMBINED {key:80s} diff {c['diff_ms']:+7.2f} [{c['diff_ci'][0]:+.2f}, {c['diff_ci'][1]:+.2f}] ({c['cells_x_pairs']} cell-pairs)")
     if args.json:
         ser = lambda k: "|".join(str(x) for x in k)  # noqa: E731
         args.json.write_text(json.dumps({
             "meta": meta, "B": B, "seed": args.seed, "timeout_ms": TIMEOUT_MS,
             "baseline_ms": {f"{k[0]}|{k[1]}": v for k, v in base_ms.items()},
             "cells": {ser(k): v for k, v in stats.items()}, "contrasts": {ser(k): v for k, v in contrasts.items()},
-            "pooled": pooled_out}, indent=1, default=float))
+            "pooled": pooled_out, "loss_excess": lossx, "failures": failures, "drop_failures": args.drop_failures}, indent=1, default=float))
 
 
 if __name__ == "__main__":

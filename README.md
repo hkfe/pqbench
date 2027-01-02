@@ -75,6 +75,10 @@ loss, rather than a production deployment.
   server flight reduced forced tail-loss excess from 246 to 29 ms at 20 ms RTT,
   and from 406 to 129 ms at 100 ms RTT. This was a small lab test.
   [Prototype report](docs/swarm/prelim/PRELIM-SRV-TRAILER.md).
+* **PQ-sized server initial window, preliminary:** an ML-DSA-44 chain whose server flight is one segment over
+  IW10 costs every handshake one extra round trip; setting the server route's `initcwnd` to the flight size removes it
+  (-19.9 ms at 20 ms RTT, -100 ms at 100 ms RTT, 0 on chains that fit) and looks additive with the existing fixes. Lab only, no
+  bottleneck queue. [Prototype report](docs/swarm/prelim/PRELIM-IW-FIT.md).
 * **ML-KEM variant sizes:** no studied 768-class variant fits a one-segment hybrid
   hello in the project's byte model. The smallest target is 1,461 bytes, still
   13 bytes over the limit. [Study](docs/swarm/MLKEM-INTERNAL-VARIANTS.md) and

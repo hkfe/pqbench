@@ -1,0 +1,387 @@
+# iw_fit analysis (PRELIMINARY)  workers=28 waves=[0, 1, 2, 3, 4]/5 trials=102106 commits=['uncommitted']
+
+## failures (trials that did not complete; imputed at 20 s unless --drop-failures)
+total 38
+  base                     3 / 17024
+  iw_fit                   6 / 17024
+  ack_hold2                6 / 17024
+  iw_fit_ack_hold2         9 / 17024
+  srv_trailer              7 / 17024
+  iw_fit_srv_trailer       7 / 17024
+  window differs (ML-DSA d3) / iw arms                           8 / 12768
+  window differs (ML-DSA d3) / non-iw arms                       2 / 12768
+  window identical (other chains) / iw arms                     14 / 38304
+  window identical (other chains) / non-iw arms                 14 / 38304
+
+## per-cell arm levels (handshake ms; excess = over the base 0 %-loss median of that RTT and chain)
+rtt	loss	chain	arm	n	fail	median	mean	med_excess	mean_excess	p95	p99	iw	srv_rto_share
+20	0	hybrid|mldsa44|d2	base	1064	0	20.7	20.8	0.0	0.0	20.9	21.0	10	0.000
+20	0	hybrid|mldsa44|d2	iw_fit	1064	0	20.7	20.8	0.0	0.0	20.9	21.0	10	0.000
+20	0	hybrid|mldsa44|d2	ack_hold2	1064	0	20.7	20.8	0.0	0.0	20.9	21.0	10	0.000
+20	0	hybrid|mldsa44|d2	iw_fit_ack_hold2	1064	0	20.7	20.8	0.0	0.0	20.9	21.0	10	0.000
+20	0	hybrid|mldsa44|d2	srv_trailer	1064	0	20.8	20.8	0.0	0.0	20.9	21.0	10	0.000
+20	0	hybrid|mldsa44|d2	iw_fit_srv_trailer	1064	0	20.8	20.8	0.0	0.0	20.9	21.0	10	0.000
+20	0	hybrid|mldsa44|d3	base	1064	0	40.7	40.7	0.0	0.0	40.8	40.9	10	0.000
+20	0	hybrid|mldsa44|d3	iw_fit	1064	0	20.8	20.8	-19.9	-19.9	20.9	21.0	12	0.000
+20	0	hybrid|mldsa44|d3	ack_hold2	1064	0	40.7	40.7	0.0	0.0	40.8	40.9	10	0.000
+20	0	hybrid|mldsa44|d3	iw_fit_ack_hold2	1064	0	20.8	20.8	-19.9	-19.9	20.9	21.0	12	0.000
+20	0	hybrid|mldsa44|d3	srv_trailer	1064	0	40.7	40.7	0.0	0.0	40.9	41.0	10	0.000
+20	0	hybrid|mldsa44|d3	iw_fit_srv_trailer	1064	0	20.8	20.8	-19.9	-19.9	21.0	21.1	12	0.000
+20	0	hybrid|rsa2048|d2	base	1064	0	21.1	21.1	0.0	-0.0	21.1	21.1	10	0.000
+20	0	hybrid|rsa2048|d2	iw_fit	1064	0	21.1	21.1	0.0	0.0	21.1	21.2	10	0.000
+20	0	hybrid|rsa2048|d2	ack_hold2	1064	0	21.1	21.1	0.0	0.0	21.1	21.1	10	0.000
+20	0	hybrid|rsa2048|d2	iw_fit_ack_hold2	1064	0	21.1	21.1	0.0	0.0	21.1	21.2	10	0.000
+20	0	hybrid|rsa2048|d2	srv_trailer	1064	0	21.1	21.1	0.0	0.0	21.1	21.2	10	0.000
+20	0	hybrid|rsa2048|d2	iw_fit_srv_trailer	1064	0	21.1	21.1	0.0	0.0	21.1	21.2	10	0.000
+20	0	hybrid|rsa2048|d3	base	1064	0	21.1	21.1	0.0	-0.0	21.1	21.2	10	0.000
+20	0	hybrid|rsa2048|d3	iw_fit	1064	0	21.1	21.1	-0.0	-0.0	21.1	21.2	10	0.000
+20	0	hybrid|rsa2048|d3	ack_hold2	1064	0	21.1	21.1	0.0	0.0	21.1	21.2	10	0.000
+20	0	hybrid|rsa2048|d3	iw_fit_ack_hold2	1064	0	21.1	21.1	-0.0	-0.0	21.1	21.2	10	0.000
+20	0	hybrid|rsa2048|d3	srv_trailer	1064	0	21.1	21.1	0.0	0.0	21.2	21.2	10	0.000
+20	0	hybrid|rsa2048|d3	iw_fit_srv_trailer	1064	0	21.1	21.1	0.0	0.0	21.2	21.2	10	0.000
+20	2	hybrid|mldsa44|d2	base	1064	0	20.8	53.8	0.0	33.1	80.8	489.6	10	0.028
+20	2	hybrid|mldsa44|d2	iw_fit	1064	0	20.8	51.3	0.0	30.5	69.7	346.8	10	0.015
+20	2	hybrid|mldsa44|d2	ack_hold2	1064	0	20.8	37.2	0.0	16.5	80.8	339.4	10	0.024
+20	2	hybrid|mldsa44|d2	iw_fit_ack_hold2	1064	0	20.8	52.7	0.0	31.9	105.7	586.3	10	0.025
+20	2	hybrid|mldsa44|d2	srv_trailer	1062	0	20.8	40.7	0.0	20.0	69.4	377.4	10	0.018
+20	2	hybrid|mldsa44|d2	iw_fit_srv_trailer	1064	0	20.8	40.8	0.0	20.1	60.8	330.6	10	0.019
+20	2	hybrid|mldsa44|d3	base	1064	0	40.7	59.0	0.0	18.3	81.0	416.0	10	0.027
+20	2	hybrid|mldsa44|d3	iw_fit	1062	0	20.8	75.5	-19.9	34.8	80.9	937.1	12	0.024
+20	2	hybrid|mldsa44|d3	ack_hold2	1064	0	40.7	90.3	0.0	49.6	81.0	411.7	10	0.024
+20	2	hybrid|mldsa44|d3	iw_fit_ack_hold2	1063	0	20.8	37.9	-19.9	-2.8	80.8	328.9	12	0.019
+20	2	hybrid|mldsa44|d3	srv_trailer	1064	0	40.7	53.8	0.0	13.1	69.1	312.5	10	0.019
+20	2	hybrid|mldsa44|d3	iw_fit_srv_trailer	1064	0	20.8	42.3	-19.9	1.6	70.7	354.4	12	0.028
+20	2	hybrid|rsa2048|d2	base	1063	0	21.1	32.1	0.0	11.0	49.6	311.3	10	0.016
+20	2	hybrid|rsa2048|d2	iw_fit	1064	0	21.1	39.7	0.0	18.6	49.2	313.4	10	0.023
+20	2	hybrid|rsa2048|d2	ack_hold2	1064	0	21.1	60.1	0.0	39.1	50.2	313.6	10	0.025
+20	2	hybrid|rsa2048|d2	iw_fit_ack_hold2	1061	0	21.1	58.0	0.0	36.9	50.8	317.5	10	0.026
+20	2	hybrid|rsa2048|d2	srv_trailer	1064	0	21.1	30.7	0.0	9.6	41.1	299.3	10	0.015
+20	2	hybrid|rsa2048|d2	iw_fit_srv_trailer	1064	0	21.1	48.2	0.0	27.1	49.3	591.7	10	0.015
+20	2	hybrid|rsa2048|d3	base	1064	0	21.1	42.0	0.0	20.9	49.8	313.3	10	0.021
+20	2	hybrid|rsa2048|d3	iw_fit	1064	0	21.1	43.9	0.0	22.8	50.7	489.4	10	0.023
+20	2	hybrid|rsa2048|d3	ack_hold2	1064	0	21.1	39.6	0.0	18.5	50.4	312.6	10	0.015
+20	2	hybrid|rsa2048|d3	iw_fit_ack_hold2	1064	0	21.1	39.0	0.0	17.9	62.2	313.3	10	0.024
+20	2	hybrid|rsa2048|d3	srv_trailer	1063	0	21.1	38.3	0.0	17.2	41.2	276.3	10	0.013
+20	2	hybrid|rsa2048|d3	iw_fit_srv_trailer	1064	0	21.1	37.4	0.0	16.3	49.4	311.1	10	0.020
+100	0	hybrid|mldsa44|d2	base	1064	0	100.9	100.9	0.0	0.0	101.0	101.1	10	0.000
+100	0	hybrid|mldsa44|d2	iw_fit	1064	0	100.9	100.9	0.0	0.0	101.0	101.1	10	0.000
+100	0	hybrid|mldsa44|d2	ack_hold2	1064	0	100.9	100.9	0.0	0.0	101.0	101.1	10	0.000
+100	0	hybrid|mldsa44|d2	iw_fit_ack_hold2	1064	0	100.9	100.9	0.0	0.0	101.0	101.1	10	0.000
+100	0	hybrid|mldsa44|d2	srv_trailer	1064	0	100.9	100.9	0.0	0.0	101.0	101.1	10	0.000
+100	0	hybrid|mldsa44|d2	iw_fit_srv_trailer	1064	0	100.9	100.9	0.0	0.0	101.0	101.2	10	0.000
+100	0	hybrid|mldsa44|d3	base	1064	0	200.9	200.9	0.0	0.0	201.0	201.1	10	0.000
+100	0	hybrid|mldsa44|d3	iw_fit	1064	0	100.9	100.9	-100.0	-99.9	101.1	101.2	12	0.000
+100	0	hybrid|mldsa44|d3	ack_hold2	1064	0	200.9	200.9	0.0	0.0	201.0	201.1	10	0.000
+100	0	hybrid|mldsa44|d3	iw_fit_ack_hold2	1064	0	100.9	100.9	-100.0	-99.9	101.0	101.2	12	0.000
+100	0	hybrid|mldsa44|d3	srv_trailer	1064	0	200.9	200.9	0.0	0.0	201.0	201.1	10	0.000
+100	0	hybrid|mldsa44|d3	iw_fit_srv_trailer	1064	0	100.9	100.9	-99.9	-99.9	101.1	101.2	12	0.000
+100	0	hybrid|rsa2048|d2	base	1064	0	101.2	101.2	0.0	0.0	101.3	101.3	10	0.000
+100	0	hybrid|rsa2048|d2	iw_fit	1064	0	101.2	101.2	0.0	0.0	101.3	101.3	10	0.000
+100	0	hybrid|rsa2048|d2	ack_hold2	1064	0	101.2	101.2	-0.0	0.0	101.3	101.3	10	0.000
+100	0	hybrid|rsa2048|d2	iw_fit_ack_hold2	1064	0	101.2	101.2	0.0	0.0	101.3	101.3	10	0.000
+100	0	hybrid|rsa2048|d2	srv_trailer	1064	0	101.2	101.2	0.0	0.0	101.3	101.3	10	0.000
+100	0	hybrid|rsa2048|d2	iw_fit_srv_trailer	1064	0	101.2	101.2	0.0	0.0	101.3	101.3	10	0.000
+100	0	hybrid|rsa2048|d3	base	1064	0	101.2	101.2	0.0	0.0	101.3	101.3	10	0.000
+100	0	hybrid|rsa2048|d3	iw_fit	1064	0	101.2	101.2	-0.0	0.0	101.3	101.3	10	0.000
+100	0	hybrid|rsa2048|d3	ack_hold2	1064	0	101.2	101.2	-0.0	-0.0	101.3	101.3	10	0.000
+100	0	hybrid|rsa2048|d3	iw_fit_ack_hold2	1064	0	101.2	101.2	0.0	0.0	101.3	101.3	10	0.000
+100	0	hybrid|rsa2048|d3	srv_trailer	1064	0	101.2	101.2	0.0	0.0	101.3	101.3	10	0.000
+100	0	hybrid|rsa2048|d3	iw_fit_srv_trailer	1064	0	101.2	101.2	0.0	0.0	101.3	101.3	10	0.000
+100	2	hybrid|mldsa44|d2	base	1064	0	100.9	156.2	0.0	55.3	329.4	829.2	10	0.017
+100	2	hybrid|mldsa44|d2	iw_fit	1064	0	100.9	149.3	0.0	48.4	301.0	808.4	10	0.011
+100	2	hybrid|mldsa44|d2	ack_hold2	1060	0	100.9	174.6	0.0	73.8	329.2	876.4	10	0.018
+100	2	hybrid|mldsa44|d2	iw_fit_ack_hold2	1064	0	100.9	141.5	0.0	40.7	329.7	809.3	10	0.015
+100	2	hybrid|mldsa44|d2	srv_trailer	1063	0	100.9	138.3	0.0	37.4	229.9	809.2	10	0.014
+100	2	hybrid|mldsa44|d2	iw_fit_srv_trailer	1061	0	100.9	161.4	0.0	60.6	329.3	913.2	10	0.019
+100	2	hybrid|mldsa44|d3	base	1064	0	200.9	244.5	0.0	43.7	329.8	1027.1	10	0.018
+100	2	hybrid|mldsa44|d3	iw_fit	1061	0	100.9	153.9	-99.9	-46.9	330.5	1333.8	12	0.015
+100	2	hybrid|mldsa44|d3	ack_hold2	1063	0	200.9	236.6	0.0	35.7	401.0	949.7	10	0.019
+100	2	hybrid|mldsa44|d3	iw_fit_ack_hold2	1063	0	100.9	141.3	-99.9	-59.6	327.3	812.2	12	0.011
+100	2	hybrid|mldsa44|d3	srv_trailer	1063	0	200.9	235.5	0.0	34.6	301.2	815.2	10	0.022
+100	2	hybrid|mldsa44|d3	iw_fit_srv_trailer	1063	0	101.0	146.9	-99.9	-54.0	230.6	727.4	12	0.013
+100	2	hybrid|rsa2048|d2	base	1062	0	101.2	122.0	0.0	20.9	228.7	714.2	10	0.012
+100	2	hybrid|rsa2048|d2	iw_fit	1064	0	101.2	142.2	0.0	41.0	229.6	713.5	10	0.018
+100	2	hybrid|rsa2048|d2	ack_hold2	1063	0	101.2	145.8	0.0	44.6	230.6	769.1	10	0.009
+100	2	hybrid|rsa2048|d2	iw_fit_ack_hold2	1063	0	101.2	128.5	0.0	27.4	229.8	713.2	10	0.016
+100	2	hybrid|rsa2048|d2	srv_trailer	1063	0	101.2	155.2	0.0	54.0	230.3	885.2	10	0.013
+100	2	hybrid|rsa2048|d2	iw_fit_srv_trailer	1064	0	101.2	132.1	0.0	31.0	201.3	714.2	10	0.008
+100	2	hybrid|rsa2048|d3	base	1064	0	101.2	135.5	0.0	34.3	230.8	808.4	10	0.020
+100	2	hybrid|rsa2048|d3	iw_fit	1063	0	101.2	153.3	0.0	52.1	229.8	1006.2	10	0.015
+100	2	hybrid|rsa2048|d3	ack_hold2	1064	0	101.2	136.0	0.0	34.8	230.2	715.2	10	0.018
+100	2	hybrid|rsa2048|d3	iw_fit_ack_hold2	1061	0	101.2	146.0	0.0	44.8	408.0	830.8	10	0.013
+100	2	hybrid|rsa2048|d3	srv_trailer	1063	0	101.2	123.3	0.0	22.1	229.4	710.9	10	0.009
+100	2	hybrid|rsa2048|d3	iw_fit_srv_trailer	1061	0	101.2	140.3	0.0	39.1	329.3	753.1	10	0.018
+
+## per-cell arm differences (ms, 95 % bootstrap CI)
+rtt	loss	chain	contrast	mean_diff [CI]	median_diff [CI]
+20	0	hybrid|mldsa44|d2	iw_fit - base	+0.00 [-0.00, +0.01]	+0.00 [-0.00, +0.01]
+20	0	hybrid|mldsa44|d2	ack_hold2 - base	+0.01 [+0.00, +0.01]	+0.01 [+0.00, +0.01]
+20	0	hybrid|mldsa44|d2	srv_trailer - base	+0.02 [+0.01, +0.02]	+0.02 [+0.01, +0.03]
+20	0	hybrid|mldsa44|d2	iw_fit+ack_hold2 - base	+0.00 [-0.00, +0.01]	+0.01 [+0.00, +0.01]
+20	0	hybrid|mldsa44|d2	iw_fit+srv_trailer - base	+0.02 [+0.02, +0.03]	+0.02 [+0.02, +0.03]
+20	0	hybrid|mldsa44|d2	iw_fit+ack_hold2 - ack_hold2	-0.00 [-0.01, +0.00]	-0.00 [-0.01, +0.00]
+20	0	hybrid|mldsa44|d2	iw_fit+srv_trailer - srv_trailer	+0.00 [-0.00, +0.01]	+0.00 [-0.00, +0.01]
+20	0	hybrid|mldsa44|d3	iw_fit - base	-19.90 [-19.90, -19.89]	-19.90 [-19.90, -19.89]
+20	0	hybrid|mldsa44|d3	ack_hold2 - base	+0.00 [-0.00, +0.01]	+0.00 [-0.00, +0.01]
+20	0	hybrid|mldsa44|d3	srv_trailer - base	+0.02 [+0.01, +0.02]	+0.02 [+0.01, +0.02]
+20	0	hybrid|mldsa44|d3	iw_fit+ack_hold2 - base	-19.90 [-19.91, -19.90]	-19.90 [-19.90, -19.89]
+20	0	hybrid|mldsa44|d3	iw_fit+srv_trailer - base	-19.87 [-19.88, -19.87]	-19.87 [-19.88, -19.87]
+20	0	hybrid|mldsa44|d3	iw_fit+ack_hold2 - ack_hold2	-19.90 [-19.91, -19.90]	-19.90 [-19.91, -19.90]
+20	0	hybrid|mldsa44|d3	iw_fit+srv_trailer - srv_trailer	-19.89 [-19.90, -19.89]	-19.89 [-19.90, -19.89]
+20	0	hybrid|rsa2048|d2	iw_fit - base	+0.00 [+0.00, +0.01]	+0.00 [-0.00, +0.01]
+20	0	hybrid|rsa2048|d2	ack_hold2 - base	+0.00 [+0.00, +0.01]	+0.00 [-0.00, +0.01]
+20	0	hybrid|rsa2048|d2	srv_trailer - base	+0.02 [+0.01, +0.02]	+0.02 [+0.01, +0.02]
+20	0	hybrid|rsa2048|d2	iw_fit+ack_hold2 - base	+0.00 [+0.00, +0.01]	+0.00 [+0.00, +0.01]
+20	0	hybrid|rsa2048|d2	iw_fit+srv_trailer - base	+0.01 [+0.01, +0.02]	+0.01 [+0.01, +0.02]
+20	0	hybrid|rsa2048|d2	iw_fit+ack_hold2 - ack_hold2	+0.00 [-0.00, +0.00]	+0.00 [-0.00, +0.00]
+20	0	hybrid|rsa2048|d2	iw_fit+srv_trailer - srv_trailer	-0.00 [-0.00, +0.00]	-0.00 [-0.01, +0.00]
+20	0	hybrid|rsa2048|d3	iw_fit - base	-0.00 [-0.00, +0.00]	-0.00 [-0.01, +0.00]
+20	0	hybrid|rsa2048|d3	ack_hold2 - base	+0.00 [-0.00, +0.01]	+0.00 [-0.00, +0.01]
+20	0	hybrid|rsa2048|d3	srv_trailer - base	+0.01 [+0.01, +0.01]	+0.01 [+0.01, +0.01]
+20	0	hybrid|rsa2048|d3	iw_fit+ack_hold2 - base	+0.00 [-0.00, +0.00]	-0.00 [-0.00, +0.00]
+20	0	hybrid|rsa2048|d3	iw_fit+srv_trailer - base	+0.01 [+0.01, +0.02]	+0.01 [+0.01, +0.02]
+20	0	hybrid|rsa2048|d3	iw_fit+ack_hold2 - ack_hold2	-0.00 [-0.01, +0.00]	-0.00 [-0.01, +0.00]
+20	0	hybrid|rsa2048|d3	iw_fit+srv_trailer - srv_trailer	+0.00 [-0.00, +0.01]	+0.00 [-0.00, +0.01]
+20	2	hybrid|mldsa44|d2	iw_fit - base	-2.54 [-27.29, +20.10]	-0.00 [-0.01, +0.00]
+20	2	hybrid|mldsa44|d2	ack_hold2 - base	-16.55 [-36.80, +0.01]	+0.00 [-0.01, +0.01]
+20	2	hybrid|mldsa44|d2	srv_trailer - base	-13.07 [-33.74, +5.39]	+0.02 [+0.01, +0.03]
+20	2	hybrid|mldsa44|d2	iw_fit+ack_hold2 - base	-1.11 [-25.33, +21.15]	+0.01 [+0.00, +0.02]
+20	2	hybrid|mldsa44|d2	iw_fit+srv_trailer - base	-12.97 [-36.03, +8.93]	+0.03 [+0.02, +0.03]
+20	2	hybrid|mldsa44|d2	iw_fit+ack_hold2 - ack_hold2	+15.44 [+2.66, +29.81]	+0.01 [+0.00, +0.02]
+20	2	hybrid|mldsa44|d2	iw_fit+srv_trailer - srv_trailer	+0.09 [-14.25, +17.55]	+0.00 [-0.00, +0.01]
+20	2	hybrid|mldsa44|d3	iw_fit - base	+16.45 [-16.94, +57.14]	-19.90 [-19.91, -19.90]
+20	2	hybrid|mldsa44|d3	ack_hold2 - base	+31.31 [+1.99, +66.17]	+0.00 [-0.00, +0.01]
+20	2	hybrid|mldsa44|d3	srv_trailer - base	-5.24 [-12.92, +1.94]	+0.02 [+0.01, +0.02]
+20	2	hybrid|mldsa44|d3	iw_fit+ack_hold2 - base	-21.09 [-29.29, -13.22]	-19.90 [-19.91, -19.90]
+20	2	hybrid|mldsa44|d3	iw_fit+srv_trailer - base	-16.74 [-26.97, -5.65]	-19.87 [-19.88, -19.87]
+20	2	hybrid|mldsa44|d3	iw_fit+ack_hold2 - ack_hold2	-52.41 [-87.68, -23.13]	-19.91 [-19.92, -19.90]
+20	2	hybrid|mldsa44|d3	iw_fit+srv_trailer - srv_trailer	-11.50 [-21.08, -0.92]	-19.89 [-19.90, -19.88]
+20	2	hybrid|rsa2048|d2	iw_fit - base	+7.57 [-4.34, +23.11]	+0.00 [-0.00, +0.01]
+20	2	hybrid|rsa2048|d2	ack_hold2 - base	+28.04 [+3.09, +63.41]	+0.00 [+0.00, +0.01]
+20	2	hybrid|rsa2048|d2	srv_trailer - base	-1.44 [-8.19, +5.21]	+0.01 [+0.01, +0.02]
+20	2	hybrid|rsa2048|d2	iw_fit+ack_hold2 - base	+25.88 [+2.03, +61.49]	+0.00 [-0.00, +0.01]
+20	2	hybrid|rsa2048|d2	iw_fit+srv_trailer - base	+16.07 [+2.43, +34.25]	+0.02 [+0.01, +0.02]
+20	2	hybrid|rsa2048|d2	iw_fit+ack_hold2 - ack_hold2	-2.16 [-45.02, +41.91]	-0.00 [-0.01, +0.00]
+20	2	hybrid|rsa2048|d2	iw_fit+srv_trailer - srv_trailer	+17.50 [+3.53, +35.44]	+0.00 [-0.00, +0.01]
+20	2	hybrid|rsa2048|d3	iw_fit - base	+1.91 [-13.61, +15.96]	+0.00 [-0.00, +0.01]
+20	2	hybrid|rsa2048|d3	ack_hold2 - base	-2.39 [-15.48, +10.49]	-0.00 [-0.00, +0.00]
+20	2	hybrid|rsa2048|d3	srv_trailer - base	-3.75 [-19.89, +14.10]	+0.01 [+0.01, +0.02]
+20	2	hybrid|rsa2048|d3	iw_fit+ack_hold2 - base	-3.06 [-16.68, +8.59]	+0.00 [-0.00, +0.01]
+20	2	hybrid|rsa2048|d3	iw_fit+srv_trailer - base	-4.62 [-19.88, +11.16]	+0.02 [+0.01, +0.02]
+20	2	hybrid|rsa2048|d3	iw_fit+ack_hold2 - ack_hold2	-0.66 [-12.11, +9.96]	+0.00 [-0.00, +0.01]
+20	2	hybrid|rsa2048|d3	iw_fit+srv_trailer - srv_trailer	-0.87 [-20.33, +17.02]	+0.00 [-0.00, +0.01]
+100	0	hybrid|mldsa44|d2	iw_fit - base	+0.00 [-0.01, +0.01]	+0.00 [-0.00, +0.01]
+100	0	hybrid|mldsa44|d2	ack_hold2 - base	+0.00 [-0.00, +0.01]	+0.00 [-0.00, +0.01]
+100	0	hybrid|mldsa44|d2	srv_trailer - base	+0.01 [+0.01, +0.02]	+0.01 [+0.01, +0.02]
+100	0	hybrid|mldsa44|d2	iw_fit+ack_hold2 - base	+0.01 [-0.00, +0.01]	+0.00 [-0.00, +0.01]
+100	0	hybrid|mldsa44|d2	iw_fit+srv_trailer - base	+0.01 [+0.01, +0.02]	+0.01 [+0.01, +0.02]
+100	0	hybrid|mldsa44|d2	iw_fit+ack_hold2 - ack_hold2	+0.00 [-0.00, +0.01]	-0.00 [-0.01, +0.01]
+100	0	hybrid|mldsa44|d2	iw_fit+srv_trailer - srv_trailer	+0.00 [-0.00, +0.01]	+0.00 [-0.01, +0.01]
+100	0	hybrid|mldsa44|d3	iw_fit - base	-99.96 [-99.97, -99.95]	-99.96 [-99.96, -99.95]
+100	0	hybrid|mldsa44|d3	ack_hold2 - base	+0.00 [-0.00, +0.01]	+0.00 [-0.00, +0.01]
+100	0	hybrid|mldsa44|d3	srv_trailer - base	+0.01 [+0.01, +0.02]	+0.02 [+0.01, +0.02]
+100	0	hybrid|mldsa44|d3	iw_fit+ack_hold2 - base	-99.96 [-99.97, -99.96]	-99.96 [-99.96, -99.95]
+100	0	hybrid|mldsa44|d3	iw_fit+srv_trailer - base	-99.94 [-99.95, -99.94]	-99.94 [-99.94, -99.93]
+100	0	hybrid|mldsa44|d3	iw_fit+ack_hold2 - ack_hold2	-99.97 [-99.97, -99.96]	-99.96 [-99.97, -99.95]
+100	0	hybrid|mldsa44|d3	iw_fit+srv_trailer - srv_trailer	-99.95 [-99.96, -99.95]	-99.95 [-99.96, -99.95]
+100	0	hybrid|rsa2048|d2	iw_fit - base	-0.00 [-0.01, +0.00]	+0.00 [-0.00, +0.01]
+100	0	hybrid|rsa2048|d2	ack_hold2 - base	+0.00 [-0.01, +0.01]	-0.00 [-0.01, +0.01]
+100	0	hybrid|rsa2048|d2	srv_trailer - base	+0.01 [+0.01, +0.02]	+0.01 [+0.01, +0.02]
+100	0	hybrid|rsa2048|d2	iw_fit+ack_hold2 - base	-0.00 [-0.01, +0.01]	+0.00 [-0.00, +0.01]
+100	0	hybrid|rsa2048|d2	iw_fit+srv_trailer - base	+0.01 [+0.01, +0.02]	+0.01 [+0.01, +0.02]
+100	0	hybrid|rsa2048|d2	iw_fit+ack_hold2 - ack_hold2	-0.00 [-0.01, +0.00]	+0.00 [-0.00, +0.01]
+100	0	hybrid|rsa2048|d2	iw_fit+srv_trailer - srv_trailer	-0.00 [-0.01, +0.00]	+0.00 [-0.00, +0.01]
+100	0	hybrid|rsa2048|d3	iw_fit - base	+0.00 [-0.00, +0.01]	-0.00 [-0.01, +0.01]
+100	0	hybrid|rsa2048|d3	ack_hold2 - base	-0.00 [-0.01, +0.00]	-0.00 [-0.01, +0.01]
+100	0	hybrid|rsa2048|d3	srv_trailer - base	+0.01 [+0.00, +0.01]	+0.01 [+0.01, +0.02]
+100	0	hybrid|rsa2048|d3	iw_fit+ack_hold2 - base	+0.00 [-0.01, +0.01]	+0.00 [-0.00, +0.01]
+100	0	hybrid|rsa2048|d3	iw_fit+srv_trailer - base	+0.01 [+0.01, +0.02]	+0.01 [+0.01, +0.02]
+100	0	hybrid|rsa2048|d3	iw_fit+ack_hold2 - ack_hold2	+0.00 [-0.00, +0.01]	+0.00 [-0.00, +0.01]
+100	0	hybrid|rsa2048|d3	iw_fit+srv_trailer - srv_trailer	+0.00 [-0.00, +0.01]	+0.00 [-0.01, +0.01]
+100	2	hybrid|mldsa44|d2	iw_fit - base	-6.86 [-36.81, +24.42]	+0.00 [-0.00, +0.01]
+100	2	hybrid|mldsa44|d2	ack_hold2 - base	+18.45 [-24.22, +68.34]	+0.01 [+0.00, +0.02]
+100	2	hybrid|mldsa44|d2	srv_trailer - base	-17.91 [-43.47, +2.95]	+0.03 [+0.02, +0.04]
+100	2	hybrid|mldsa44|d2	iw_fit+ack_hold2 - base	-14.63 [-39.91, +7.76]	+0.01 [+0.00, +0.02]
+100	2	hybrid|mldsa44|d2	iw_fit+srv_trailer - base	+5.26 [-32.72, +49.67]	+0.03 [+0.02, +0.03]
+100	2	hybrid|mldsa44|d2	iw_fit+ack_hold2 - ack_hold2	-33.08 [-79.56, +2.23]	+0.00 [-0.01, +0.01]
+100	2	hybrid|mldsa44|d2	iw_fit+srv_trailer - srv_trailer	+23.17 [-4.92, +63.31]	-0.00 [-0.01, +0.01]
+100	2	hybrid|mldsa44|d3	iw_fit - base	-90.60 [-114.09, -67.79]	-99.96 [-99.97, -99.95]
+100	2	hybrid|mldsa44|d3	ack_hold2 - base	-7.93 [-29.87, +13.79]	-0.00 [-0.01, +0.00]
+100	2	hybrid|mldsa44|d3	srv_trailer - base	-9.08 [-30.70, +11.23]	+0.02 [+0.01, +0.03]
+100	2	hybrid|mldsa44|d3	iw_fit+ack_hold2 - base	-103.28 [-124.98, -83.14]	-99.96 [-99.96, -99.94]
+100	2	hybrid|mldsa44|d3	iw_fit+srv_trailer - base	-97.62 [-123.64, -71.22]	-99.93 [-99.94, -99.92]
+100	2	hybrid|mldsa44|d3	iw_fit+ack_hold2 - ack_hold2	-95.35 [-112.13, -78.50]	-99.95 [-99.96, -99.94]
+100	2	hybrid|mldsa44|d3	iw_fit+srv_trailer - srv_trailer	-88.54 [-109.67, -63.83]	-99.95 [-99.96, -99.94]
+100	2	hybrid|rsa2048|d2	iw_fit - base	+20.16 [-2.29, +47.87]	-0.00 [-0.01, +0.00]
+100	2	hybrid|rsa2048|d2	ack_hold2 - base	+23.72 [+6.51, +44.59]	+0.00 [-0.00, +0.01]
+100	2	hybrid|rsa2048|d2	srv_trailer - base	+33.12 [+7.24, +66.25]	+0.01 [+0.01, +0.02]
+100	2	hybrid|rsa2048|d2	iw_fit+ack_hold2 - base	+6.49 [-5.20, +19.61]	+0.00 [-0.00, +0.01]
+100	2	hybrid|rsa2048|d2	iw_fit+srv_trailer - base	+10.10 [-5.80, +32.13]	+0.01 [+0.01, +0.02]
+100	2	hybrid|rsa2048|d2	iw_fit+ack_hold2 - ack_hold2	-17.23 [-41.20, +3.37]	-0.00 [-0.01, +0.01]
+100	2	hybrid|rsa2048|d2	iw_fit+srv_trailer - srv_trailer	-23.02 [-58.81, +9.86]	-0.00 [-0.00, +0.01]
+100	2	hybrid|rsa2048|d3	iw_fit - base	+17.77 [-7.67, +46.57]	+0.00 [-0.00, +0.01]
+100	2	hybrid|rsa2048|d3	ack_hold2 - base	+0.51 [-16.04, +18.45]	-0.00 [-0.01, +0.01]
+100	2	hybrid|rsa2048|d3	srv_trailer - base	-12.24 [-27.08, +0.68]	+0.01 [+0.00, +0.02]
+100	2	hybrid|rsa2048|d3	iw_fit+ack_hold2 - base	+10.42 [-9.42, +30.44]	+0.00 [-0.00, +0.01]
+100	2	hybrid|rsa2048|d3	iw_fit+srv_trailer - base	+4.73 [-13.49, +22.74]	+0.01 [+0.01, +0.02]
+100	2	hybrid|rsa2048|d3	iw_fit+ack_hold2 - ack_hold2	+9.92 [-9.22, +29.33]	+0.00 [-0.00, +0.01]
+100	2	hybrid|rsa2048|d3	iw_fit+srv_trailer - srv_trailer	+16.97 [+2.68, +33.76]	+0.00 [-0.00, +0.01]
+
+## pooled population mean (equal-weight mean of cell means)
+### all cells (16 cells)
+  base                   mean    90.81 ms  CI [88.65, 93.19]
+  iw_fit                 mean    81.06 ms  CI [77.31, 84.94]
+  ack_hold2              mean    95.51 ms  CI [91.78, 99.96]
+  iw_fit_ack_hold2       mean    77.04 ms  CI [74.57, 79.97]
+  srv_trailer            mean    88.96 ms  CI [86.82, 91.45]
+  iw_fit_srv_trailer     mean    77.34 ms  CI [74.39, 81.05]
+  diff iw_fit - base                         -9.75 ms  CI [-14.21, -5.18]
+  diff ack_hold2 - base                      +4.70 ms  CI [+0.10, +9.87]
+  diff srv_trailer - base                    -1.84 ms  CI [-5.01, +1.40]
+  diff iw_fit+ack_hold2 - base              -13.76 ms  CI [-17.29, -10.13]
+  diff iw_fit+srv_trailer - base            -13.47 ms  CI [-17.46, -9.24]
+  diff iw_fit+ack_hold2 - ack_hold2         -18.46 ms  CI [-23.29, -13.84]
+  diff iw_fit+srv_trailer - srv_trailer     -11.63 ms  CI [-15.53, -7.47]
+### loss 0 % (8 cells)
+  base                   mean    75.97 ms  CI [75.96, 75.97]
+  iw_fit                 mean    60.98 ms  CI [60.98, 60.99]
+  ack_hold2              mean    75.97 ms  CI [75.97, 75.97]
+  iw_fit_ack_hold2       mean    60.98 ms  CI [60.98, 60.99]
+  srv_trailer            mean    75.98 ms  CI [75.98, 75.98]
+  iw_fit_srv_trailer     mean    61.00 ms  CI [61.00, 61.00]
+  diff iw_fit - base                        -14.98 ms  CI [-14.98, -14.98]
+  diff ack_hold2 - base                      +0.00 ms  CI [+0.00, +0.00]
+  diff srv_trailer - base                    +0.01 ms  CI [+0.01, +0.02]
+  diff iw_fit+ack_hold2 - base              -14.98 ms  CI [-14.98, -14.98]
+  diff iw_fit+srv_trailer - base            -14.97 ms  CI [-14.97, -14.96]
+  diff iw_fit+ack_hold2 - ack_hold2         -14.98 ms  CI [-14.99, -14.98]
+  diff iw_fit+srv_trailer - srv_trailer     -14.98 ms  CI [-14.98, -14.98]
+### loss 2 % (8 cells)
+  base                   mean   105.65 ms  CI [101.33, 110.42]
+  iw_fit                 mean   101.13 ms  CI [93.63, 108.90]
+  ack_hold2              mean   115.04 ms  CI [107.60, 123.95]
+  iw_fit_ack_hold2       mean    93.10 ms  CI [88.15, 98.95]
+  srv_trailer            mean   101.95 ms  CI [97.65, 106.92]
+  iw_fit_srv_trailer     mean    93.67 ms  CI [87.78, 101.10]
+  diff iw_fit - base                         -4.52 ms  CI [-13.43, +4.63]
+  diff ack_hold2 - base                      +9.39 ms  CI [+0.20, +19.73]
+  diff srv_trailer - base                    -3.70 ms  CI [-10.04, +2.78]
+  diff iw_fit+ack_hold2 - base              -12.55 ms  CI [-19.59, -5.27]
+  diff iw_fit+srv_trailer - base            -11.97 ms  CI [-19.96, -3.51]
+  diff iw_fit+ack_hold2 - ack_hold2         -21.94 ms  CI [-31.59, -12.70]
+  diff iw_fit+srv_trailer - srv_trailer      -8.27 ms  CI [-16.08, +0.04]
+### chain hybrid|mldsa44|d2 (4 cells)
+  base                   mean    82.89 ms  CI [76.14, 90.60]
+  iw_fit                 mean    80.54 ms  CI [74.44, 87.91]
+  ack_hold2              mean    83.37 ms  CI [74.77, 95.25]
+  iw_fit_ack_hold2       mean    78.96 ms  CI [75.07, 83.30]
+  srv_trailer            mean    75.16 ms  CI [72.32, 78.32]
+  iw_fit_srv_trailer     mean    80.98 ms  CI [73.58, 91.14]
+  diff iw_fit - base                         -2.35 ms  CI [-11.97, +7.27]
+  diff ack_hold2 - base                      +0.48 ms  CI [-10.84, +13.76]
+  diff srv_trailer - base                    -7.74 ms  CI [-16.08, -0.12]
+  diff iw_fit+ack_hold2 - base               -3.93 ms  CI [-12.58, +4.32]
+  diff iw_fit+srv_trailer - base             -1.92 ms  CI [-12.65, +10.52]
+  diff iw_fit+ack_hold2 - ack_hold2          -4.41 ms  CI [-16.50, +5.40]
+  diff iw_fit+srv_trailer - srv_trailer      +5.82 ms  CI [-2.27, +16.34]
+### chain hybrid|mldsa44|d3 (4 cells)
+  base                   mean   136.28 ms  CI [132.18, 141.34]
+  iw_fit                 mean    87.78 ms  CI [78.89, 98.94]
+  ack_hold2              mean   142.13 ms  CI [134.42, 151.16]
+  iw_fit_ack_hold2       mean    75.22 ms  CI [72.23, 78.81]
+  srv_trailer            mean   132.71 ms  CI [129.55, 136.09]
+  iw_fit_srv_trailer     mean    77.74 ms  CI [73.15, 83.62]
+  diff iw_fit - base                        -48.50 ms  CI [-58.74, -36.44]
+  diff ack_hold2 - base                      +5.85 ms  CI [-3.91, +16.03]
+  diff srv_trailer - base                    -3.57 ms  CI [-9.38, +1.81]
+  diff iw_fit+ack_hold2 - base              -61.06 ms  CI [-67.01, -55.58]
+  diff iw_fit+srv_trailer - base            -58.54 ms  CI [-65.41, -51.55]
+  diff iw_fit+ack_hold2 - ack_hold2         -66.91 ms  CI [-76.69, -58.69]
+  diff iw_fit+srv_trailer - srv_trailer     -54.97 ms  CI [-60.68, -48.56]
+### chain hybrid|rsa2048|d2 (4 cells)
+  base                   mean    69.09 ms  CI [67.12, 71.12]
+  iw_fit                 mean    76.03 ms  CI [69.82, 83.82]
+  ack_hold2              mean    82.04 ms  CI [74.15, 92.11]
+  iw_fit_ack_hold2       mean    77.19 ms  CI [70.54, 86.36]
+  srv_trailer            mean    77.02 ms  CI [70.60, 85.08]
+  iw_fit_srv_trailer     mean    75.64 ms  CI [70.33, 82.36]
+  diff iw_fit - base                         +6.93 ms  CI [+0.31, +14.74]
+  diff ack_hold2 - base                     +12.94 ms  CI [+4.82, +23.23]
+  diff srv_trailer - base                    +7.93 ms  CI [+1.24, +16.27]
+  diff iw_fit+ack_hold2 - base               +8.09 ms  CI [+1.05, +17.46]
+  diff iw_fit+srv_trailer - base             +6.55 ms  CI [+0.86, +13.59]
+  diff iw_fit+ack_hold2 - ack_hold2          -4.85 ms  CI [-16.96, +7.24]
+  diff iw_fit+srv_trailer - srv_trailer      -1.38 ms  CI [-10.71, +7.96]
+### chain hybrid|rsa2048|d3 (4 cells)
+  base                   mean    74.96 ms  CI [71.35, 79.09]
+  iw_fit                 mean    79.88 ms  CI [73.85, 86.61]
+  ack_hold2              mean    74.48 ms  CI [71.05, 78.49]
+  iw_fit_ack_hold2       mean    76.80 ms  CI [72.57, 81.36]
+  srv_trailer            mean    70.96 ms  CI [67.77, 75.34]
+  iw_fit_srv_trailer     mean    74.99 ms  CI [70.69, 80.03]
+  diff iw_fit - base                         +4.92 ms  CI [-2.29, +12.58]
+  diff ack_hold2 - base                      -0.47 ms  CI [-5.98, +5.12]
+  diff srv_trailer - base                    -3.99 ms  CI [-9.54, +1.65]
+  diff iw_fit+ack_hold2 - base               +1.84 ms  CI [-4.02, +7.61]
+  diff iw_fit+srv_trailer - base             +0.03 ms  CI [-5.97, +6.16]
+  diff iw_fit+ack_hold2 - ack_hold2          +2.31 ms  CI [-3.44, +7.94]
+  diff iw_fit+srv_trailer - srv_trailer      +4.03 ms  CI [-2.15, +10.21]
+### RTT 20 ms (8 cells)
+  base                   mean    36.31 ms  CI [33.83, 39.25]
+  iw_fit                 mean    36.75 ms  CI [31.69, 42.47]
+  ack_hold2              mean    41.37 ms  CI [36.39, 47.47]
+  iw_fit_ack_hold2       mean    33.90 ms  CI [30.28, 38.72]
+  srv_trailer            mean    33.39 ms  CI [31.58, 35.70]
+  iw_fit_srv_trailer     mean    31.55 ms  CI [28.66, 35.04]
+  diff iw_fit - base                         +0.44 ms  CI [-5.50, +6.60]
+  diff ack_hold2 - base                      +5.05 ms  CI [-0.57, +11.73]
+  diff srv_trailer - base                    -2.93 ms  CI [-6.55, +0.44]
+  diff iw_fit+ack_hold2 - base               -2.41 ms  CI [-7.03, +3.04]
+  diff iw_fit+srv_trailer - base             -4.76 ms  CI [-9.08, -0.46]
+  diff iw_fit+ack_hold2 - ack_hold2          -7.46 ms  CI [-14.45, -0.68]
+  diff iw_fit+srv_trailer - srv_trailer      -1.83 ms  CI [-5.58, +2.15]
+### RTT 100 ms (8 cells)
+  base                   mean   145.30 ms  CI [141.73, 149.32]
+  iw_fit                 mean   125.36 ms  CI [120.44, 130.83]
+  ack_hold2              mean   149.64 ms  CI [144.46, 156.44]
+  iw_fit_ack_hold2       mean   120.18 ms  CI [117.33, 123.28]
+  srv_trailer            mean   144.54 ms  CI [140.76, 149.11]
+  iw_fit_srv_trailer     mean   123.12 ms  CI [118.16, 129.71]
+  diff iw_fit - base                        -19.94 ms  CI [-26.44, -13.34]
+  diff ack_hold2 - base                      +4.34 ms  CI [-2.70, +11.67]
+  diff srv_trailer - base                    -0.76 ms  CI [-6.22, +5.02]
+  diff iw_fit+ack_hold2 - base              -25.12 ms  CI [-29.98, -20.30]
+  diff iw_fit+srv_trailer - base            -22.18 ms  CI [-28.87, -14.90]
+  diff iw_fit+ack_hold2 - ack_hold2         -29.46 ms  CI [-36.41, -23.27]
+  diff iw_fit+srv_trailer - srv_trailer     -21.42 ms  CI [-28.05, -14.01]
+
+## loss-induced excess (mean at loss minus the same arm's mean at 0 %), iw arm minus its counterpart
+  20|2|hybrid|mldsa44|d2|iw_fit vs base                                  a  +30.51  b  +33.05  diff   -2.54 [-27.30, +20.09]
+  20|2|hybrid|mldsa44|d3|iw_fit vs base                                  a  +54.65  b  +18.30  diff  +36.35 [+2.96, +77.03]
+  20|2|hybrid|rsa2048|d2|iw_fit vs base                                  a  +18.59  b  +11.03  diff   +7.56 [-4.34, +23.11]
+  20|2|hybrid|rsa2048|d3|iw_fit vs base                                  a  +22.84  b  +20.92  diff   +1.91 [-13.61, +15.96]
+  100|2|hybrid|mldsa44|d2|iw_fit vs base                                 a  +48.43  b  +55.30  diff   -6.86 [-36.81, +24.41]
+  100|2|hybrid|mldsa44|d3|iw_fit vs base                                 a  +53.02  b  +43.66  diff   +9.36 [-14.12, +32.16]
+  100|2|hybrid|rsa2048|d2|iw_fit vs base                                 a  +41.03  b  +20.87  diff  +20.16 [-2.29, +47.88]
+  100|2|hybrid|rsa2048|d3|iw_fit vs base                                 a  +52.11  b  +34.34  diff  +17.77 [-7.67, +46.57]
+  20|2|hybrid|mldsa44|d2|iw_fit_ack_hold2 vs ack_hold2                   a  +31.93  b  +16.49  diff  +15.44 [+2.66, +29.81]
+  20|2|hybrid|mldsa44|d3|iw_fit_ack_hold2 vs ack_hold2                   a  +17.10  b  +49.61  diff  -32.50 [-67.78, -3.23]
+  20|2|hybrid|rsa2048|d2|iw_fit_ack_hold2 vs ack_hold2                   a  +36.91  b  +39.06  diff   -2.16 [-45.02, +41.91]
+  20|2|hybrid|rsa2048|d3|iw_fit_ack_hold2 vs ack_hold2                   a  +17.87  b  +18.53  diff   -0.66 [-12.11, +9.96]
+  100|2|hybrid|mldsa44|d2|iw_fit_ack_hold2 vs ack_hold2                  a  +40.66  b  +73.74  diff  -33.08 [-79.56, +2.23]
+  100|2|hybrid|mldsa44|d3|iw_fit_ack_hold2 vs ack_hold2                  a  +40.34  b  +35.72  diff   +4.62 [-12.16, +21.46]
+  100|2|hybrid|rsa2048|d2|iw_fit_ack_hold2 vs ack_hold2                  a  +27.36  b  +44.59  diff  -17.23 [-41.20, +3.37]
+  100|2|hybrid|rsa2048|d3|iw_fit_ack_hold2 vs ack_hold2                  a  +44.76  b  +34.84  diff   +9.92 [-9.22, +29.33]
+  20|2|hybrid|mldsa44|d2|iw_fit_srv_trailer vs srv_trailer               a  +20.05  b  +19.96  diff   +0.09 [-14.26, +17.55]
+  20|2|hybrid|mldsa44|d3|iw_fit_srv_trailer vs srv_trailer               a  +21.43  b  +13.04  diff   +8.39 [-1.19, +18.97]
+  20|2|hybrid|rsa2048|d2|iw_fit_srv_trailer vs srv_trailer               a  +27.08  b   +9.58  diff  +17.51 [+3.53, +35.44]
+  20|2|hybrid|rsa2048|d3|iw_fit_srv_trailer vs srv_trailer               a  +16.29  b  +17.16  diff   -0.87 [-20.33, +17.01]
+  100|2|hybrid|mldsa44|d2|iw_fit_srv_trailer vs srv_trailer              a  +60.55  b  +37.38  diff  +23.17 [-4.92, +63.31]
+  100|2|hybrid|mldsa44|d3|iw_fit_srv_trailer vs srv_trailer              a  +45.98  b  +34.56  diff  +11.41 [-9.72, +36.13]
+  100|2|hybrid|rsa2048|d2|iw_fit_srv_trailer vs srv_trailer              a  +30.96  b  +53.98  diff  -23.02 [-58.80, +9.86]
+  100|2|hybrid|rsa2048|d3|iw_fit_srv_trailer vs srv_trailer              a  +39.06  b  +22.08  diff  +16.97 [+2.68, +33.76]
+  POOLED 2 %|iw_fit vs base                                 a  +40.15  b  +29.68  diff  +10.46 [+1.55, +19.61] (8 cells)
+  POOLED 2 %|iw_fit_ack_hold2 vs ack_hold2                  a  +32.12  b  +39.07  diff   -6.96 [-16.60, +2.28] (8 cells)
+  POOLED 2 %|iw_fit_srv_trailer vs srv_trailer              a  +32.67  b  +25.97  diff   +6.71 [-1.09, +15.02] (8 cells)
+  COMBINED 2 %|window differs (ML-DSA d3 cells, 3 arm pairs)                                diff   +6.27 [-3.67, +16.82] (6 cell-pairs)
+  COMBINED 2 %|window identical (placebo: other 6 chain-pairs x arms)                       diff   +2.45 [-3.54, +8.47] (18 cell-pairs)
