@@ -1762,13 +1762,13 @@ def hello_timing(flow: FlowSummary, client_hello_bytes: int | None) -> tuple[int
     Both are measured from the first captured SYN-ACK (the client writes the hello as soon as the
     handshake completes) to the first captured c2s frame whose byte range covers relative sequence 1
     (the hello's first byte) and relative sequence ``client_hello_bytes`` (its last byte).  This is the
-    ARM-AGNOSTIC tail-loss classifier of DESIGN §13.42 / sweep-guard.yaml S1: the tap is post-qdisc
+    ARM-AGNOSTIC tail-loss classifier of DESIGN §13.42 / configs/sweeps/sweep-guard.yaml S1: the tap is post-qdisc
     on the client (§13.4), so a frame netem dropped never appears and its retransmission is NOT
     flagged ``is_retransmit`` (nothing overlapping it was captured first).  What the capture does see
     on every arm alike is WHEN the byte first got out: one client-egress netem delay after the SYN-ACK
     on a clean trial (the tap sits after the client's qdisc), at least ~1 RTT later (SACK/RACK) or a
     full RTO later when that frame was lost -- so the classifier is "later than the zero-loss
-    baseline of the same cell by more than half an RTT" (sweep-guard.yaml S1).  It does
+    baseline of the same cell by more than half an RTT" (configs/sweeps/sweep-guard.yaml S1).  It does
     not depend on what follows the hello (the guard, or nothing), so the same rule selects the same
     trials on ``base`` and on the guard arms, and a lost guard alone never moves either number.
 
@@ -1888,7 +1888,7 @@ class CaptureSummary:
     pre_reply_ccs_records: int | None = None
     pre_reply_ccs_frames: int | None = None
     #: ns from the first SYN-ACK to the first c2s frame covering the ClientHello's first / last byte
-    #: (:func:`hello_timing`; the arm-agnostic tail-loss classifier of sweep-guard.yaml S1)
+    #: (:func:`hello_timing`; the arm-agnostic tail-loss classifier of configs/sweeps/sweep-guard.yaml S1)
     hello_head_ns: int | None = None
     hello_tail_ns: int | None = None
 

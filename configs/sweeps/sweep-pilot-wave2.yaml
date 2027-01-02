@@ -1,8 +1,8 @@
-# sweep-pilot-wave2.yaml -- MECHANISM PILOT for the wave-2 arms. NOT a pre-registered measurement.
+# configs/sweeps/sweep-pilot-wave2.yaml -- MECHANISM PILOT for the wave-2 arms. NOT a pre-registered measurement.
 #
 # Purpose: one short run (~30-45 min of VM time) that puts every merged recovery arm through the
 # deterministic forced-drop cells, so we can see on the wire which mechanisms actually move the
-# recovery before scheduling the full pre-registered sweeps (sweep-ackhold.yaml, sweep-tlpfloor.yaml).
+# recovery before scheduling the full pre-registered sweeps (configs/sweeps/sweep-ackhold.yaml, configs/sweeps/sweep-tlpfloor.yaml).
 # No hypothesis is tested here; nothing from this file may be cited as a result of Spec 1 or Spec 2.
 #
 # Arms (every arm merged on main at commit 1ead09e; tail_guard / ccs (PR #3) not merged, not included):

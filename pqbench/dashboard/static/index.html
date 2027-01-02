@@ -1261,7 +1261,7 @@ svg text.axis-title { fill: var(--muted); font-size: 11px; }
           wrap.appendChild(el("div", "note",
             "live difference-in-differences (" + labelFor(treated[0].split("|")[0], codenames) + " − "
             + labelFor(others[0].id.split("|")[0], codenames) + "): " + (did >= 0 ? "+" : "") + fmt.num(did, 2)
-            + " pp. A progress indicator only — the pre-registered test (sweep-kem.yaml H2) adds a bootstrap CI."));
+            + " pp. A progress indicator only — the pre-registered test (configs/sweeps/sweep-kem.yaml H2) adds a bootstrap CI."));
         }
       }
       var clean = boundary.reduce(function (acc, b) { return [acc[0] + b.clean_n, acc[1] + b.clean_retrans]; }, [0, 0]);

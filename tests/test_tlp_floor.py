@@ -236,10 +236,10 @@ def test_planner_interleaves_the_floor_arms() -> None:
 
 
 PREREG_FILES = (
-    "sweep-tlpfloor.yaml",
-    "sweep-tlpfloor-ablation.yaml",
-    "sweep-tlpfloor-safety-jitter.yaml",
-    "sweep-tlpfloor-safety-nodsack.yaml",
+    "configs/sweeps/sweep-tlpfloor.yaml",
+    "configs/sweeps/sweep-tlpfloor-ablation.yaml",
+    "configs/sweeps/sweep-tlpfloor-safety-jitter.yaml",
+    "configs/sweeps/sweep-tlpfloor-safety-nodsack.yaml",
 )
 
 
@@ -257,7 +257,7 @@ def test_preregistered_tlpfloor_files_load(name: str) -> None:
 
 
 def test_main_tlpfloor_file_is_the_spec_grid() -> None:
-    cfg = SweepConfig.load(ROOT / "sweep-tlpfloor.yaml")
+    cfg = SweepConfig.load(ROOT / "configs/sweeps/sweep-tlpfloor.yaml")
     assert cfg.recovery_arms == (
         RecoveryArm.BASE, RecoveryArm.RTO_LOW, RecoveryArm.TLP_FLOOR_C, RecoveryArm.TLP_FLOOR_CS,
     )
@@ -269,20 +269,20 @@ def test_main_tlpfloor_file_is_the_spec_grid() -> None:
     assert cfg.client_sysctls == () and cfg.server_sysctls == ()
     plan = SweepPlanner(cfg, ["classical", "hybrid"], ["rsa2048"]).plan(seed=1)
     assert len(plan) == 12 * 2 * 4 * 160
-    text = (ROOT / "sweep-tlpfloor.yaml").read_text(encoding="utf-8")
+    text = (ROOT / "configs/sweeps/sweep-tlpfloor.yaml").read_text(encoding="utf-8")
     for needle in ("H1", "H2", "H3", "H4", "FAILURE CRITERIA", "SAFETY", "DURATION"):
         assert needle in text, needle
 
 
 def test_ablation_file_disables_tlp_in_the_client_namespace() -> None:
-    cfg = SweepConfig.load(ROOT / "sweep-tlpfloor-ablation.yaml")
+    cfg = SweepConfig.load(ROOT / "configs/sweeps/sweep-tlpfloor-ablation.yaml")
     assert cfg.recovery_arms == (RecoveryArm.BASE, RecoveryArm.TLP_FLOOR_C)
     assert cfg.client_sysctls == (("net.ipv4.tcp_early_retrans", "0"),)
     assert cfg.server_sysctls == ()
 
 
 def test_nodsack_file_disables_dsack_on_the_server() -> None:
-    cfg = SweepConfig.load(ROOT / "sweep-tlpfloor-safety-nodsack.yaml")
+    cfg = SweepConfig.load(ROOT / "configs/sweeps/sweep-tlpfloor-safety-nodsack.yaml")
     assert cfg.server_sysctls == (("net.ipv4.tcp_dsack", "0"),)
     assert len(cfg.recovery_arms) == 4
 

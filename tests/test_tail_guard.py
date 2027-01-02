@@ -187,7 +187,7 @@ def test_build_trial_leaves_guard_columns_null_off_the_guard_arms() -> None:
 def test_sweep_guard_yaml_is_valid_and_preregistered() -> None:
     """The pre-registered guard sweep loads, runs the four arms interleaved, and keeps its safety cells."""
     root = Path(__file__).resolve().parent.parent
-    path = root / "sweep-guard.yaml"
+    path = root / "configs/sweeps/sweep-guard.yaml"
     cfg = SweepConfig.load(path)
     assert cfg.recovery_arms == (
         RecoveryArm.BASE, RecoveryArm.TAIL_GUARD, RecoveryArm.RTO_LOW, RecoveryArm.TAIL_GUARD_RTO_LOW,

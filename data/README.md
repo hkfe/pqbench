@@ -45,7 +45,7 @@ the charts are auditable without re-running anything.
 
 ## `cliff-results.db.gz`
 
-The MTU experiment (`sweep-cliff.yaml`). 4,500 trials, 1 failed (a warm-up).
+The MTU experiment (`configs/sweeps/sweep-cliff.yaml`). 4,500 trials, 1 failed (a warm-up).
 Collected **after** the segmentation fix, whose validity gate passed, so netem
 drops one segment at a time here.
 
@@ -97,7 +97,7 @@ statistic. Failures are stored too, with their `error_kind` — they are data.
 > optimisation the project will be judged on is the author's own and is still to be designed. Cite it
 > as evidence about the instrument. See `../docs/RESULTS-ARMS.md`'s opening box.
 
-The intervention experiment (`sweep-arms.yaml`). 10,000 trials, zero failures,
+The intervention experiment (`configs/sweeps/sweep-arms.yaml`). 10,000 trials, zero failures,
 2 h 01 m. Every cell was run twice, interleaved, so the two arms share network
 conditions exactly.
 

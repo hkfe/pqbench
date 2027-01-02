@@ -1,5 +1,5 @@
-# sweep-double-loss-natural.yaml: PRE-REGISTERED, file 2 of 2 (H3). Written and committed 2026-12-10 together
-# with sweep-double-loss-forced.yaml (which holds the full header: sequence, failure statements, disclosure),
+# configs/sweeps/sweep-double-loss-natural.yaml: PRE-REGISTERED, file 2 of 2 (H3). Written and committed 2026-12-10 together
+# with configs/sweeps/sweep-double-loss-forced.yaml (which holds the full header: sequence, failure statements, disclosure),
 # BEFORE any trial of either file runs. Runs after file 1, in its own database.
 #
 # Cell: hybrid, RTT 100, Gilbert-Elliott burst-3 at 10 % loss. Arms: base (B) and ack_hold2 (A2) only, to
@@ -17,7 +17,7 @@
 #   ClientHello and the server flight both lost; the scripts/analyse_overnight.py definition):
 #   A2 non-inferior to B on median excess, margin +100 ms. Pass iff the upper 95 % bound of median(A2) - median(B)
 #   < +100 ms. Excess = handshake - median handshake of the same arm's no-loss trials in this cell
-#   (ch_lost_count = 0, sf_lost_count = 0, syn_phase_loss = 0), as in sweep-ackhold2-confirm.yaml.
+#   (ch_lost_count = 0, sf_lost_count = 0, syn_phase_loss = 0), as in configs/sweeps/sweep-ackhold2-confirm.yaml.
 #   Bootstrap B = 2000, seed 20261211.
 # Descriptive: all-trial median / p90 / p99, tail-only trials, failures, withheld counts.
 recovery_arms: [base, ack_hold2]

@@ -865,8 +865,8 @@ instead of `aws_lc_rs` — see §16.4.
 .venv/bin/python -m pqbench smoke        # == make smoke
 ```
 
-`smoke` is `sweep --config sweep-smoke.yaml` followed by `analyse`. The smoke grid
-(`sweep-smoke.yaml`) is 3 RTTs `[0, 20, 100]` ms × 2 kex `[classical, hybrid]` × 1 cert
+`smoke` is `sweep --config configs/sweeps/sweep-smoke.yaml` followed by `analyse`. The smoke grid
+(`configs/sweeps/sweep-smoke.yaml`) is 3 RTTs `[0, 20, 100]` ms × 2 kex `[classical, hybrid]` × 1 cert
 `[ecdsa_p256]` × 5 repetitions = **30 trials**, warm-up 1, `pcap: true`, `capture_packets: true`
 (the smoke run is what exercises the per-packet table), `loss_probe: false`. **Estimated duration
 ≈ 25 s.** It asks for your password once, because it re-execs as root exactly like a real sweep.

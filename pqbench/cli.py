@@ -279,7 +279,7 @@ class RepoPaths:
 
     @property
     def smoke_config(self) -> Path:
-        return self.repo_root / "sweep-smoke.yaml"
+        return self.repo_root / "configs/sweeps/sweep-smoke.yaml"
 
     @property
     def default_config(self) -> Path:
@@ -2896,7 +2896,7 @@ def _common_parser() -> argparse.ArgumentParser:
 def _add_sweep_options(parser: argparse.ArgumentParser, *, smoke: bool) -> None:
     parser.add_argument(
         "--config", type=Path, default=None, metavar="PATH", required=not smoke,
-        help="sweep YAML" + (" (default: sweep-smoke.yaml)" if smoke else ""),
+        help="sweep YAML" + (" (default: configs/sweeps/sweep-smoke.yaml)" if smoke else ""),
     )
     parser.add_argument("--db", type=Path, default=None, metavar="PATH",
                         help=f"SQLite database (default: {'smoke.db' if smoke else 'results.db'})")
@@ -3000,7 +3000,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=cmd_analyse, arms=False)
 
-    p = sub.add_parser("smoke", parents=[common], help="sweep-smoke.yaml end to end, then analyse (re-execs under sudo)")
+    p = sub.add_parser("smoke", parents=[common], help="configs/sweeps/sweep-smoke.yaml end to end, then analyse (re-execs under sudo)")
     _add_sweep_options(p, smoke=True)
     p.set_defaults(func=cmd_smoke)
 

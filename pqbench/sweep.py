@@ -1434,7 +1434,7 @@ def build_trial(
         "guard_error": client.guard_error if client else None,
         "pre_reply_ccs_records": capture.pre_reply_ccs_records if capture else None,
         "pre_reply_ccs_frames": capture.pre_reply_ccs_frames if capture else None,
-        # The arm-agnostic tail-loss classifier (sweep-guard.yaml S1): when the hello's first / last
+        # The arm-agnostic tail-loss classifier (configs/sweeps/sweep-guard.yaml S1): when the hello's first / last
         # byte first left the client, from the SYN-ACK, read off the capture.
         "hello_head_ns": capture.hello_head_ns if capture else None,
         "hello_tail_ns": capture.hello_tail_ns if capture else None,

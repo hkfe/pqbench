@@ -1,6 +1,6 @@
-# sweep-repair-N.yaml -- EXPLORATORY / POST HOC (ack_hold double-loss repair, docs/swarm/ACKHOLD-REGRESSION.md).
+# configs/sweeps/sweep-repair-N.yaml -- EXPLORATORY / POST HOC (ack_hold double-loss repair, docs/swarm/ACKHOLD-REGRESSION.md).
 # Written 2026-12-10 ~06:10 UTC AFTER seeing the overnight N data; this is a repair check, NOT a confirmatory test.
-# File 2 of 2 (own new database ~/pqbench-data/repair-N.db, timer keeper on), run right after sweep-repair-forced.yaml.
+# File 2 of 2 (own new database ~/pqbench-data/repair-N.db, timer keeper on), run right after configs/sweeps/sweep-repair-forced.yaml.
 #
 # Why natural loss: the regression needs the ClientHello head AND tail AND the client's tail-loss probe to be lost,
 # then the RTO-resent head's partial ACK withheld. A forced target drops one segment per connection, so it cannot

@@ -1,6 +1,6 @@
-# sweep-real.yaml — THE REALISM RUN: RSA certificate chain, Chrome's key shares, bursty loss.
+# configs/sweeps/sweep-real.yaml — THE REALISM RUN: RSA certificate chain, Chrome's key shares, bursty loss.
 #
-# What changes from sweep-suite.yaml (DESIGN §13.37), each toward what a browser really meets:
+# What changes from configs/sweeps/sweep-suite.yaml (DESIGN §13.37), each toward what a browser really meets:
 #   certificate   RSA-2048 leaf + one RSA-2048 intermediate (depth 2), the most common web chain shape
 #                 (our chains carry no SCTs/OCSP, so they are SMALLER than a real site's; measured per trial)
 #   key shares    Chrome's layout: X25519 offered after the group, so the hybrid sends two shares (+38 B)

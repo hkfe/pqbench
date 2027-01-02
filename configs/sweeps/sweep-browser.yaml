@@ -1,4 +1,4 @@
-# sweep-browser.yaml — BROWSER-SIZE ClientHellos at the standard MTU: classical vs hybrid vs pure ML-KEM.
+# configs/sweeps/sweep-browser.yaml — BROWSER-SIZE ClientHellos at the standard MTU: classical vs hybrid vs pure ML-KEM.
 #
 # Question. Real browsers' post-quantum ClientHellos (~1.75 kB) no longer fit one TCP segment even at
 # MTU 1500. Does that make a browser-size PQ handshake retransmit more often than a browser-size classical

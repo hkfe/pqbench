@@ -194,7 +194,7 @@ Every name and call shape in DESIGN §4–§6 exists verbatim. Integration notes
 ## I7 cli-docs — implementation notes
 
 Files: `pqbench/__init__.py` (exact §9.1 text), `pqbench/__main__.py`, `pqbench/cli.py`, `tests/__init__.py`,
-`tests/conftest.py`, `tests/test_cli.py`, `pyproject.toml`, `sweep.yaml`, `sweep-smoke.yaml`, `README.md`,
+`tests/conftest.py`, `tests/test_cli.py`, `pyproject.toml`, `sweep.yaml`, `configs/sweeps/sweep-smoke.yaml`, `README.md`,
 `Makefile`, `docs/DEPENDENCIES.md`, `fixtures/.gitkeep`. Installed editable into `.venv`
 (`pip install -e '.[test]'`); `pqbench --help` and `python -m pqbench --help` both work.
 
@@ -220,7 +220,7 @@ Files: `pqbench/__init__.py` (exact §9.1 text), `pqbench/__main__.py`, `pqbench
   `SweepPlanner.plan(seed)` → estimate (calibration lookup order: `--calibration`, `<db>.calibration.json`,
   `<repo>/calibration.json`) → `--dry-run` prints plan size, first 10 trials, estimate → else re-exec →
   `create_run` / resume checks → `SweepExecutor.execute` → RTT table + failure summary → chown. `smoke`
-  = the same with `sweep-smoke.yaml`, then `Plotter.render_all` (fig1 must exist) and a
+  = the same with `configs/sweeps/sweep-smoke.yaml`, then `Plotter.render_all` (fig1 must exist) and a
   `<db>.calibration.json` + `<repo>/calibration.json` derived from the run (median of
   `wall_clock_ns - total_ns` on loss-free trials, per-cell median flight bytes / data frames).
 - Re-exec command: `sudo env PYTHONUNBUFFERED=1 <sys.executable> -m pqbench <argv…> --invoker-uid U
@@ -231,7 +231,7 @@ Files: `pqbench/__init__.py` (exact §9.1 text), `pqbench/__main__.py`, `pqbench
   `synthetic_populated_db` (3 profiles × 2 kex × 1 cert × 12 reps, 2 warm-ups + 1 failure per cell,
   packets rows on the first trial, built only through `ResultRepository`).
 - Tests (`tests/test_cli.py`): every subcommand `--help` → 0; `python -m pqbench --help` → 0; dry-run of
-  `sweep-smoke.yaml` = 30 trials and of `sweep.yaml` = 15000; non-root `check-env` deterministic with
+  `configs/sweeps/sweep-smoke.yaml` = 30 trials and of `sweep.yaml` = 15000; non-root `check-env` deterministic with
   injected /proc, /lib/modules, tools and euid, plus the real machine; ownership precedence; sudo command
   shape and no-TTY exit 3; the root branch of `sweep`/`smoke` (euid faked, `SweepExecutor` stubbed):
   run row contents, chown of db/pcaps/figures, `--resume` (explicit id, bare = latest unfinished, seed
@@ -758,7 +758,7 @@ Needs another area (described, not changed):
 
 Verification: `.venv/bin/pytest -q tests/` → 527 passed (`tests/test_cli.py`: 62, six new);
 `.venv/bin/pqbench init-db --path <tmp>/spec.db` → exit 0 and the file exists;
-`pqbench sweep --config sweep-smoke.yaml --dry-run --seed 1` → `plan: 30 trials`, output unchanged;
+`pqbench sweep --config configs/sweeps/sweep-smoke.yaml --dry-run --seed 1` → `plan: 30 trials`, output unchanged;
 `pqbench check-env --no-loopback` → first row `[PASS] python version  python 3.14.4 (>= 3.11)`;
 `make -n venv SYS_PYTHON=python3.11 PYTHON=/nonexistent` → `python3.11 -m venv .venv`.
 
@@ -821,7 +821,7 @@ after the pass: `.venv/bin/pytest -q tests/` -> 527 passed in 42 s. Findings, in
    ≈ 0.5 GB under `runs/<run_id>/pcaps/` for 15,000 trials. Tests: `test_default_split_runs_tcpdump_for_every_trial_but_stores_no_packet_rows`,
    config default/round-trip/rejection cases; `_small_config()` in test_sweep.py sets `pcap: False` so the
    executor tests that do not care about captures are unchanged. DESIGN §13.23 records the decision.
-   **Out of area, still to do:** (a) `sweep.yaml` / `sweep-smoke.yaml` (I7): add `pcap: true` and rewrite the
+   **Out of area, still to do:** (a) `sweep.yaml` / `configs/sweeps/sweep-smoke.yaml` (I7): add `pcap: true` and rewrite the
    `capture_packets` comment (sweep.yaml:44-46 currently says "with false no tcpdump runs at all"); the smoke
    YAML comment should read "stores per-packet rows"; (b) `cli.py:1564` log line: print `pcap=` next to
    `capture_packets=`; `cli.py:1622` `capture_point="veth-c-post-qdisc"` should become `'none'` when
@@ -949,7 +949,7 @@ Completeness-critic gap pass over the I6 area (`pqbench/analysis/plots.py`, `tes
 ## Gap fixes (cli-docs)
 
 Completeness-critic gaps for area cli-docs, fixed 2026-09-20. Files touched: `pqbench/cli.py`,
-`tests/test_cli.py`, `sweep.yaml`, `sweep-smoke.yaml`, `README.md`, `docs/DESIGN.md` (§11, §13.23, new
+`tests/test_cli.py`, `sweep.yaml`, `configs/sweeps/sweep-smoke.yaml`, `README.md`, `docs/DESIGN.md` (§11, §13.23, new
 §13.27). Nothing outside the area was edited.
 
 1. **Required kex groups fail loudly (SPEC §3.1).** New `cli.REQUIRED_KEX_CONFIGS = {"classical", "hybrid"}`.
@@ -984,7 +984,7 @@ Completeness-critic gaps for area cli-docs, fixed 2026-09-20. Files touched: `pq
    which guards it arms, ~30 KB per trial / ~0.5 GB for the grid under `runs/<run_id>/pcaps/`, what `false` does
    incl. `capture_point = 'none'`), `capture_packets` comment rewritten as the SPEC §4.4 `packets`-table opt-in
    (~250,000 rows for the grid, requires `pcap: true`); the old "with false no tcpdump runs at all" sentence is
-   gone. `sweep-smoke.yaml`: explicit `pcap: true` + corrected `capture_packets` comment. README: §3 gains a
+   gone. `configs/sweeps/sweep-smoke.yaml`: explicit `pcap: true` + corrected `capture_packets` comment. README: §3 gains a
    two-row key table with the disk footprint and the `capture_point`/notes effect of `pcap: false`, step 6 says
    "unless `pcap: false`", §7 outputs rows carry the footprint and the `capture_point` values, §8 gains a bullet.
    DESIGN §11 smoke block lists `pcap: true`. Both YAMLs load with the same values as before
@@ -993,7 +993,7 @@ Completeness-critic gaps for area cli-docs, fixed 2026-09-20. Files touched: `pq
 
 Verification: `.venv/bin/pytest tests/` → 536 passed in 43 s (`tests/test_cli.py`: 67, five new);
 `python -m pqbench sweep --config sweep.yaml --dry-run --seed 1` → `plan: 15000 trials … pcap=True
-capture_packets=False`; same for `sweep-smoke.yaml` → `plan: 30 trials … pcap=True capture_packets=True`;
+capture_packets=False`; same for `configs/sweeps/sweep-smoke.yaml` → `plan: 30 trials … pcap=True capture_packets=True`;
 `python -m pqbench check-env --no-loopback` on this machine → `[PASS] pqbench-core list-groups OK` (all three
 configs available with rustls 0.23.45 / aws-lc-rs 1.18.1), `check-env: OK (8 passed, 0 warnings, 2 skipped,
 0 failed)`. Not verifiable here: a real provider build lacking X25519MLKEM768 (exercised through the fake core).
@@ -1675,7 +1675,7 @@ WARNING pqbench.commands: timeout after 10.00s: ['ip','netns','exec','ns_client'
 ERROR pqbench.sweep: sweep aborted: RTT_VERIFICATION_ERROR 20ms/0.5%: ping did not finish within 10.0 s
 ```
 
-`sweep-smoke.yaml` has no loss profiles, so `RttVerifier.measure_loss` had never run before the
+`configs/sweeps/sweep-smoke.yaml` has no loss profiles, so `RttVerifier.measure_loss` had never run before the
 real grid's first `loss > 0` block.
 
 ### What `ping` actually does (measured here, iputils 20250605, WSL2 kernel 6.18)

@@ -31,7 +31,7 @@ pqbench/                                  (repo root: /home/heliosfr/pqbench)
   Makefile
   pyproject.toml
   sweep.yaml
-  sweep-smoke.yaml
+  configs/sweeps/sweep-smoke.yaml
   docs/
     SPEC.md, DESIGN.md, DEPENDENCIES.md, research/…
   fixtures/
@@ -1563,7 +1563,7 @@ def build_parser() -> argparse.ArgumentParser
 #   build-core [--release] (runs `cargo build --release` in pqbench-core with PATH+=~/.cargo/bin; never as root)
 #   sweep      --config PATH [--db PATH] [--resume RUN_ID [--allow-env-drift]] [--seed N] [--dry-run] [--pcap-dir PATH] [--cert-root PATH] [--core PATH] [--notes TEXT]
 #   analyse    --run-id N --out DIR [--db PATH]     (alias: analyze)
-#   smoke      [--db PATH=smoke.db] [--out DIR=figures/smoke] [--seed N]   == sweep --config sweep-smoke.yaml then analyse (all five figures; must produce ≥ fig1)
+#   smoke      [--db PATH=smoke.db] [--out DIR=figures/smoke] [--seed N]   == sweep --config configs/sweeps/sweep-smoke.yaml then analyse (all five figures; must produce ≥ fig1)
 #   list-runs  [--db PATH]
 # hidden (used only by the root re-exec): --invoker-uid N --invoker-gid N --git-commit SHA --invoked-via-sudo
 
@@ -1641,7 +1641,7 @@ loss_probe: true
 notes: "default grid"
 ```
 
-`sweep-smoke.yaml` (SPEC §7.5: 3 profiles × 2 kex × 5 reps = 30 trials):
+`configs/sweeps/sweep-smoke.yaml` (SPEC §7.5: 3 profiles × 2 kex × 5 reps = 30 trials):
 
 ```yaml
 latencies_ms: [0, 20, 100]
@@ -1681,7 +1681,7 @@ what every column means (link to this file), and the deviations in §13.
 | **I4 storage** | `pqbench/storage/__init__.py`, `pqbench/storage/schema.sql`, `pqbench/storage/models.py`, `pqbench/storage/repository.py`, `tests/test_storage.py` |
 | **I5 runner** | `pqbench/runner.py`, `pqbench/sweep.py`, `pqbench/environment.py`, `tests/test_runner.py`, `tests/test_sweep.py`, `tests/test_environment.py`, `tests/fake_core.py` |
 | **I6 analysis** | `pqbench/analysis/__init__.py`, `pqbench/analysis/queries.py`, `pqbench/analysis/plots.py`, `tests/test_analysis.py` |
-| **I7 cli-docs** | `pqbench/__init__.py`, `pqbench/__main__.py`, `pqbench/cli.py`, `tests/__init__.py`, `tests/conftest.py`, `tests/test_cli.py`, `pyproject.toml`, `sweep.yaml`, `sweep-smoke.yaml`, `README.md`, `Makefile`, `docs/DEPENDENCIES.md`, `fixtures/.gitkeep` |
+| **I7 cli-docs** | `pqbench/__init__.py`, `pqbench/__main__.py`, `pqbench/cli.py`, `tests/__init__.py`, `tests/conftest.py`, `tests/test_cli.py`, `pyproject.toml`, `sweep.yaml`, `configs/sweeps/sweep-smoke.yaml`, `README.md`, `Makefile`, `docs/DEPENDENCIES.md`, `fixtures/.gitkeep` |
 
 Import graph (arrows = "may import from"): commands ← profiles ← netns ← capture ← storage ←
 environment ← runner ← sweep ← analysis ← cli; `tests/*` may import anything. `pqbench/__init__.py`
@@ -1691,7 +1691,7 @@ typing, and even that only under `TYPE_CHECKING`).
 
 Shared test fixtures I7 puts in `tests/conftest.py` (exact names, others rely on them):
 `repo_root: Path`, `tmp_db(tmp_path) -> Path`, `fake_runner() -> FakeRunner`, `default_profile() ->
-NetworkProfile(latency_ms=50)`, `smoke_config() -> SweepConfig` (loads `sweep-smoke.yaml`),
+NetworkProfile(latency_ms=50)`, `smoke_config() -> SweepConfig` (loads `configs/sweeps/sweep-smoke.yaml`),
 `fake_core_path() -> Path` (`tests/fake_core.py`), `core_binary_or_skip() -> Path` (skips when the
 release binary is not built), `certs_or_skip() -> Path` (skips when `fixtures/certs/manifest.json` is
 absent), `synthetic_populated_db(tmp_path) -> Path` (a DB with 1 run, 3 profiles × 2 kex × 1 cert ×
@@ -1734,7 +1734,7 @@ depend on it, so I7 writes it from the storage contract).
   If `core_binary_or_skip`/`certs_or_skip` pass, one real loopback trial through `TrialRunner`.
 - **I6**: `synthetic_populated_db` → `render_all` writes 15 files; CSV rows exclude warm-up and
   failures; `summarize([1,2,3,4])` p50 == 2.5; no CSV row has `statistic == "mean"`.
-- **I7**: `main(["--help"])` for every subcommand exits 0; `sweep --config sweep-smoke.yaml --dry-run`
+- **I7**: `main(["--help"])` for every subcommand exits 0; `sweep --config configs/sweeps/sweep-smoke.yaml --dry-run`
   prints 30 trials and an estimate without root; `check-env` (non-root) exits 0/1 deterministically
   with the sudo hint; `OutputOwnership.from_args_or_env` precedence.
 
@@ -2314,7 +2314,7 @@ depend on it, so I7 writes it from the storage contract).
       `client_tcpi_rto_at_restore_us`, which precedes that ACK. The server on `tlp_floor_cs` can take
       the same step BEFORE its restore (its flight-completing ACK is processed while the floor is
       low); `server_tcpi_rto_at_set_us` vs `_at_restore_us` shows it per trial.
-    * **Two corrections to the spec, carried into `sweep-tlpfloor.yaml`.** (1) `rto_low`'s RTO is
+    * **Two corrections to the spec, carried into `configs/sweeps/sweep-tlpfloor.yaml`.** (1) `rto_low`'s RTO is
       `m + max(2m, 8 ms)`, measured 64 / 152 / 304 / 604 ms at 20 / 50 / 100 / 200 ms
       (`docs/RESULTS-ARMS.md` §1.4), not "RTT + 8-12 ms" (true at 0 ms only). At ≥ 100 ms it equals
       `base`, so H2's contrast with `rto_low` is informative at 20 and 50 ms only. (2) The VM kernel is
@@ -2330,7 +2330,7 @@ depend on it, so I7 writes it from the storage contract).
       Cross-peer, undisclosed before review: on `tlp_floor_cs` the SERVER's lower cap applies to its
       ACKs of the client's flights, which can shorten what the client's timers wait for; that is part
       of `tlp_floor_cs − tlp_floor_c`, not only the server's own probe.
-    * **Not built (gaps named in `sweep-tlpfloor.yaml`).** The spec's server-pingpong cell (60 ms server
+    * **Not built (gaps named in `configs/sweeps/sweep-tlpfloor.yaml`).** The spec's server-pingpong cell (60 ms server
       think time) and the deterministic seg2-drop cell need harness features that do not exist; nstat
       `TCPLossProbes` and `tcpi_snd_ssthresh` are not recorded (`tcpi_total_retrans` includes TLP
       retransmissions, so a spurious probe still shows).
@@ -2605,7 +2605,7 @@ depend on it, so I7 writes it from the storage contract).
       first SYN-ACK to the first c2s frame covering the hello's first and last byte. A lost frame shows
       only as lateness against the zero-loss baseline of its cell (≥ ~1 RTT; a clean hello leaves
       within ~1 ms of it), and a lost guard -- which lies after the hello's last byte -- moves neither
-      number. `sweep-guard.yaml` defines its tail-loss subset this way (late = baseline + 0.5 RTT,
+      number. `configs/sweeps/sweep-guard.yaml` defines its tail-loss subset this way (late = baseline + 0.5 RTT,
       baseline pooled over all arms) and excludes guard-only loss explicitly.
     * **The guard's cost is server-side.** When only the guard is lost the client still completes on
       writing its Finished, but the server's TCP holds that Finished (and in real use the first
@@ -2672,7 +2672,7 @@ depend on it, so I7 writes it from the storage contract).
       `1448 | 301 | 6` (`guard_ccs`) and `1448 | 301 | 6 | 6` (`guard_ccs_x2`), Finished flight 58 B.
       A deterministic single-frame drop at the server's ingress (n = 3 per row): tail lost 274–285 ms on
       `base`, 56–62 ms on `tail_guard`, first segment lost 55–59 ms on `base`. Pre-registered grid:
-      `sweep-guard.yaml` (not run).
+      `configs/sweeps/sweep-guard.yaml` (not run).
     * **Deployability caveat.** Every TLS 1.3 server must drop the CCS (RFC 8446 §5); rustls accepts at
       most two per handshake, BoringSSL 32. Other stacks and middleboxes were not tested; `guard_ccs`
       (one record, the same count as a normal compatibility-mode handshake) is the conservative variant.

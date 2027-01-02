@@ -22,7 +22,7 @@
 #
 #   25 profiles x 1 kex x 2 certs x 1 depth x 2 ARMS = 100 cells x 100 repetitions = 10,000 trials
 #
-# Run `pqbench sweep --config sweep-arms.yaml --dry-run` (no root needed) for this machine's
+# Run `pqbench sweep --config configs/sweeps/sweep-arms.yaml --dry-run` (no root needed) for this machine's
 # estimate.  Note that the duration model is arm-agnostic — it assumes the 200 ms floor for BOTH
 # arms — so its estimate is an UPPER bound: if the claim holds, the rto_low half runs faster.
 #
@@ -79,7 +79,7 @@ jitter_ms: [0]
 #     cell at every RTT (5 per arm, 20 cells in total).
 losses_pct: [0, 0.5, 1, 2, 5]
 
-# MTU of both veth ends.  1280..1500 are supported; `mtus` sweeps it (see sweep-cliff.yaml).
+# MTU of both veth ends.  1280..1500 are supported; `mtus` sweeps it (see configs/sweeps/sweep-cliff.yaml).
 mtu: 1500
 
 # Optional netem rate limit in Mbit/s.  null = unlimited: BANDWIDTH IS THE ALTERNATIVE HYPOTHESIS
