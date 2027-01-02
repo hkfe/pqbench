@@ -1,0 +1,49 @@
+# Lima VM for the pqbench exhibition demo client (Linux TCP stack, as on Android).
+# Created by demo/mac/setup-mac.sh:  limactl create --name=pqdemo demo/lima/pqdemo.yaml
+# Ubuntu 26.04: its OpenSSL 3.5 sends the hybrid X25519MLKEM768 ClientHello by default.
+minimumLimaVersion: 1.1.0
+vmType: vz
+cpus: 2
+memory: 3GiB
+disk: 15GiB
+images:
+- location: "https://cloud-images.ubuntu.com/releases/resolute/release-20260720/ubuntu-26.04-server-cloudimg-arm64.img"
+  arch: "aarch64"
+  digest: "sha256:7bcf159e29ad0000bfed9c57875908c39268f5ed1257f4958fa6a9f5f60edd54"
+- location: "https://cloud-images.ubuntu.com/releases/resolute/release-20260720/ubuntu-26.04-server-cloudimg-amd64.img"
+  arch: "x86_64"
+  digest: "sha256:117816726abbdefc5ef3e38902e81a76f1c76c3610e709999d0885f9d5d9b477"
+# fallbacks if the dated images above have been retired
+- location: "https://cloud-images.ubuntu.com/releases/resolute/release/ubuntu-26.04-server-cloudimg-arm64.img"
+  arch: "aarch64"
+- location: "https://cloud-images.ubuntu.com/releases/resolute/release/ubuntu-26.04-server-cloudimg-amd64.img"
+  arch: "x86_64"
+# The Mac home folder, read-only: the VM runs the demo straight from the Mac's checkout.
+mounts:
+- location: "~"
+# vzNAT gives the VM a real NAT'ed interface (lima0). The default user-mode network terminates TCP in
+# a proxy on the Mac, so the VM would see the proxy's ACKs instead of the server's.
+networks:
+- vzNAT: true
+# the web page the VM serves on 127.0.0.1:8480 appears at http://localhost:8480 on the Mac
+portForwards:
+- guestIP: "127.0.0.1"
+  guestPort: 8480
+  hostPort: 8480
+provision:
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eux
+    export DEBIAN_FRONTEND=noninteractive
+    command -v bpftool >/dev/null && command -v clang >/dev/null && exit 0
+    apt-get update -q
+    apt-get install -y -q python3 clang llvm libbpf-dev linux-libc-dev bpftool iproute2 ethtool tcpdump openssl curl
+probes:
+- description: "demo tools installed"
+  script: |
+    #!/bin/bash
+    set -eux
+    if ! timeout 600s bash -c "until command -v bpftool && command -v clang; do sleep 3; done"; then
+      echo >&2 "the demo tools are not installed yet"; exit 1
+    fi

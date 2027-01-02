@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>pqbench live demo: post-quantum chat</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --surface: #ffffff; --bg: #f4f5f7; --ink: #191919; --ink2: #666666; --line: #dedede;
+    --classical: #257de0; --pq-baseline: #f47230; --pq-ack2: #00b894; --drop: #ec4647;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.4 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+         background: var(--bg); color: var(--ink); }
+  header { padding: 14px 24px; background: var(--surface); border-bottom: 1px solid var(--line);
+           display: flex; align-items: baseline; gap: 18px; flex-wrap: wrap; }
+  header h1 { margin: 0; font-size: 26px; }
+  header .sub { color: var(--ink2); }
+  header .status { margin-left: auto; font-size: 14px; color: var(--ink2); }
+  main { display: grid; grid-template-columns: minmax(320px, 0.9fr) minmax(480px, 1.4fr); gap: 16px; padding: 16px 24px; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  h2 { font-size: 15px; text-transform: uppercase; letter-spacing: .04em; color: var(--ink2); margin: 0 0 10px; }
+  /* chat */
+  #chat { display: flex; flex-direction: column; min-height: 520px; }  /* as tall as the right column */
+  #msgs { flex: 1 1 0; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 4px 2px 8px; }
+  .msg { max-width: 88%; padding: 8px 12px; border-radius: 12px; background: #eef0f3; align-self: flex-start; }
+  .msg.me { align-self: flex-end; background: #e5f0fc; }
+  .msg .who { font-size: 13px; font-weight: 600; color: var(--ink2); }
+  .msg .txt { font-size: 18px; word-wrap: break-word; }
+  .chip { display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 10px; margin-top: 4px;
+          border: 1.5px solid currentColor; color: var(--ink2); background: var(--surface); }
+  .chip .sw { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; vertical-align: 0; }
+  #compose { display: flex; gap: 8px; margin-top: 8px; }
+  #compose input { flex: 1; font-size: 18px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; }
+  button { font: inherit; cursor: pointer; }
+  #send { font-size: 18px; padding: 10px 20px; border: 0; border-radius: 8px; background: var(--ink); color: #fff; }
+  #send:disabled { opacity: .5; cursor: wait; }
+  .namerow { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; font-size: 14px; color: var(--ink2); }
+  .namerow input { font-size: 14px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; width: 140px; }
+  /* controls */
+  .right { display: flex; flex-direction: column; gap: 16px; }
+  .modes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .mode { border: 2px solid var(--line); background: var(--surface); border-radius: 10px; padding: 10px; text-align: left; }
+  .mode b { display: block; font-size: 17px; }
+  .mode span { font-size: 13px; color: var(--ink2); }
+  .mode.on { border-color: var(--c); box-shadow: inset 0 0 0 2px var(--c); }
+  .mode .sw { display: inline-block; width: 12px; height: 12px; border-radius: 50%; background: var(--c); margin-right: 6px; }
+  .toggles { display: flex; gap: 20px; margin-top: 12px; flex-wrap: wrap; }
+  .toggle { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; max-width: 360px; }
+  .toggle input { width: 22px; height: 22px; margin: 2px 0 0; accent-color: var(--drop); }
+  .toggle b { display: block; }
+  .toggle small { color: var(--ink2); }
+  .toggle.drop b { color: var(--drop); }
+  /* big number */
+  #big { display: flex; gap: 24px; align-items: center; }
+  #bignum { font-size: 92px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; min-width: 260px; }
+  #bignum small { font-size: 34px; font-weight: 500; color: var(--ink2); }
+  #bigdetail { font-size: 15px; color: var(--ink2); }
+  #bigdetail b { color: var(--ink); }
+  #bigdetail .dropped { color: var(--drop); font-weight: 600; }
+  /* chart + table */
+  #chart svg { width: 100%; height: auto; display: block; }
+  #chart .axis { stroke: var(--line); }
+  #chart text { font-size: 12px; fill: var(--ink2); }
+  #chart .rowlabel { fill: var(--ink); font-size: 13px; }
+  #chart .med { font-size: 13px; fill: var(--ink); font-weight: 600; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; margin-top: 10px; }
+  th, td { text-align: right; padding: 5px 8px; border-bottom: 1px solid var(--line); font-size: 15px; }
+  th:first-child, td:first-child { text-align: left; }
+  th { font-size: 12px; color: var(--ink2); font-weight: 600; text-transform: uppercase; }
+  td.extra { font-weight: 700; }
+  .tools { display: flex; gap: 8px; margin-top: 10px; }
+  .tools button { font-size: 13px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); }
+  /* explainer */
+  #explain { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+  #explain h3 { margin: 0 0 6px; font-size: 16px; }
+  #explain p { margin: 0; font-size: 14px; color: #333; }
+  .err { color: var(--drop); font-size: 14px; min-height: 1.2em; }
+  @media (max-width: 1100px) { main { grid-template-columns: 1fr; } #explain { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Post-quantum chat</h1>
+  <div class="sub">Each message opens a brand-new secure connection. How long does connecting take?</div>
+  <div class="status" id="status">connecting...</div>
+</header>
+<main>
+  <section class="card" id="chat">
+    <h2>Chat</h2>
+    <div class="namerow">Your name <input id="name" maxlength="32"></div>
+    <div id="msgs"></div>
+    <div class="err" id="err"></div>
+    <form id="compose" autocomplete="off">
+      <input id="text" placeholder="Type a message and press Enter" maxlength="500">
+      <button id="send" type="submit">Send</button>
+    </form>
+  </section>
+
+  <div class="right">
+    <section class="card">
+      <h2>How the connection is secured</h2>
+      <div class="modes" id="modes">
+        <button class="mode" data-mode="classical" style="--c: var(--classical)"><b><i class="sw"></i>Classical</b>
+          <span>X25519 only. Not quantum-safe. The hello message fits in 1 packet.</span></button>
+        <button class="mode" data-mode="pq-baseline" style="--c: var(--pq-baseline)"><b><i class="sw"></i>Post-quantum</b>
+          <span>X25519 + ML-KEM-768 (today's standard). The hello needs 2 packets.</span></button>
+        <button class="mode" data-mode="pq-ack2" style="--c: var(--pq-ack2)"><b><i class="sw"></i>Post-quantum + ack_hold2</b>
+          <span>Same, with ack_hold2 on the server: it holds back one acknowledgement.</span></button>
+      </div>
+      <div class="toggles">
+        <label class="toggle drop"><input type="checkbox" id="drop"><div><b>Simulate a lost packet</b>
+          <small>We deliberately drop the 2nd packet of the hello, once per connection, inside this laptop.
+            Nothing else is touched.</small></div></label>
+        <label class="toggle"><input type="checkbox" id="reconnect" style="accent-color: var(--ink)"><div><b>Reconnect for every message</b>
+          <small>On: every message shows a fresh connection (like opening an app). Off: reuse one connection.</small></div></label>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Last message: time to connect securely</h2>
+      <div id="big"><div id="bignum">&ndash;</div><div id="bigdetail">Send a message to measure a handshake.</div></div>
+    </section>
+
+    <section class="card">
+      <h2>Every connection so far (TCP connect + TLS handshake, ms)</h2>
+      <div id="chart"></div>
+      <table id="table"></table>
+      <div class="tools">
+        <button id="auto">Auto-test: 5 connections of each kind</button>
+        <button id="clear">Clear measurements</button>
+      </div>
+    </section>
+  </div>
+
+  <section class="card" id="explain">
+    <div><h3>When does this delay hit?</h3>
+      <p>Only when an app <b>connects or reconnects</b>: opening it, switching between Wi-Fi and mobile data,
+        waking up. Once connected, messages need no new handshake: switch off "Reconnect for every message"
+        and the connection time drops to zero.</p></div>
+    <div><h3>Is the lost packet real?</h3>
+      <p>No, it is <b>simulated</b> so the demo works every time. We drop exactly one packet on purpose:
+        the second half of the hello. Real networks lose packets by accident. Post-quantum hellos are
+        2 packets instead of 1, so there is more to lose.</p></div>
+    <div><h3>Why a Linux computer?</h3>
+      <p>The connections come from <b>Linux</b> running inside this laptop, because Android phones use
+        Linux's networking. After a loss, Linux waits 2 round trips <b>plus 200 ms</b> before resending.
+        Macs, iPhones and Windows PCs recover differently and do not show this extra wait.</p></div>
+    <div><h3>What does ack_hold2 change?</h3>
+      <p>Only the <b>server</b>. It briefly holds back the acknowledgement of the first half of the hello,
+        so the phone's fast retry comes after about 2 round trips instead of 2 round trips + 200 ms.
+        No change to phones, apps or the TLS standard.</p></div>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
