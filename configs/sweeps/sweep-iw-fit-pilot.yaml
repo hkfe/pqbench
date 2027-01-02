@@ -1,0 +1,25 @@
+# sweep-iw-fit-pilot.yaml: PRELIMINARY pilot of the iw_fit arm (docs/swarm/prelim/PRELIM-IW-FIT.md). Not pre-registered.
+# One worker; measures the first-flight size per chain and checks, from the retained pcaps, that the flight is split
+# by an ACK wait on base and leaves in one burst on iw_fit.
+recovery_arms: [base, iw_fit]
+rto_min_us: 8000
+mtu: 1500
+latencies_ms: [20, 100]
+jitter_ms: [0]
+losses_pct: [0]
+bandwidth_mbit: null
+kex_configs: [hybrid]
+cert_profiles: [rsa2048, mldsa44]
+chain_depths: [1, 2, 3]
+client_hello_extra_bytes: 307
+client_fallback_x25519: true
+warmup: 2
+pcap: true
+capture_packets: false
+loss_probe: true
+rtt_tolerance: {abs_ms: 15.0, rel: 0.10}
+trial_timeout_s: 20
+repetitions: 22
+waves: 1
+pcap_retain: true
+notes: "sweep-iw-fit-pilot.yaml: PRELIMINARY iw_fit pilot; H7 devbox, one worker"

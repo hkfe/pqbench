@@ -1,0 +1,39 @@
+# sweep-iw-fit.yaml: PRELIMINARY (not pre-registered) lab experiment of the iw_fit arms, docs/swarm/prelim/PRELIM-IW-FIT.md.
+# Run as 28 parallel workers (pqbench sweep --worker-id 0..27, one DB each, worker w pinned to CPU 4+w, seed 20270302+w)
+# with scripts/devbox/run_iw_fit.sh.  Each worker runs this WHOLE design: 4 network profiles (RTT 20/100 x loss 0 % /
+# GE burst-2 2 %), 4 chains (RSA-2048 d2 and d3, ML-DSA-44 d2 and d3), 6 arms interleaved inside every block
+# (base, iw_fit, ack_hold2, iw_fit_ack_hold2, srv_trailer, iw_fit_srv_trailer), 5 waves.
+# Per worker: 96 cell-arms x 40 repetitions (2 warm-up) = 3,840 trials; 28 workers -> 107,520 trials, 102,144 measured
+# (1,064 per arm per cell).  The arms ack_hold2 and srv_trailer cannot be combined with each other in this harness.
+# iw_fit_flight_bytes: the server's first-flight TCP payload measured in the pilot (pcap, 22 trials per chain):
+#   hybrid|mldsa44|3 = 15,849 B (11 segments at MSS 1448, so initcwnd 12), |2 = 11,819 B (9 segments, fits IW10,
+#   initcwnd 10 = the control's), rsa2048|2 = 3,255 B (3 segments, initcwnd 10).
+recovery_arms: [base, iw_fit, ack_hold2, iw_fit_ack_hold2, srv_trailer, iw_fit_srv_trailer]
+rto_min_us: 8000
+drop_targets: [none]
+mtu: 1500
+latencies_ms: [20, 100]
+jitter_ms: [0]
+losses_pct: [0, 2]
+loss_burst_packets: 2
+bandwidth_mbit: null
+kex_configs: [hybrid]
+cert_profiles: [rsa2048, mldsa44]
+chain_depths: [2, 3]
+client_hello_extra_bytes: 307
+client_fallback_x25519: true
+iw_fit_flight_bytes:
+  "hybrid|mldsa44|3": 15849
+  "hybrid|mldsa44|2": 11819
+  "hybrid|rsa2048|2": 3255
+  "hybrid|rsa2048|3": 4085
+warmup: 2
+pcap: true
+capture_packets: false
+loss_probe: true
+rtt_tolerance: {abs_ms: 15.0, rel: 0.10}
+trial_timeout_s: 20
+repetitions: 40
+waves: 5
+pcap_retain: false
+notes: "sweep-iw-fit.yaml: PRELIMINARY iw_fit lab experiment; H7 devbox (Azure VM, NixOS, kernel 6.12.93), netns emulation, 28 parallel workers, timer keeper off"
