@@ -45,7 +45,7 @@ def test_the_arms_mirror_the_rust_enum() -> None:
         "tail_guard_ack_hold2", "srv_trailer",
     ]
     # the iw_fit arms are a Python-side modifier (DESIGN §13.48): not in the Rust enum, the cores run core_arm
-    assert [a.value for a in RecoveryArm if a.fits_server_iw] == ["iw_fit", "iw_fit_ack_hold2", "iw_fit_srv_trailer"]
+    assert [a.value for a in RecoveryArm if a.fits_server_iw] == ["iw_fit", "iw_fit_ack_hold2", "iw_fit_srv_trailer", "profile"]
 
     def parts(a: RecoveryArm) -> tuple[bool, ...]:
         return (a.lowers_rto_floor, a.late_floor_client, a.late_floor_server, a.delays_server_acks,
@@ -65,7 +65,7 @@ def test_the_arms_mirror_the_rust_enum() -> None:
     # the tc program is switched on for the ack_hold arms (alone, guarded, with the late floor) and nothing else
     assert TC_RECOVERY_ARMS == {RecoveryArm.ACK_HOLD, RecoveryArm.TAIL_GUARD_ACK_HOLD, RecoveryArm.ACK_HOLD_TLP_FLOOR_CS,
                                 RecoveryArm.TAIL_GUARD_ACK_HOLD_TLP_FLOOR_CS, RecoveryArm.ACK_HOLD2,
-                                RecoveryArm.TAIL_GUARD_ACK_HOLD2, RecoveryArm.IW_FIT_ACK_HOLD2}
+                                RecoveryArm.TAIL_GUARD_ACK_HOLD2, RecoveryArm.IW_FIT_ACK_HOLD2, RecoveryArm.PROFILE}
     # ack_hold_tlp_floor_cs (DESIGN §13.44) is exactly ack_hold + tlp_floor_cs
     both = RecoveryArm.ACK_HOLD_TLP_FLOOR_CS
     assert parts(both) == tuple(x or y for x, y in zip(parts(RecoveryArm.ACK_HOLD), parts(RecoveryArm.TLP_FLOOR_CS),
@@ -252,8 +252,8 @@ def test_combined_arms_get_both_interventions(tmp_path: Path) -> None:
         assert ("--tail-guard-variant" in client) == arm.sends_tail_guard
         # the tc program withholds on both ack_hold arms only; observe-only everywhere
         tc = TcConfig.for_trial(cfg)
-        assert tc.ack_hold == (arm.core_arm.without_tail_guard in (RecoveryArm.ACK_HOLD, RecoveryArm.ACK_HOLD_TLP_FLOOR_CS,
-                                                                RecoveryArm.ACK_HOLD2))
+        assert tc.ack_hold == (arm is RecoveryArm.PROFILE or arm.core_arm.without_tail_guard in (
+            RecoveryArm.ACK_HOLD, RecoveryArm.ACK_HOLD_TLP_FLOOR_CS, RecoveryArm.ACK_HOLD2))
         assert tc.observe
 
 

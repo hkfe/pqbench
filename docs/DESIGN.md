@@ -2835,3 +2835,17 @@ depend on it, so I7 writes it from the storage contract).
       here; the experiment checks the client's SYN window in the pcap.
     * **Schema v11.** `trials.server_initcwnd` (INTEGER, CHECK 1..1000; the read-back, 10 on non-iw arms of an iw
       sweep, NULL when the sweep has no iw arm) and the arm CHECK admits the three arm names (rebuild).
+
+49. **The combined server profile `profile` (`iw_fit` + `ack_hold2` + `srv_trailer`)** (`docs/swarm/PREREG-PROFILE.md`).
+    * **Why.** The three server-side pieces were only ever tested alone or in pairs (the harness could not run
+      `ack_hold2` together with `srv_trailer`: one core arm per process). The student's complete solution is all three.
+    * **Definition.** One new arm, `profile`. Like the `iw_fit` arms it is a Python-side composition: the cores run
+      `srv_trailer` (`RecoveryArm.core_arm`), which is the only component with a Rust side (the server writes the
+      23-byte trailer in its own segment). `ack_hold2` is a tag the orchestrator acts on (`holds_server_acks`,
+      `gates_hold_on_fresh_head`: the tc program withholds the partial ClientHello ACK with the fresh-head gate), and
+      `iw_fit` is the per-trial server route `initcwnd` (`fits_server_iw`, same window as the `iw_fit` arm). No Rust
+      change and no change to any component arm: every existing predicate returns what it did before.
+    * **Evidence.** The arm records every component in the existing per-trial columns: `server_initcwnd` (iw_fit),
+      `server_acks_withheld` / `server_partial_acks_seen` / `server_first_partial_ack_us` (ack_hold2), and
+      `srv_trailer_records` / `_bytes` / `_eor_writes` plus the capture's `srv_trailer_wire_*` (srv_trailer).
+    * **Schema v12.** The arm CHECK admits `profile` (CHECK-only rebuild, like v8 and v9).

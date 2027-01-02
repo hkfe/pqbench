@@ -171,7 +171,7 @@ _FINAL_STATUSES: Final[frozenset[str]] = frozenset({"finished", "aborted"})
 """The statuses :meth:`ResultRepository.finish_run` may set; only :meth:`ResultRepository.reopen_run`
 returns a run to ``running`` (otherwise a row could carry ``finished_at`` while still ``running``)."""
 
-SCHEMA_VERSION: Final[int] = 11
+SCHEMA_VERSION: Final[int] = 12
 """Stamped into ``PRAGMA user_version`` by :meth:`ResultRepository.init_schema`.
 
 History: 1 = initial schema; 2 = ``profile_verifications.rtt_quantum_ms`` (the print resolution of
@@ -219,6 +219,8 @@ what the capture saw of it.  The v9 -> v10 step adds the columns and REBUILDS th
 11 = the PQ-sized server initial window (DESIGN §13.48): the CHECK also admits ``iw_fit``, ``iw_fit_ack_hold2`` and
 ``iw_fit_srv_trailer``, and ``trials.server_initcwnd`` (CHECKed to 1..1000, NULL when the sweep has no ``iw_fit``
 arm) records the server route's initcwnd as read back before the trial.  v10 -> v11 adds the column and REBUILDS the CHECK.
+12 = the combined server profile (DESIGN §13.49): the CHECK also admits ``profile`` (``iw_fit`` + ``ack_hold2`` +
+``srv_trailer``).  CHECK-only, like v8 and v9.
 
 The column comparison in :meth:`ResultRepository.check_schema` is the primary compatibility
 guard: databases created before this stamp existed carry ``user_version`` 0, which is
@@ -411,6 +413,8 @@ _RECOVERY_ARM_CHECK_V10: Final[str] = _RECOVERY_ARM_CHECK_V9[:-2] + ",'srv_trail
 
 _RECOVERY_ARM_CHECK_V11: Final[str] = _RECOVERY_ARM_CHECK_V10[:-2] + ",'iw_fit','iw_fit_ack_hold2','iw_fit_srv_trailer'))"
 
+_RECOVERY_ARM_CHECK_V12: Final[str] = _RECOVERY_ARM_CHECK_V11[:-2] + ",'profile'))"
+
 _V11_TRIAL_DECLS: Final[tuple[tuple[str, str], ...]] = (
     ("server_initcwnd", "INTEGER CHECK (server_initcwnd IS NULL OR server_initcwnd BETWEEN 1 AND 1000)"),
 )
@@ -464,6 +468,12 @@ MIGRATIONS: Final[Mapping[int, Migration]] = MappingProxyType({
         added_columns=MappingProxyType({"trials": frozenset(V11_TRIAL_COLUMNS)}),
         statements=tuple(f"ALTER TABLE trials ADD COLUMN {name} {decl}" for name, decl in _V11_TRIAL_DECLS),
         check_rewrite=(_RECOVERY_ARM_CHECK_V10, _RECOVERY_ARM_CHECK_V11),
+    ),
+    11: Migration(
+        from_version=11,
+        added_columns=MappingProxyType({}),
+        statements=(),
+        check_rewrite=(_RECOVERY_ARM_CHECK_V11, _RECOVERY_ARM_CHECK_V12),
     ),
 })
 """Registered schema migrations keyed by the version they upgrade FROM.  Only additive, nullable
