@@ -1,4 +1,4 @@
-# sweep-devbox-calibration.yaml: the SINGLE-WORKER calibration of the devbox population test (validity gate V,
+# configs/sweeps/sweep-devbox-calibration.yaml: the SINGLE-WORKER calibration of the devbox population test (validity gate V,
 # docs/swarm/PREREG-DEVBOX-POPULATION.md). Same cells, arms and settings as sweep-devbox-population.yaml; run
 # alone (worker 0, CPU 4, seed 20270100) BEFORE the parallel run, with pcaps kept.
 # 8 cells x 400 repetitions (4 warm-up) = 3,200 trials, 3,168 measured.

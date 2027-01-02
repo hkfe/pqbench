@@ -41,7 +41,7 @@
 #   and carry H1's mechanism test deterministically, so 110 per cell there is ample; the GE cells
 #   lose ~1/3 of their reps, which costs H2 power (see POWER).
 #
-# DURATION: `pqbench sweep --config sweep-ackhold.yaml --dry-run` prints this machine's estimate.
+# DURATION: `pqbench sweep --config configs/sweeps/sweep-ackhold.yaml --dry-run` prints this machine's estimate.
 # The model is arm-agnostic and does not know about forced drops; add roughly
 #   3 drop profiles x 2 RTT x 3 kex x 4 arms x 120 reps x ~0.3 s = ~0.7 h
 # for the deliberate repairs.  Planner (uncalibrated, this commit): 17,280 trials, ~2.9 h (2.5-4.4 h);

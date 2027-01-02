@@ -222,7 +222,7 @@ Effective data MSS is **MTU − 52**, with the SYN's advertised MSS at MTU − 4
 `cliff.db` on **all 3,750 measured trials** (`client_tcpi_snd_mss = MTU − 52`, `syn_mss = MTU − 40`),
 and the ClientHello size is byte-identical in all **15** (key exchange × MTU) groups, 250 measured
 trials each. *(A "20 verification cells" figure also circulates in this project: that is the
-**pre-sweep** check recorded in `sweep-cliff.yaml`'s header — 5 MTU × 2 latency × 2 post-quantum
+**pre-sweep** check recorded in `configs/sweeps/sweep-cliff.yaml`'s header — 5 MTU × 2 latency × 2 post-quantum
 arms — not a `cliff.db` statistic. `docs/RESULTS-CLIFF.md` §6.4 #1.)*
 
 | MTU | Effective MSS | Sparrow 220 B | Falcon 1,372 B | Osprey 1,404 B |
@@ -320,7 +320,7 @@ alone is **3.50% of trials and 13.98% of the time, at a median 305 ms each.**
 > **One counter does not mean what its name suggests, and this is stated before anyone else finds
 > it.** `tcpi_total_rto` is > 0 on 135 client-side trials here, but **133 of those are SYN-phase**:
 > it is almost entirely a counter of the 1 s initial SYN RTO, and it is **zero on 160 of the 164
-> handshake-phase-loss trials**. `sweep-cliff.yaml` pre-registered it as the timer-vs-fast
+> handshake-phase-loss trials**. `configs/sweeps/sweep-cliff.yaml` pre-registered it as the timer-vs-fast
 > discriminator and that criterion **fails as written**. The substantive claim survives on the two
 > measurements above, neither of which uses it. The likely reason — first-tail recovery going
 > through the tail-loss-probe path, whose probe timeout clamps to the RTO at both tested RTTs — is
@@ -767,7 +767,7 @@ constraints:
    before `accept`, and on a socket created before `connect` — and read back per trial, or it will
    measure as a no-op for the reason in §4.2. This is the single most expensive thing in this document
    to rediscover.
-4. **It has to be pre-registered before the sweep runs**, in `sweep-*.yaml`'s header: the success
+4. **It has to be pre-registered before the sweep runs**, in `configs/sweeps/sweep-*.yaml`'s header: the success
    criteria, the failure criteria that would refute the mechanism, and a **zero-count safety cell at
    every RTT**. §4 is the template, and §4.5 is the reason the template matters — two of its six
    criteria failed, and they only counted as findings because they were written down first.
@@ -811,7 +811,7 @@ author's own intervention) · `docs/SETUP-WSL.md`, `docs/MOVING-TO-MAC.md` and `
 (standing up or moving a machine) · `pqbench/codenames.py` (the single source of truth for display labels). **For §4's worked
 example only:** `docs/RESULTS-ARMS.md` (its verdicts, re-derived with queries — an appendix to the two
 results documents above) · `pqbench-core/src/rto.rs` (the intervention, with the decay table in its
-module docs) · `sweep-arms.yaml` (the arms grid and its pre-registration, heavily commented).
+module docs) · `configs/sweeps/sweep-arms.yaml` (the arms grid and its pre-registration, heavily commented).
 
 Test state: **878 Python tests and 58 Rust tests passing**, `cargo clippy --all-targets -- -D warnings`
 silent and `cargo fmt --check` clean — **re-run and confirmed on 2026-09-21** with no sweep in flight

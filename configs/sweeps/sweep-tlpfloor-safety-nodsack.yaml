@@ -1,4 +1,4 @@
-# sweep-tlpfloor-safety-nodsack.yaml — PRE-REGISTERED SAFETY CELL (3) of sweep-tlpfloor.yaml
+# configs/sweeps/sweep-tlpfloor-safety-nodsack.yaml — PRE-REGISTERED SAFETY CELL (3) of configs/sweeps/sweep-tlpfloor.yaml
 # (DESIGN §13.39; Spec 2 of docs/swarm/WAVE1-IDEATION.md).
 #
 # DO NOT RUN THIS BY HAND. The orchestrator schedules sweeps.

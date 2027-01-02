@@ -1,4 +1,4 @@
-# sweep-repair-forced.yaml -- EXPLORATORY / POST HOC (ack_hold double-loss repair, docs/swarm/ACKHOLD-REGRESSION.md).
+# configs/sweeps/sweep-repair-forced.yaml -- EXPLORATORY / POST HOC (ack_hold double-loss repair, docs/swarm/ACKHOLD-REGRESSION.md).
 # Written 2026-12-10 ~06:10 UTC AFTER seeing the overnight N data; this is a repair check, NOT a confirmatory test.
 # File 1 of 2 (run first, own new database ~/pqbench-data/repair-forced.db, timer keeper on).
 #

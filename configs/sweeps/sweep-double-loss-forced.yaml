@@ -1,7 +1,7 @@
-# sweep-double-loss-forced.yaml: PRE-REGISTERED test of whether ack_hold2 (DESIGN §13.45, PR #23) removes the
+# configs/sweeps/sweep-double-loss-forced.yaml: PRE-REGISTERED test of whether ack_hold2 (DESIGN §13.45, PR #23) removes the
 # double-loss regression of ack_hold. File 1 of 2. Written and committed 2026-12-10 BEFORE any trial of either
 # file runs. Fresh data only: nothing from earlier databases is pooled with it.
-# Companion: sweep-double-loss-natural.yaml (H3). Analysis: scripts/analyse_double_loss.py, committed with this
+# Companion: configs/sweeps/sweep-double-loss-natural.yaml (H3). Analysis: scripts/analyse_double_loss.py, committed with this
 # header, before any data exist.
 #
 # Disclosure: the forced target ch_all_probe (DESIGN §13.46, PR #27) was checked in a 24-trial VM pilot (n = 2

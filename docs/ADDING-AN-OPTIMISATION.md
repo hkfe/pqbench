@@ -18,7 +18,7 @@ This repository is two things, and they are not the same thing:
 | Half | What it is | Status |
 |---|---|---|
 | **The baseline** — `docs/RESULTS-RUN-1.md`, `docs/RESULTS-CLIFF.md` | A measurement rig and two datasets (run #1 and the cliff MTU sweep; the third database is the worked example below) that establish, on the wire, what post-quantum key exchange and post-quantum certificates cost a TLS 1.3 handshake under loss, and **why** (the ClientHello is the one flight that cannot fast-retransmit, so every loss on it falls back to a timer). | **The foundation. The headline.** |
-| **The `rto_low` arm** — `pqbench-core/src/rto.rs`, `sweep-arms.yaml`, `docs/RESULTS-ARMS.md` | One intervention, built end-to-end with an interleaved control and a pre-registration, to demonstrate that the rig **can** evaluate an intervention and produce a defensible number. | **A worked example. Scaffolding. Not the contribution.** |
+| **The `rto_low` arm** — `pqbench-core/src/rto.rs`, `configs/sweeps/sweep-arms.yaml`, `docs/RESULTS-ARMS.md` | One intervention, built end-to-end with an interleaved control and a pre-registration, to demonstrate that the rig **can** evaluate an intervention and produce a defensible number. | **A worked example. Scaffolding. Not the contribution.** |
 | **Your intervention** | Yours. | **The contribution.** |
 
 Two consequences for how you work:
@@ -124,7 +124,7 @@ Write down, in a file, committed, before the sweep starts:
 
 Put it in the header of your sweep YAML (that header is copied verbatim into
 `runs.sweep_config_json`, so it lands inside the database with the data) and cross-reference it from
-the writeup. `sweep-arms.yaml` is the model: every value in it is justified in a comment above it,
+the writeup. `configs/sweeps/sweep-arms.yaml` is the model: every value in it is justified in a comment above it,
 including the ones that were *cut* and why.
 
 **The reason to write them down is not discipline, it is that you will get some of them wrong, and
@@ -135,7 +135,7 @@ you need to be able to notice.**
 >
 > **Error 1: where the floor binds.** The pre-registration modelled `rto_min` as competing with the
 > round-trip term, so it predicted "no difference at 100/200 ms RTT" and asserted in
-> `sweep-arms.yaml` that the floor "binds at EVERY RTT in the grid". Both cannot be true, and the
+> `configs/sweeps/sweep-arms.yaml` that the floor "binds at EVERY RTT in the grid". Both cannot be true, and the
 > data says the first is right about the retransmission timeout and the second is right about the
 > outcome. Measured `tcpi_rto_us` at the end of the handshake, zero variance over 180 clean trials
 > per cell:
@@ -180,7 +180,7 @@ Design requirements:
   2,160 trials at 0 % loss. That zero is what makes the 0 %-loss cells usable as a kill switch: one
   event is a signal, not noise.
 - **Every arm keeps its own kill-switch cells**, at every level of the axis the mechanism depends on.
-- **Budget for it.** In `sweep-arms.yaml`, 5 of 25 network profiles are 0 % loss — one fifth of a
+- **Budget for it.** In `configs/sweeps/sweep-arms.yaml`, 5 of 25 network profiles are 0 % loss — one fifth of a
   10,000-trial grid spent on cells that can only ever falsify.
 - **Read it first.** A failed kill switch invalidates everything else, so it is the first section of
   the results document, before any efficacy number.
@@ -201,7 +201,7 @@ mechanism well enough to measure it.
 Every axis you keep costs you resolution on the axis you care about. Cut deliberately, and say why in
 the config header.
 
-> **Worked example.** `sweep-arms.yaml` fixed the key exchange to `hybrid` alone (what browsers ship),
+> **Worked example.** `configs/sweeps/sweep-arms.yaml` fixed the key exchange to `hybrid` alone (what browsers ship),
 > which freed two thirds of the trial budget and paid for the second arm — while keeping the full
 > 5 × 5 RTT × loss grid, both certificate profiles and 100 repetitions per cell, so per-cell power is
 > *identical* to run 1 and the two runs are directly comparable. `jitter_ms: [0]` because jitter
@@ -534,7 +534,7 @@ definition with that text substituted, ids and packets preserved, in the same tr
 intervention should compose with an existing one, add a combined arm the way §13.42 did
 (`tail_guard_<arm>`: one enum value, decomposed by predicates such as `without_tail_guard`) rather
 than a second arm column. Write
-this in your config header the way `sweep-arms.yaml` does ("A NEW DATABASE IS REQUIRED… Use
+this in your config header the way `configs/sweeps/sweep-arms.yaml` does ("A NEW DATABASE IS REQUIRED… Use
 `--db results-arms.db`"), and leave the old databases frozen as baselines.
 
 **Step 12 [M] — map the JSON to the row.** `build_trial()` in `pqbench/sweep.py` is a pure
@@ -556,7 +556,7 @@ are the two patterns.
 - `pqbench/analysis/plots.py`: a figure method (`recovery_arm_comparison`), deliberately **not** part
   of `render_all()`, exposed as `pqbench analyse --arms`.
 
-**Step 14 [O] — a sweep YAML.** Copy `sweep-arms.yaml`, including its habit of justifying every value
+**Step 14 [O] — a sweep YAML.** Copy `configs/sweeps/sweep-arms.yaml`, including its habit of justifying every value
 in a comment above it, and put the §1.5 pre-registration block at the top.
 
 **Step 15 [M] — tests and gates.** Nothing lands until:
@@ -707,9 +707,9 @@ No root needed; it prints the plan size, the first trials and the duration estim
 
 ```bash
 cd /home/heliosfr/pqbench
-.venv/bin/python -m pqbench sweep --config sweep-<yours>.yaml --db <new>.db --dry-run
+.venv/bin/python -m pqbench sweep --config configs/sweeps/sweep-<yours>.yaml --db <new>.db --dry-run
 # or:
-make sweep-dry-run CONFIG=sweep-<yours>.yaml DB=<new>.db
+make sweep-dry-run CONFIG=configs/sweeps/sweep-<yours>.yaml DB=<new>.db
 ```
 
 It prints the cross product as `N profiles x K kex x C certs x D depths x A arms x R repetitions`,
@@ -898,7 +898,7 @@ pqbench/storage/repository.py          SCHEMA_VERSION, METRIC_COLUMNS, fetch_*_r
 pqbench/analysis/queries.py            metrics tuple, key dataclass, query class        [optional]
 pqbench/analysis/plots.py              the figure                                        [optional]
 pqbench/cli.py                         the --<figure> flag                              [optional]
-sweep-<yours>.yaml                     the grid + the pre-registration in its header
+configs/sweeps/sweep-<yours>.yaml                     the grid + the pre-registration in its header
 tests/test_sweep.py, test_runner.py, test_analysis.py, test_storage.py
 ```
 
@@ -916,13 +916,13 @@ cd .. && make build-core
 .venv/bin/pytest tests/test_sweep.py tests/test_runner.py -q
 
 # 3. plan only, no root, seconds
-.venv/bin/python -m pqbench sweep --config sweep-<yours>.yaml --db /tmp/plan.db --dry-run
+.venv/bin/python -m pqbench sweep --config configs/sweeps/sweep-<yours>.yaml --db /tmp/plan.db --dry-run
 
 # 4. 30-trial end-to-end smoke through the real namespaces (needs sudo/TTY)
 make smoke
 
 # 5. the real thing (hours; needs sudo/TTY)
-.venv/bin/python -m pqbench sweep --config sweep-<yours>.yaml --db results-<yours>.db
+.venv/bin/python -m pqbench sweep --config configs/sweeps/sweep-<yours>.yaml --db results-<yours>.db
 
 # 6. figures, read-only
 .venv/bin/python -m pqbench analyse --run-id 1 --db results-<yours>.db --out figures --arms

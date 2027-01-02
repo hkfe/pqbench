@@ -1,4 +1,4 @@
-# sweep-guard.yaml — PRE-REGISTERED: the TAIL GUARD arm (DESIGN §13.42).
+# configs/sweeps/sweep-guard.yaml — PRE-REGISTERED: the TAIL GUARD arm (DESIGN §13.42).
 #
 # DO NOT RUN THIS BY HAND. The orchestrator schedules sweeps; this file only fixes the design, the
 # hypotheses and the failure criteria BEFORE any trial of it exists.
@@ -118,14 +118,14 @@
 #   the tail) exists in the code but is deliberately NOT in this grid: it is a follow-up only if S1 holds.
 #
 # WHAT IS CUT, AND WHY:
-#   RTT 20 / 100 only        the two RTTs sweep-real.yaml uses; the effect is an RTO-vs-RTT ratio, two
+#   RTT 20 / 100 only        the two RTTs configs/sweeps/sweep-real.yaml uses; the effect is an RTO-vs-RTT ratio, two
 #                            points bracket it. 0 ms RTT is not a real path.
-#   one certificate profile  rsa2048 depth 2, as sweep-real.yaml (the realistic web chain). The guard acts
+#   one certificate profile  rsa2048 depth 2, as configs/sweeps/sweep-real.yaml (the realistic web chain). The guard acts
 #                            on the CLIENT's flight; the server flight only sets how long trials take.
 #   MTU 1500 only            the guard is about the tail of an already-split hello, not the split itself.
-#   jitter 0                 jitter inflates rttvar, the very term rto_low clamps (as in sweep-arms.yaml).
+#   jitter 0                 jitter inflates rttvar, the very term rto_low clamps (as in configs/sweeps/sweep-arms.yaml).
 #   loss                     0 / 1 / 2 / 5 % per direction, Gilbert-Elliott bursts of mean 2 packets (as
-#                            sweep-real.yaml): bursty loss is where "guard lost together with the tail"
+#                            configs/sweeps/sweep-real.yaml): bursty loss is where "guard lost together with the tail"
 #                            happens, i.e. the honest case against the guard. 0 % is LOAD-BEARING (F1).
 #
 # SIZE AND COST:
@@ -137,7 +137,7 @@
 #   over 1/2/5 %, ~96 per (kex, arm) pooled over both RTTs, ~190 for hybrid + pq_only together. Against
 #   a predicted ~200 ms median difference with a narrow treated distribution, that resolves S1; it does
 #   NOT support per-cell percentiles, and none are pre-registered.
-#   Estimated wall clock, from pqbench's duration estimator (`pqbench sweep --config sweep-guard.yaml
+#   Estimated wall clock, from pqbench's duration estimator (`pqbench sweep --config configs/sweeps/sweep-guard.yaml
 #   --dry-run`, run when this file was written, default/uncalibrated model): 57,600 trials, ~10.3 h
 #   (range 8.7-15.4 h: fixed 6.40 h, network 2.43 h, loss 1.42 h, setup 0.03 h). The estimator is
 #   arm-agnostic (control-arm timings for every arm), so it is an UPPER bound if the guard works.
@@ -147,7 +147,7 @@
 # A NEW DATABASE IS REQUIRED: schema v7 (the tail-guard columns; a v3..v6 file must be migrated, on a COPY,
 # with `pqbench migrate-db`). Use e.g. --db guard.db.
 #
-# Host caveats (as sweep-real.yaml): Lima VM on Apple M4; lima-guestagent stopped (it steps the wall
+# Host caveats (as configs/sweeps/sweep-real.yaml): Lima VM on Apple M4; lima-guestagent stopped (it steps the wall
 # clock and corrupts ping/pcap timestamps); netem RTT runs several ms high (hence the 15 ms tolerance).
 # NOT comparable with data/*.db.
 recovery_arms: [base, tail_guard, rto_low, tail_guard_rto_low]

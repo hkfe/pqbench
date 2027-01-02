@@ -94,7 +94,7 @@ watch:
 	$(PYTHON) -m pqbench watch --db $(DB) --port $(PORT)
 
 # Bind every interface so other devices can reach it. On Windows this still needs
-# scripts/wsl-expose.ps1 in an elevated PowerShell (see README 2.1b). The JSON API
+# scripts/wsl-expose.ps1 in an elevated PowerShell (see docs/SETUP-WSL.md, section 14.3). The JSON API
 # is unauthenticated, so use this only on a trusted network.
 watch-lan:
 	$(PYTHON) -m pqbench watch --db $(DB) --port $(PORT) --host 0.0.0.0

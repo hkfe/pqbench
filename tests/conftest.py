@@ -80,9 +80,9 @@ def default_profile() -> Any:
 
 @pytest.fixture
 def smoke_config(repo_root: Path) -> Any:
-    """``SweepConfig`` loaded from ``sweep-smoke.yaml``."""
+    """``SweepConfig`` loaded from ``configs/sweeps/sweep-smoke.yaml``."""
     sweep = _import_or_skip("pqbench.sweep")
-    return sweep.SweepConfig.load(repo_root / "sweep-smoke.yaml")
+    return sweep.SweepConfig.load(repo_root / "configs/sweeps/sweep-smoke.yaml")
 
 
 @pytest.fixture(scope="session")

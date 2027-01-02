@@ -1,4 +1,4 @@
-# sweep-kem.yaml — DOES ML-KEM-768 COST TLS 1.3 ANYTHING ON THE NETWORK, AND WHERE?
+# configs/sweeps/sweep-kem.yaml — DOES ML-KEM-768 COST TLS 1.3 ANYTHING ON THE NETWORK, AND WHERE?
 #
 # Question. Is pure ML-KEM-768 key exchange (Falcon, config `pq_only`) a network bottleneck for a TLS 1.3
 # handshake, relative to X25519 (Sparrow, `classical`)? The project's prior answer (docs/RESULTS-CLIFF.md,

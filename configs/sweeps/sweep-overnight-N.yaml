@@ -1,4 +1,4 @@
-# sweep-overnight-N.yaml -- PART N (natural loss), file 3 of 3. The realistic config of sweep-real.yaml
+# configs/sweeps/sweep-overnight-N.yaml -- PART N (natural loss), file 3 of 3. The realistic config of configs/sweeps/sweep-real.yaml
 # (RSA-2048 depth 2, Chrome key-share layout, +307 B, MTU 1500, Gilbert-Elliott bursts of 2) at 2 % and 5 %,
 # RTT {20, 100}, hybrid only, the 7 headline arms. 800 reps (10 warm-up) in 8 time-balanced waves of 100:
 # 22,400 trials, 3,160 measured lossy trials per arm. Stopped at 07:30 UTC; complete waves only (see below).
@@ -9,9 +9,9 @@
 # adapted with the wave-2 pilot (docs/swarm/PILOT-WAVE2.md).
 #
 # FILES AND LAUNCH ORDER (one run, one new database each, run back to back on the Lima VM, timer keeper on):
-#   1. sweep-overnight-M.yaml      mechanism: forced drops at 0 % loss, 14 arms x {classical, hybrid}
-#   2. sweep-overnight-clean.yaml  safety: 0 % loss, hybrid, the 7 headline arms, 400 measured per arm
-#   3. sweep-overnight-N.yaml      natural loss: GE burst-2 at 2 % and 5 %, hybrid, the 7 headline arms, 8 waves
+#   1. configs/sweeps/sweep-overnight-M.yaml      mechanism: forced drops at 0 % loss, 14 arms x {classical, hybrid}
+#   2. configs/sweeps/sweep-overnight-clean.yaml  safety: 0 % loss, hybrid, the 7 headline arms, 400 measured per arm
+#   3. configs/sweeps/sweep-overnight-N.yaml      natural loss: GE burst-2 at 2 % and 5 %, hybrid, the 7 headline arms, 8 waves
 #   Hard stop 07:30 UTC. Stopping rule (fixed now, time-based, not data-based): N is stopped at 07:30 UTC
 #   whatever its state; the confirmatory analysis of N uses COMPLETE waves only (k = waves finished),
 #   trials of a partial wave are reported but excluded. M and clean are not truncated (if they are, the

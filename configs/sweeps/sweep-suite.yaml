@@ -1,4 +1,4 @@
-# sweep-suite.yaml — THE KEY-EXCHANGE SUITE: 10,000 handshakes per key exchange, browser-size ClientHellos.
+# configs/sweeps/sweep-suite.yaml — THE KEY-EXCHANGE SUITE: 10,000 handshakes per key exchange, browser-size ClientHellos.
 #
 # Six key exchanges, all interleaved inside every netem block (ECDSA-P256 depth 1, MTU 1500, MSS 1448,
 # every hello padded by the same 345 B — DESIGN §13.33; codenames §13.36):

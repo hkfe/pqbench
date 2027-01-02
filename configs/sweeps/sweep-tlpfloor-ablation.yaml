@@ -1,5 +1,5 @@
-# sweep-tlpfloor-ablation.yaml — PRE-REGISTERED: the TLP-OFF ABLATION of the tlp_floor arm
-# (DESIGN §13.39; Spec 2 of docs/swarm/WAVE1-IDEATION.md, failure criterion (c) of sweep-tlpfloor.yaml).
+# configs/sweeps/sweep-tlpfloor-ablation.yaml — PRE-REGISTERED: the TLP-OFF ABLATION of the tlp_floor arm
+# (DESIGN §13.39; Spec 2 of docs/swarm/WAVE1-IDEATION.md, failure criterion (c) of configs/sweeps/sweep-tlpfloor.yaml).
 #
 # DO NOT RUN THIS BY HAND. The orchestrator schedules sweeps.
 #
@@ -9,11 +9,11 @@
 # 1/4 per RTT window. The override is applied and READ BACK at the start of every profile block and
 # stored on every trial (trials.client_sysctls), so each row proves it ran with TLP off.
 # PREDICTION: tlp_floor_c ~ base here (the residual is RTO decay, which is taken ground).
-# FAILURE (criterion (c)): tlp_floor_c keeps > 50 % of its sweep-tlpfloor.yaml gain at the same cell
+# FAILURE (criterion (c)): tlp_floor_c keeps > 50 % of its configs/sweeps/sweep-tlpfloor.yaml gain at the same cell
 #   (hybrid, 20 ms, 5 % GE; metric: P(timer band), and median conditional tail_only excess) -> the main
 #   result is not a TLP effect.
 # KILL SWITCH: every row client_sysctls = {"net.ipv4.tcp_early_retrans":"0"}; tlp_floor_c rows as in
-#   sweep-tlpfloor.yaml.
+#   configs/sweeps/sweep-tlpfloor.yaml.
 # SIZE: 1 profile x 1 kex x 2 arms x 210 repetitions (10 warm-up) = 420 trials, 400 measured.
 # DURATION: dry-run (Mac, uncalibrated): 420 trials, ~4.9 min (4.2-7.3 min).
 # A NEW DATABASE IS REQUIRED (schema v5). Not comparable with data/*.db.

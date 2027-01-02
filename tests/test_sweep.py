@@ -262,7 +262,7 @@ def test_load_default_and_smoke_yaml(repo_root: Path) -> None:
     assert default.pcap is True  # the 15,000-trial dataset gets its packet columns and pcap emulation guards
     assert len(default.profiles()) == 25
 
-    smoke = SweepConfig.load(repo_root / "sweep-smoke.yaml")
+    smoke = SweepConfig.load(repo_root / "configs/sweeps/sweep-smoke.yaml")
     assert smoke.latencies_ms == (0.0, 20.0, 100.0) and smoke.losses_pct == (0.0,)
     assert smoke.kex_configs == (KexConfig.CLASSICAL, KexConfig.HYBRID)
     assert smoke.cert_profiles == (CertProfile.ECDSA_P256,)
@@ -327,7 +327,7 @@ def test_profiles_cross_product_and_impossible_jitter_skipped(caplog: pytest.Log
 
 
 def test_to_json_is_canonical_and_round_trips(repo_root: Path) -> None:
-    cfg = SweepConfig.load(repo_root / "sweep-smoke.yaml")
+    cfg = SweepConfig.load(repo_root / "configs/sweeps/sweep-smoke.yaml")
     text = cfg.to_json()
     data = json.loads(text)
     assert list(data) == sorted(data)
@@ -353,7 +353,7 @@ def test_default_grid_plans_15000_trials_and_150_cells(repo_root: Path) -> None:
 
 
 def test_smoke_grid_plans_30_trials(repo_root: Path) -> None:
-    cfg = SweepConfig.load(repo_root / "sweep-smoke.yaml")
+    cfg = SweepConfig.load(repo_root / "configs/sweeps/sweep-smoke.yaml")
     plan = SweepPlanner(cfg, ["classical", "hybrid"], ["ecdsa_p256"]).plan(seed=1)
     assert len(plan) == 30
     assert all(t.capture_packets for t in plan)
@@ -492,7 +492,7 @@ def test_default_grid_estimate_is_two_to_five_hours(repo_root: Path) -> None:
 
 
 def test_smoke_estimate_is_under_two_minutes(repo_root: Path) -> None:
-    cfg = SweepConfig.load(repo_root / "sweep-smoke.yaml")
+    cfg = SweepConfig.load(repo_root / "configs/sweeps/sweep-smoke.yaml")
     planner = SweepPlanner(cfg, ["classical", "hybrid"], ["ecdsa_p256"])
     est = planner.estimate_duration(planner.plan(seed=1))
     assert est.trials == 30 and 10 < est.seconds < 120
@@ -1693,8 +1693,8 @@ def test_mtu_axis_loads_from_yaml(tmp_path: Path) -> None:
 
 
 def test_the_shipped_cliff_config_is_the_packet_boundary_experiment(repo_root: Path) -> None:
-    """sweep-cliff.yaml must isolate the ClientHello boundary: MTU swept, certificate held fixed."""
-    cfg = SweepConfig.load(repo_root / "sweep-cliff.yaml")
+    """configs/sweeps/sweep-cliff.yaml must isolate the ClientHello boundary: MTU swept, certificate held fixed."""
+    cfg = SweepConfig.load(repo_root / "configs/sweeps/sweep-cliff.yaml")
     assert cfg.mtus == (1500, 1450, 1400, 1360, 1280), "the crossing points of Osprey and Falcon"
     assert cfg.cert_profiles == (CertProfile.ECDSA_P256,) and cfg.chain_depths == (1,)
     assert cfg.kex_configs == (KexConfig.CLASSICAL, KexConfig.HYBRID, KexConfig.PQ_ONLY)

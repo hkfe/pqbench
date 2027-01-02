@@ -1,4 +1,4 @@
-# sweep-ackhold2-confirm.yaml: PRE-REGISTERED confirmation of the ack_hold2 repair (PR #23).
+# configs/sweeps/sweep-ackhold2-confirm.yaml: PRE-REGISTERED confirmation of the ack_hold2 repair (PR #23).
 # Written and committed 2026-12-10 ~09:55 UTC, BEFORE any trial of this sweep runs.
 # Fresh data only: nothing from overnight-*.db or repair-*.db is pooled with it.
 #

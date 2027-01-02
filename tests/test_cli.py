@@ -505,7 +505,7 @@ def test_reexec_with_tty_calls_execvp(tmp_path: Path) -> None:
 
 def test_sweep_invocation_argv_roundtrip(tmp_path: Path) -> None:
     parser = cli.build_parser()
-    args = parser.parse_args(["sweep", "--config", "sweep-smoke.yaml", "--db", "out/x.db", "--seed", "5", "--notes", "hi",
+    args = parser.parse_args(["sweep", "--config", "configs/sweeps/sweep-smoke.yaml", "--db", "out/x.db", "--seed", "5", "--notes", "hi",
                               "--repo-root", str(tmp_path)])
     inv = cli.SweepInvocation.from_args(args, "sweep")
     assert inv.config_path.is_absolute() and inv.db.is_absolute() and inv.pcap_root.is_absolute()
@@ -520,7 +520,7 @@ def test_sweep_invocation_argv_roundtrip(tmp_path: Path) -> None:
 def test_smoke_invocation_defaults(tmp_path: Path) -> None:
     args = cli.build_parser().parse_args(["smoke", "--repo-root", str(tmp_path)])
     inv = cli.SweepInvocation.from_args(args, "smoke")
-    assert inv.config_path == tmp_path / "sweep-smoke.yaml"
+    assert inv.config_path == tmp_path / "configs/sweeps/sweep-smoke.yaml"
     assert inv.db.name == "smoke.db" and inv.out_dir is not None and inv.out_dir.name == "smoke"
     assert inv.resume is None and inv.dry_run is False
     assert "--out" in inv.to_argv()
@@ -532,7 +532,7 @@ def test_repo_paths_and_default_root() -> None:
     paths = cli.RepoPaths(root)
     assert paths.core_binary == root / "pqbench-core" / "target" / "release" / "pqbench-core"
     assert paths.cert_root == root / "fixtures" / "certs"
-    assert paths.smoke_config.name == "sweep-smoke.yaml"
+    assert paths.smoke_config == root / "configs/sweeps/sweep-smoke.yaml"
 
 
 def test_find_cargo_prefers_path(tmp_path: Path) -> None:
@@ -597,7 +597,7 @@ def _fake_core_and_certs(tmp_path: Path, *, rustls_version: str = "0.23.45",
 
 def test_sweep_dry_run_prints_plan_size_and_estimate(repo_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _skip_unless_importable("pqbench.sweep", "pqbench.environment", "pqbench.commands", "pqbench.profiles")
-    rc = cli.main(["sweep", "--config", str(repo_root / "sweep-smoke.yaml"), "--dry-run", "--seed", "1",
+    rc = cli.main(["sweep", "--config", str(repo_root / "configs/sweeps/sweep-smoke.yaml"), "--dry-run", "--seed", "1",
                    "--db", str(tmp_path / "x.db"), "--cert-root", str(tmp_path / "no-certs"),
                    "--core", str(tmp_path / "no-core")])
     captured = capsys.readouterr()
@@ -631,7 +631,7 @@ def test_sweep_without_tty_returns_3(repo_root: Path, tmp_path: Path, monkeypatc
     monkeypatch.setattr(os, "isatty", lambda fd: False)
     monkeypatch.setattr(os, "execvp", lambda f, a: pytest.fail("execvp must not be called without a TTY"))
     core, cert_root = _fake_core_and_certs(tmp_path)
-    rc = cli.main(["sweep", "--config", str(repo_root / "sweep-smoke.yaml"), "--seed", "3", "--db", str(tmp_path / "d" / "x.db"),
+    rc = cli.main(["sweep", "--config", str(repo_root / "configs/sweeps/sweep-smoke.yaml"), "--seed", "3", "--db", str(tmp_path / "d" / "x.db"),
                    "--pcap-dir", str(tmp_path / "runs"), "--cert-root", str(cert_root), "--core", str(core)])
     captured = capsys.readouterr()
     assert rc == 3, captured.err
@@ -910,7 +910,7 @@ def _root_argv(command: str, repo_root: Path, tmp_path: Path, core: Path, cert_r
                config: Path | None = None) -> list[str]:
     """What the root process receives after ``reexec_with_sudo`` (absolute paths, hidden options set)."""
     db = tmp_path / ("smoke.db" if command == "smoke" else "out/r.db")
-    return [command, "--config", str(config or repo_root / "sweep-smoke.yaml"), "--db", str(db),
+    return [command, "--config", str(config or repo_root / "configs/sweeps/sweep-smoke.yaml"), "--db", str(db),
             "--pcap-dir", str(tmp_path / "runs"), "--cert-root", str(cert_root), "--core", str(core),
             "--repo-root", str(tmp_path), "--seed", "3", "--invoker-uid", "4321", "--invoker-gid", "4322",
             "--git-commit", "cafebabe", "--invoked-via-sudo", *extra]
@@ -936,7 +936,7 @@ def test_sweep_as_root_creates_run_and_wires_executor(repo_root: Path, tmp_path:
     with storage.ResultRepository(tmp_path / "out" / "r.db") as repo:
         run = repo.get_run(1)
     assert run.status == "finished" and run.plan_seed == 3
-    assert run.sweep_config_json == sweep.SweepConfig.load(repo_root / "sweep-smoke.yaml").to_json()
+    assert run.sweep_config_json == sweep.SweepConfig.load(repo_root / "configs/sweeps/sweep-smoke.yaml").to_json()
     assert json.loads(run.cert_profiles_json)["mldsa44"] == {"available": False, "reason": "synthetic"}
     assert run.git_commit == "cafebabe"  # forwarded through --git-commit (git refuses to run as root in a user repo)
     assert run.warmup_count == 1 and run.repetitions == 5 and run.pqbench_version == __version__
@@ -956,7 +956,7 @@ def test_sweep_as_root_pcap_off_records_capture_point_none(repo_root: Path, tmp_
     _fake_root(monkeypatch)
     core, cert_root = _fake_core_and_certs(tmp_path)
     no_pcap = tmp_path / "no-pcap.yaml"
-    no_pcap.write_text((repo_root / "sweep-smoke.yaml").read_text()
+    no_pcap.write_text((repo_root / "configs/sweeps/sweep-smoke.yaml").read_text()
                        .replace("pcap: true", "pcap: false").replace("capture_packets: true", "capture_packets: false"))
     rc = cli.main(_root_argv("sweep", repo_root, tmp_path, core, cert_root, config=no_pcap))
     captured = capsys.readouterr()
@@ -990,7 +990,7 @@ def test_sweep_refuses_when_required_kex_config_is_unavailable(repo_root: Path, 
     assert _StubExecutor.instances == []
     # the same refusal as the invoking user on a dry run (no root, no sudo involved)
     monkeypatch.setattr(os, "geteuid", lambda: 1000)
-    rc = cli.main(["sweep", "--config", str(repo_root / "sweep-smoke.yaml"), "--dry-run", "--seed", "1", "--db", str(db),
+    rc = cli.main(["sweep", "--config", str(repo_root / "configs/sweeps/sweep-smoke.yaml"), "--dry-run", "--seed", "1", "--db", str(db),
                    "--cert-root", str(cert_root), "--core", str(core), "--repo-root", str(tmp_path)])
     captured = capsys.readouterr()
     assert rc == 2 and "hybrid" in captured.err and "dry run" not in captured.out
@@ -1034,7 +1034,7 @@ def test_sweep_resume_as_root_reuses_run_and_validates(repo_root: Path, tmp_path
     assert cli.main(bad_seed + ["--resume", "1"]) == 2
     assert "differs from the stored plan seed" in capsys.readouterr().err
     altered = tmp_path / "altered.yaml"
-    altered.write_text((repo_root / "sweep-smoke.yaml").read_text().replace("repetitions: 5", "repetitions: 6"))
+    altered.write_text((repo_root / "configs/sweeps/sweep-smoke.yaml").read_text().replace("repetitions: 5", "repetitions: 6"))
     assert cli.main(_root_argv("sweep", repo_root, tmp_path, core, cert_root, "--resume", "1", config=altered)) == 2
     assert "differs from the stored sweep configuration" in capsys.readouterr().err
     # nothing to resume once every run is finished
@@ -1138,7 +1138,7 @@ def test_sweep_resume_precheck_as_user_refuses_env_drift_before_sudo(repo_root: 
     monkeypatch.setattr(os, "isatty", lambda fd: False)
     monkeypatch.setattr(os, "execvp", lambda f, a: pytest.fail("execvp must not be called"))
     _fake_core_and_certs(tmp_path, rustls_version="0.23.46")
-    user_argv = ["sweep", "--config", str(repo_root / "sweep-smoke.yaml"), "--db", str(db), "--pcap-dir", str(tmp_path / "runs"),
+    user_argv = ["sweep", "--config", str(repo_root / "configs/sweeps/sweep-smoke.yaml"), "--db", str(db), "--pcap-dir", str(tmp_path / "runs"),
                  "--cert-root", str(cert_root), "--core", str(core), "--repo-root", str(tmp_path), "--seed", "3",
                  "--git-commit", "cafebabe", "--resume", "1"]
     capsys.readouterr()
@@ -1725,7 +1725,7 @@ def test_timer_keeper_runs_around_the_executor_when_auto_engages(repo_root: Path
 
 def test_timing_flags_survive_the_sudo_reexec(tmp_path: Path) -> None:
     parser = cli.build_parser()
-    args = parser.parse_args(["sweep", "--config", "sweep-smoke.yaml", "--timer-keeper", "off", "--allow-clock-steps",
+    args = parser.parse_args(["sweep", "--config", "configs/sweeps/sweep-smoke.yaml", "--timer-keeper", "off", "--allow-clock-steps",
                               "--db", str(tmp_path / "x.db"), "--repo-root", str(tmp_path)])
     inv = cli.SweepInvocation.from_args(args, "sweep")
     argv = inv.to_argv(seed=1)

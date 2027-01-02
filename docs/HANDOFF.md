@@ -146,9 +146,9 @@ one-segment-per-skb guard). When code and design disagree, the design wins (§9)
 |---|---|
 | `README.md`, `Makefile`, `pyproject.toml` | operator's guide; targets `venv build-core test-core certs test check-env check-env-full smoke sweep sweep-dry-run analyse list-runs watch watch-lan watch-demo clean`; the package + console script |
 | `sweep.yaml` | the 15,000-trial default grid (latency {0,20,50,100,200} × loss {0,0.5,1,2,5} × 3 kex × 2 certs × depth 1 × 100 reps, `mtu: 1500`) |
-| `sweep-cliff.yaml` | the MTU-boundary grid: `mtus: [1500,1450,1400,1360,1280]` × latency {20,100} × loss {0,0.5,1,2,5} × 3 kex × **`cert_profiles: [ecdsa_p256]`** × 30 reps |
-| `sweep-arms.yaml` | the **worked example's** grid, and its pre-registration in the header: `recovery_arms: [base, rto_low]`, `rto_min_us: 8000`, full latency/loss grid × **`kex_configs: [hybrid]`** × 2 certs × 100 reps. Copy this file's *shape* for any new intervention — interleaved arms, criteria written before the run |
-| `sweep-smoke.yaml` | 30-trial end-to-end smoke grid (~25 s) |
+| `configs/sweeps/sweep-cliff.yaml` | the MTU-boundary grid: `mtus: [1500,1450,1400,1360,1280]` × latency {20,100} × loss {0,0.5,1,2,5} × 3 kex × **`cert_profiles: [ecdsa_p256]`** × 30 reps |
+| `configs/sweeps/sweep-arms.yaml` | the **worked example's** grid, and its pre-registration in the header: `recovery_arms: [base, rto_low]`, `rto_min_us: 8000`, full latency/loss grid × **`kex_configs: [hybrid]`** × 2 certs × 100 reps. Copy this file's *shape* for any new intervention — interleaved arms, criteria written before the run |
+| `configs/sweeps/sweep-smoke.yaml` | 30-trial end-to-end smoke grid (~25 s) |
 | `results.db` | **77 MB. TWO runs — see §3.1. `run_id 1` = pre-fix, `run_id 2` = post-fix and aborted. Always filter by `run_id`** |
 | `results.db.bak` | the pre-migration (schema v2) copy of the above. Gitignored |
 | `cliff.db` | 19 MB, the MTU-boundary dataset (§3.2) |
@@ -247,7 +247,7 @@ per-packet-loss claim at 1-MSS resolution.
 > database with its query printed, plus three findings that are not in this summary: the
 > fast-retransmit failure measured directly rather than argued (0 of 69 vs 30 of 72 duplicate-ACK
 > rates by drop direction, z 6.04), `tcpi_total_rto` being a SYN-phase counter here rather than the
-> timer discriminator `sweep-cliff.yaml` pre-registered, and a second larger target — 43.60 % of all
+> timer discriminator `configs/sweeps/sweep-cliff.yaml` pre-registered, and a second larger target — 43.60 % of all
 > connect time on lossy links goes to the 1 s initial SYN RTO. **Cite that document, not this
 > section, when a number matters.**
 
@@ -289,7 +289,7 @@ time, at a median 305 ms.
 server→client losses: **+41.67 pp, z 6.04**. Same rig, same trials, same counter — the asymmetry is
 the protocol's. **Do not use `tcpi_total_rto` as the timer-vs-fast discriminator**: in this dataset it
 is > 0 on 135 client trials of which **133 are SYN-phase**, and **zero on 160 of the 164
-handshake-phase-loss trials**. `sweep-cliff.yaml` pre-registered it and that criterion fails as
+handshake-phase-loss trials**. `configs/sweeps/sweep-cliff.yaml` pre-registered it and that criterion fails as
 written; `RESULTS-CLIFF.md` §3.6 explains why, and the substantive claim survives on two
 measurements that do not use it.
 
@@ -493,7 +493,7 @@ grid without saying so would invalidate the boundary result.
 - **THE AUTHOR'S OWN OPTIMISATION — not designed, not built.** This is the competition's required
   novelty and it is the author's work, deliberately not filled in by the `rto_low` arm. The
   constraints it must meet are `docs/STRIPE-YOUNG-SCIENTIST.md` §7.1; the arm in `rto.rs` is
-  available to it as an **ablation / baseline to beat**, and `sweep-arms.yaml` as the template for a
+  available to it as an **ablation / baseline to beat**, and `configs/sweeps/sweep-arms.yaml` as the template for a
   pre-registered two-arm grid.
 - No HS-RTO policy proper (only the static `rto_low` ablation arm), no `probe1`/FLARE arm, no
   instrumentation-only phase.
@@ -630,7 +630,7 @@ every counter, both arms) and the run finished at 10,000 trials with `docs/RESUL
 | **5** | **The post-fix full grid.** `.venv/bin/python -m pqbench sweep --config sweep.yaml --db results-run2.db` (≈3 h, needs a TTY for sudo), then re-derive §5's headline numbers and write **`docs/RESULTS-RUN-2.md`** | The only thing that can turn run 1's key-exchange result from **NOT RESOLVED** into resolved either way. Prefer a **new DB file**: `results.db` carries the v2 `UNIQUE` key (§4) and should stay frozen as the pre-fix baseline. (Alternative: resume the aborted `run_id 2` with `--resume 2 --allow-env-drift`.) |
 | 5a | in a second shell, as your normal user: `.venv/bin/python -m pqbench watch --db results-run2.db` → `http://127.0.0.1:8787` | watch a 3 h run without tailing 15,000 log lines |
 | **6** | **A padded browser-size ClientHello arm** (~1,700–2,100 B) over the same MTU sweep | The baseline's biggest transferability gap: this rig's ClientHellos (220/1372/1404 B) never split at MTU 1500 while Chrome's population does. It converts "the mechanism should apply to Chrome" into a measurement, and it is what connects this project to Google's 4 %. `STRIPE-YOUNG-SCIENTIST.md` §6 limitation 3, §7 row 1. |
-| **7** | **THE AUTHOR'S OPTIMISATION — design it.** Start with **`docs/ADDING-AN-OPTIMISATION.md`** (the operational recipe: plumbing, pre-registration, kill switch, the traps that produced wrong answers here), then `docs/STRIPE-YOUNG-SCIENTIST.md` §7.1 (the constraints), §5.1 (the prior art it must survive), `RESULTS-CLIFF.md` §7 (what the baseline hands forward). Then: write the pre-registration into a `sweep-*.yaml` header **before** running anything, copy `sweep-arms.yaml`'s interleaved two-arm shape, keep a zero-loss safety cell at every RTT, and install anything timer-side **before the SYN** (§3.3) | **This is the competition entry's required novelty, and it is the author's own work.** The rig can referee a candidate in ~2 h of sweep plus analysis. Do not substitute the `rto_low` arm for it — use that arm as an ablation or a baseline to beat. |
+| **7** | **THE AUTHOR'S OPTIMISATION — design it.** Start with **`docs/ADDING-AN-OPTIMISATION.md`** (the operational recipe: plumbing, pre-registration, kill switch, the traps that produced wrong answers here), then `docs/STRIPE-YOUNG-SCIENTIST.md` §7.1 (the constraints), §5.1 (the prior art it must survive), `RESULTS-CLIFF.md` §7 (what the baseline hands forward). Then: write the pre-registration into a `configs/sweeps/sweep-*.yaml` header **before** running anything, copy `configs/sweeps/sweep-arms.yaml`'s interleaved two-arm shape, keep a zero-loss safety cell at every RTT, and install anything timer-side **before the SYN** (§3.3) | **This is the competition entry's required novelty, and it is the author's own work.** The rig can referee a candidate in ~2 h of sweep plus analysis. Do not substitute the `rto_low` arm for it — use that arm as an ablation or a baseline to beat. |
 | **8** | Optional, and needed by *any* timer-side optimisation: **a post-handshake arm** (e.g. 64 kB server → client after the handshake, reporting time-to-last-byte per arm) | Converts the one safety claim that is still an argument into a measurement. The harness closes the connection at handshake completion, so it structurally cannot see congestion-state damage to application data. |
 | 9 | Optional housekeeping: `rm -rf runs/2/pcaps` (37 MB) once analysed. **`runs/1/pcaps` now holds the *arms* run's captures** (§3.2) and they are the only copy outside `~/pqbench-archive/` — check what you are deleting | disk; every number is already in the DB |
 
@@ -657,7 +657,7 @@ works**), then `make build-core && make certs && pqbench check-env`, then `pqben
 | **The MSS is MTU − 52, not MTU − 40** | TCP timestamps take 12 bytes. The SYN advertises MTU − 40, but the payload that actually fits is MTU − 52 — which is why Osprey's 1404 B ClientHello splits at MTU 1450, not 1444. Getting this wrong moves every crossing point. | §3.2, `profiles.effective_mss` |
 | **pcap retransmit counts are lower bounds** | The tap sits *after* the client egress qdisc, so netem-dropped frames never appear. The authoritative counters are `client_/server_tcpi_total_retrans` (from `TCP_INFO`) and `netem_drops_*`. | DESIGN §13.4 |
 | **`pcap_path` lies across databases** | It is derived from `run_id`, and `run_id` restarts at 1 in **every** database, so run 1, `cliff.db` and `results-arms.db` all name `runs/1/pcaps/trial-<n>.pcap`. The arms run **has already overwritten `cliff.db`'s 4,500 captures.** Pcap-*derived columns* are safe (computed at capture time); re-reading a pcap from `pcap_path` is not — you may be reading a different experiment. | §3.2, `RESULTS-CLIFF.md` §5.1 |
-| **`tcpi_total_rto` is mostly a SYN-phase counter** | On `cliff.db` it is > 0 on 135 client trials of which **133 lost a SYN**, and **zero on 160 of the 164 handshake-phase-loss trials**. It is *not* the timer-vs-fast-retransmit discriminator `sweep-cliff.yaml` pre-registered it as. Use `dup_ack_count` by netem drop direction, and the excess quantisation, instead. | `RESULTS-CLIFF.md` §3.6 |
+| **`tcpi_total_rto` is mostly a SYN-phase counter** | On `cliff.db` it is > 0 on 135 client trials of which **133 lost a SYN**, and **zero on 160 of the 164 handshake-phase-loss trials**. It is *not* the timer-vs-fast-retransmit discriminator `configs/sweeps/sweep-cliff.yaml` pre-registered it as. Use `dup_ack_count` by netem drop direction, and the excess quantisation, instead. | `RESULTS-CLIFF.md` §3.6 |
 | **"230 ms" is not the recovery's cost** | 229.78 ms is the median **total handshake** of a trial that retransmitted; the median **cost** of the recovery is **129.00 ms**, because 133 of 297 affected trials paid in `tcp_connect_ns`, which `handshake_ns` excludes. Quoting 230 ms as added latency overstates it by 1.8×. | `RESULTS-CLIFF.md` §3.8, §6.4 #3 |
 | **Two `z` conventions are in circulation** | `RESULTS-RUN-1.md` uses the **pooled** two-proportion statistic; the brief and `STRIPE-YOUNG-SCIENTIST.md` use the **unpooled** one implied by the printed CI. Headline test: 2.25 pooled / 2.40 unpooled — significant either way. `RESULTS-CLIFF.md` prints both. Say which you mean. | `RESULTS-CLIFF.md` header, §6.4 #2 |
 | **`results.db` holds two runs, one pre-fix and one post-fix** | `run_id 1` is pre-fix, `run_id 2` is post-fix and aborted. **Every query must filter by `run_id`.** An unfiltered aggregate mixes two different measurement regimes. | §3.1 |

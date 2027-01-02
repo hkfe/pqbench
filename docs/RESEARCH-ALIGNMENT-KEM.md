@@ -1,6 +1,6 @@
 # RESEARCH-ALIGNMENT-KEM.md — does the ML-KEM run agree with the literature, and where could it be biased?
 
-**What this is:** the literature check done before launching `sweep-kem.yaml` (X25519 vs pure ML-KEM-768,
+**What this is:** the literature check done before launching `configs/sweeps/sweep-kem.yaml` (X25519 vs pure ML-KEM-768,
 ECDSA held fixed, link MTU 1500→1280, 10,000 trials, Lima VM on an Apple M4). Written 2026-09-22 from three
 parallel literature/code surveys. Every external claim carries a URL and a tag: **M** = the source measured
 it, **A** = the source asserted it (spec, code, blog claim), **D** = derived here from cited code.
@@ -14,7 +14,7 @@ checked verbatim, paywalled papers were not read in full.
    in prose; no source found varies MTU/MSS under loss to locate the crossing. Claim it as **the first
    controlled measurement of a widely asserted effect**, not as a discovery.
 2. The mechanism wording must change: **"the ClientHello cannot fast-retransmit" is only true of its tail
-   segment on modern Linux** (§2). The pre-registration in `sweep-kem.yaml` H4 was corrected before the run.
+   segment on modern Linux** (§2). The pre-registration in `configs/sweeps/sweep-kem.yaml` H4 was corrected before the run.
 3. The VM's +3–12 ms delay bias does **not** threaten the primary comparison (retransmission *rate*, arms
    interleaved within every netem block); it does threaten absolute latency/RTO numbers (§3).
 4. The biggest external-validity limit: **real browsers' ClientHellos (~1.7 kB) already exceed one segment at
@@ -56,7 +56,7 @@ Expected recovery time from the original send (D):
 | Segment 2 of 2 lost | re-armed with 1 outstanding → ~RTO | ~220–240 ms | ~300–400 ms |
 | Both lost | probe with 2 outstanding (2·SRTT+2 ms), then RACK/RTO | ~42 ms + | ~202 ms + |
 
-Consequences, all written into `sweep-kem.yaml` H4 before the run:
+Consequences, all written into `configs/sweeps/sweep-kem.yaml` H4 before the run:
 * Splitting the ClientHello does **not** make each loss slower; it adds a second loss exposure (≈2p vs p). The
   primary prediction is about **rate**; the excess-time distribution at split MTUs should become **bimodal**.
 * The earlier measured 224 / 304 ms match the formula — the reference results are internally consistent.
