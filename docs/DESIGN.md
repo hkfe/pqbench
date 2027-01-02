@@ -2849,3 +2849,29 @@ depend on it, so I7 writes it from the storage contract).
       `server_acks_withheld` / `server_partial_acks_seen` / `server_first_partial_ack_us` (ack_hold2), and
       `srv_trailer_records` / `_bytes` / `_eor_writes` plus the capture's `srv_trailer_wire_*` (srv_trailer).
     * **Schema v12.** The arm CHECK admits `profile` (CHECK-only rebuild, like v8 and v9).
+
+50. **The bottleneck condition: a queue plus competing bulk traffic** (`docs/swarm/PREREG-PROFILE.md`).
+    * **Why.** The netem lab has no queue, so a larger initial burst (`iw_fit`, the `profile`) can never cause
+      congestion loss there. The safety question "does the bigger burst hurt?" needs a bottleneck with a buffer and
+      another flow to hurt.
+    * **Definition.** Sweep keys `bottleneck_mbit`, `bottleneck_queue_bdp` (default 1.5), `competing_flows` (0 or 1),
+      `competing_warmup_s` (4), `server_port`. The profile carries the first three and its `profile_id` changes only
+      when a bottleneck is set. On the SERVER's veth only, a `tbf` (rate, 6000 B bucket, `limit` = queue_bdp x rate x
+      RTT bytes, never below three frames) is attached as the child of the `1:` netem, i.e. AFTER the netem delay, so
+      the queue sits at the far end of the emulated path. It is checked by read-back (`NetemController.verify`), its
+      counters are read at block start and end, and `describe()` records it. No symmetric netem `rate` is used, and
+      `bandwidth_mbit` cannot be combined with it.
+    * **Competing flow.** `pqbench/competing.py`: a stdlib sender (server namespace) and receiver (client namespace),
+      default congestion control, one bulk TCP flow on port 5201. After each block's idle RTT check the flow is started
+      and warmed up (`competing_warmup_s`); then a ping under load must show the queue filling (loaded RTT median at
+      least 20 % of the full-queue drain time above the idle RTT, else `queue_fill_ok` is false). It runs through the
+      block's trials and is stopped (goodput, bottleneck counter deltas and the probe are merged into that block's
+      `profile_verifications.netem_json["competing"]`) before netem is removed. If it dies the sweep aborts.
+    * **Per-trial goodput.** Around each trial the orchestrator takes a receiver sample before and after; schema v13
+      `trials.competing_bytes` / `competing_ns` hold the byte and sample-time differences, so the competing flow's goodput
+      can be compared between the interleaved arms.
+    * **Fixed trial port.** `server_port` makes every trial's server listen on one port. The tc programs (`TcPrograms(port=)`)
+      and the capture filter key on it, so the competing flow is invisible to both (ack_hold2 and forced drops act on the
+      trial's connection only).
+    * **Emulation checks.** The per-block RTT check runs BEFORE the competing flow starts and must still pass (an idle
+      tbf adds well under a millisecond). The loaded-RTT probe is recorded, not gated.

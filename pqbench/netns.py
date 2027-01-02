@@ -49,6 +49,7 @@ MAX_INITCWND: Final[int] = 1000
 _INITCWND_RE = re.compile(r"\binitcwnd (\d+)")
 
 __all__ = [
+    "BOTTLENECK_BURST_BYTES",
     "CLIENT_MAC",
     "GSO_LINK_FIELDS",
     "REQUIRED_GSO_MAX_SEGS",
@@ -931,6 +932,11 @@ class NamespaceManager:
 # ----------------------------------------------------------------------------------------
 
 
+#: Token-bucket burst of the bottleneck (about four full frames): small, so the limiter really queues a burst
+#: instead of letting it through (a large bucket would make the bottleneck invisible to an initial window).
+BOTTLENECK_BURST_BYTES: Final[int] = 6000
+
+
 class NetemCommands:
     """Pure argv builders for ``tc``."""
 
@@ -984,10 +990,27 @@ class NetemCommands:
         return args
 
     @staticmethod
-    def replace(ns: str, dev: str, profile: NetworkProfile, loss_burst_packets: float = 0.0) -> list[str]:
-        """Create-or-replace the root netem qdisc of ``dev`` in ``ns``."""
-        return ["tc", "-n", ns, "qdisc", "replace", "dev", dev, "root", "netem",
-                *NetemCommands.netem_args(profile, loss_burst_packets)]
+    def replace(ns: str, dev: str, profile: NetworkProfile, loss_burst_packets: float = 0.0,
+                *, handle: bool = False) -> list[str]:
+        """Create-or-replace the root netem qdisc of ``dev`` in ``ns`` (``handle``: name it ``1:`` so a
+        child qdisc can be attached, the bottleneck of DESIGN.md §13.50)."""
+        return ["tc", "-n", ns, "qdisc", "replace", "dev", dev, "root", *(["handle", "1:"] if handle else []),
+                "netem", *NetemCommands.netem_args(profile, loss_burst_packets)]
+
+    @staticmethod
+    def bottleneck_add(ns: str, dev: str, profile: NetworkProfile) -> list[str]:
+        """The bottleneck: a token-bucket filter (rate, small burst) with a byte-limited FIFO, as the child of
+        the ``1:`` netem on the SERVER's egress (DESIGN.md §13.50).  The queue therefore sits AFTER the netem
+        delay, like a router buffer at the far end of a long path."""
+        assert profile.bottleneck_mbit is not None and profile.bottleneck_queue_bytes is not None
+        return ["tc", "-n", ns, "qdisc", "add", "dev", dev, "parent", "1:1", "handle", "10:", "tbf",
+                "rate", f"{profile.bottleneck_mbit:g}mbit", "burst", str(BOTTLENECK_BURST_BYTES),
+                "limit", str(profile.bottleneck_queue_bytes)]
+
+    @staticmethod
+    def show_all_json(ns: str, dev: str) -> list[str]:
+        """Show every qdisc of ``dev`` (root and children) with statistics, as JSON."""
+        return ["tc", "-n", ns, "-s", "-j", "qdisc", "show", "dev", dev]
 
     @staticmethod
     def delete(ns: str, dev: str) -> list[str]:
@@ -1093,8 +1116,13 @@ class NetemController:
     # -- lifecycle -----------------------------------------------------------------
     def __enter__(self) -> NetemController:
         try:
-            for ns, dev in self._ends():
-                self._run(NetemCommands.replace(ns, dev, self.profile, self.loss_burst_packets))
+            bneck = self.profile.bottleneck_mbit is not None
+            for i, (ns, dev) in enumerate(self._ends()):
+                self._run(NetemCommands.replace(ns, dev, self.profile, self.loss_burst_packets,
+                                                handle=bneck and i == 1))
+            if bneck:
+                (_, _), (sns, sdev) = self._ends()
+                self._run(NetemCommands.bottleneck_add(sns, sdev, self.profile))
             self._installed = True
             self.verify()
         except BaseException:
@@ -1204,8 +1232,52 @@ class NetemController:
                     problems.append(f"{dev}: netem rate {rate_bps} B/s != {expected} B/s ({p.bandwidth_mbit:g} mbit)")
             elif p.jitter_ms > 0 and rate_bps != _ONE_GBIT_BYTES_PER_S:
                 problems.append(f"{dev}: reorder guard rate {rate_bps} B/s != 1gbit")
+        problems += self._verify_bottleneck()
         if problems:
             raise NetemVerificationError("netem verification failed: " + "; ".join(problems))
+
+    def _children(self, ns: str, dev: str) -> list[dict[str, Any]]:
+        """Every non-root qdisc of ``dev`` (the bottleneck lives here), with statistics."""
+        result = self._run(NetemCommands.show_all_json(ns, dev))
+        try:
+            parsed = json.loads(result.stdout or "[]")
+        except json.JSONDecodeError as exc:
+            raise NetemVerificationError(f"tc qdisc show returned invalid JSON: {result.stdout[:200]!r}") from exc
+        return [e for e in parsed if isinstance(e, dict) and not e.get("root")]
+
+    def _verify_bottleneck(self) -> list[str]:
+        """The bottleneck's tbf is on the SERVER end only, with the declared rate and byte limit; no child elsewhere."""
+        p = self.profile
+        if p.bottleneck_mbit is None:
+            return []  # every profile before §13.50: exactly the checks it always had
+        problems: list[str] = []
+        (cns, cdev), (sns, sdev) = self._ends()
+        if self._children(cns, cdev):
+            problems.append(f"{cdev}: unexpected child qdisc on the client end")
+        kids = self._children(sns, sdev)
+        tbf = [k for k in kids if k.get("kind") == "tbf"]
+        if len(tbf) != 1:
+            return [f"{sdev}: expected exactly one tbf bottleneck, found {[k.get('kind') for k in kids]}"]
+        options = tbf[0].get("options") or {}
+        rate = int(options.get("rate", 0) or 0)
+        limit = int(options.get("limit", 0) or 0)
+        want_rate = round(p.bottleneck_mbit * _BYTES_PER_MBIT)
+        if rate != want_rate:
+            problems.append(f"{sdev}: tbf rate {rate} B/s != {want_rate} B/s ({p.bottleneck_mbit:g} mbit)")
+        if limit != p.bottleneck_queue_bytes:
+            problems.append(f"{sdev}: tbf limit {limit} B != {p.bottleneck_queue_bytes} B")
+        return problems
+
+    def bottleneck_stats(self) -> dict[str, int] | None:
+        """The bottleneck queue's counters (packets, bytes, drops, overlimits, backlog); ``None`` without one."""
+        if self.profile.bottleneck_mbit is None:
+            return None
+        _, (sns, sdev) = self._ends()
+        tbf = [k for k in self._children(sns, sdev) if k.get("kind") == "tbf"]
+        if not tbf:
+            return None
+        k = tbf[0]
+        return {name: int(k.get(name, 0) or 0) for name in ("packets", "bytes", "drops", "overlimits", "backlog")}
 
     def _verify_gemodel(self, dev: str, ge: Any) -> list[str]:
         """Read back ``loss-gemodel`` and check the implied mean loss and burst length (DESIGN §13.37)."""
@@ -1292,9 +1364,16 @@ class NetemController:
             "segmentation": segmentation,
             "argv": {
                 "client": NetemCommands.replace(cns, cdev, self.profile, self.loss_burst_packets),
-                "server": NetemCommands.replace(sns, sdev, self.profile, self.loss_burst_packets),
+                "server": NetemCommands.replace(sns, sdev, self.profile, self.loss_burst_packets,
+                                                handle=self.profile.bottleneck_mbit is not None),
             },
             "tc": tc_state,
+            **({"bottleneck": {
+                "mbit": self.profile.bottleneck_mbit, "queue_bdp": self.profile.bottleneck_queue_bdp,
+                "queue_bytes": self.profile.bottleneck_queue_bytes, "burst_bytes": BOTTLENECK_BURST_BYTES,
+                "argv": NetemCommands.bottleneck_add(sns, sdev, self.profile),
+                "qdisc": self._children(sns, sdev),
+            }} if self.profile.bottleneck_mbit is not None else {}),
         }
 
 

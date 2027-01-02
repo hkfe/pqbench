@@ -168,6 +168,9 @@ CREATE TABLE IF NOT EXISTS trials (
   -- + schema v11: the SERVER route's initcwnd (segments) read back before the trial by the iw_fit arms'
   -- orchestrator step (DESIGN.md §13.48); 10 = kernel default.  NULL when the sweep has no iw_fit arm.
   server_initcwnd INTEGER CHECK (server_initcwnd IS NULL OR server_initcwnd BETWEEN 1 AND 1000),
+  -- + schema v13: the COMPETING bulk flow of the bottleneck condition (DESIGN.md §13.50): bytes the competing
+  -- receiver took, and the wall-clock nanoseconds between its two samples, around THIS trial.  NULL without one.
+  competing_bytes INTEGER, competing_ns INTEGER,
   UNIQUE (run_id, profile_id, kex_group, cert_profile, chain_depth, recovery_arm, repetition_index)  -- recovery_arm since schema v3
 );
 CREATE INDEX IF NOT EXISTS idx_trials_condition ON trials (run_id, profile_id, kex_group, cert_profile, recovery_arm);

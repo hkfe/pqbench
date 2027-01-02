@@ -31,6 +31,7 @@ Design (DESIGN.md §9.4):
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import sqlite3
 import time
@@ -171,7 +172,7 @@ _FINAL_STATUSES: Final[frozenset[str]] = frozenset({"finished", "aborted"})
 """The statuses :meth:`ResultRepository.finish_run` may set; only :meth:`ResultRepository.reopen_run`
 returns a run to ``running`` (otherwise a row could carry ``finished_at`` while still ``running``)."""
 
-SCHEMA_VERSION: Final[int] = 12
+SCHEMA_VERSION: Final[int] = 13
 """Stamped into ``PRAGMA user_version`` by :meth:`ResultRepository.init_schema`.
 
 History: 1 = initial schema; 2 = ``profile_verifications.rtt_quantum_ms`` (the print resolution of
@@ -221,6 +222,8 @@ what the capture saw of it.  The v9 -> v10 step adds the columns and REBUILDS th
 arm) records the server route's initcwnd as read back before the trial.  v10 -> v11 adds the column and REBUILDS the CHECK.
 12 = the combined server profile (DESIGN §13.49): the CHECK also admits ``profile`` (``iw_fit`` + ``ack_hold2`` +
 ``srv_trailer``).  CHECK-only, like v8 and v9.
+13 = the bottleneck condition (DESIGN §13.50): ``trials.competing_bytes`` / ``competing_ns`` record the competing bulk
+flow's goodput window around each trial.  Additive columns only.
 
 The column comparison in :meth:`ResultRepository.check_schema` is the primary compatibility
 guard: databases created before this stamp existed carry ``user_version`` 0, which is
@@ -269,6 +272,10 @@ V10_TRIAL_COLUMNS: Final[tuple[str, ...]] = (
 
 V11_TRIAL_COLUMNS: Final[tuple[str, ...]] = ("server_initcwnd",)
 """The ``trials`` column schema v11 (the server initcwnd) added.  A v10 database lacks exactly this."""
+
+
+V13_TRIAL_COLUMNS: Final[tuple[str, ...]] = ("competing_bytes", "competing_ns")
+"""The ``trials`` columns schema v13 (the bottleneck condition's competing flow) added.  A v12 database lacks exactly these."""
 
 
 METRIC_COLUMNS: Final[frozenset[str]] = frozenset({
@@ -323,6 +330,8 @@ METRIC_COLUMNS: Final[frozenset[str]] = frozenset({
     "srv_trailer_wire_records", "srv_trailer_wire_frames",
     # server route initcwnd read back before the trial (schema v11)
     "server_initcwnd",
+    # competing bulk flow of the bottleneck condition (schema v13)
+    "competing_bytes", "competing_ns",
     # bookkeeping
     "server_port", "client_port", "wall_clock_ns", "client_exit_code", "server_exit_code",
 })
@@ -415,6 +424,8 @@ _RECOVERY_ARM_CHECK_V11: Final[str] = _RECOVERY_ARM_CHECK_V10[:-2] + ",'iw_fit',
 
 _RECOVERY_ARM_CHECK_V12: Final[str] = _RECOVERY_ARM_CHECK_V11[:-2] + ",'profile'))"
 
+_V13_TRIAL_DECLS: Final[tuple[tuple[str, str], ...]] = tuple((name, "INTEGER") for name in V13_TRIAL_COLUMNS)
+
 _V11_TRIAL_DECLS: Final[tuple[tuple[str, str], ...]] = (
     ("server_initcwnd", "INTEGER CHECK (server_initcwnd IS NULL OR server_initcwnd BETWEEN 1 AND 1000)"),
 )
@@ -474,6 +485,11 @@ MIGRATIONS: Final[Mapping[int, Migration]] = MappingProxyType({
         added_columns=MappingProxyType({}),
         statements=(),
         check_rewrite=(_RECOVERY_ARM_CHECK_V11, _RECOVERY_ARM_CHECK_V12),
+    ),
+    12: Migration(
+        from_version=12,
+        added_columns=MappingProxyType({"trials": frozenset(V13_TRIAL_COLUMNS)}),
+        statements=tuple(f"ALTER TABLE trials ADD COLUMN {name} {decl}" for name, decl in _V13_TRIAL_DECLS),
     ),
 })
 """Registered schema migrations keyed by the version they upgrade FROM.  Only additive, nullable
@@ -1349,6 +1365,19 @@ class ResultRepository:
         return 0 if row is None else int(row["n"])
 
     # ---- profile verifications -----------------------------------------------------------------
+
+    def merge_verification_json(self, verification_id: int, key: str, value: Mapping[str, Any]) -> None:
+        """Add ``key: value`` to the ``netem_json`` of one verification row (the bottleneck block's competing-flow
+        result is only known when the block ends, after the row was written).  Nothing else in the row changes."""
+        with self._transaction("merge_verification_json") as conn:
+            row = conn.execute("SELECT netem_json FROM profile_verifications WHERE verification_id = ?",
+                               (verification_id,)).fetchone()
+            if row is None:
+                raise StorageError(f"merge_verification_json: verification {verification_id} does not exist")
+            doc = json.loads(row[0])
+            doc[key] = dict(value)
+            conn.execute("UPDATE profile_verifications SET netem_json = ? WHERE verification_id = ?",
+                         (json.dumps(doc, sort_keys=True, default=str), verification_id))
 
     def insert_profile_verification(self, v: ProfileVerification) -> int:
         """Insert one RTT/loss verification row and commit; returns ``verification_id``."""

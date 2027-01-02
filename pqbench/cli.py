@@ -2212,12 +2212,20 @@ def build_executor(
             tail_guard_variant=config.tail_guard_variant,
             # the block's CURRENT MTU (set_mtu ran before this factory): the pcap guards need it
             mtu=int(getattr(ns, "mtu", config.mtu)),
+            server_bind_port=int(config.server_port),
         )
 
     def tc_factory(ns: NamespaceManager) -> Any:
         # attached only when the config needs it (SweepExecutor decides; DESIGN §13.40)
         tcbpf_mod = _import("pqbench.tcbpf")
-        return tcbpf_mod.TcPrograms(runner, ns, RepoPaths(inv.repo_root).bpf_object)
+        return tcbpf_mod.TcPrograms(runner, ns, RepoPaths(inv.repo_root).bpf_object, port=int(config.server_port))
+
+    def competing_factory(ns: NamespaceManager, profile: NetworkProfile) -> Any:
+        # only called for a profile with a competing flow (DESIGN §13.50)
+        competing_mod = _import("pqbench.competing")
+        return competing_mod.CompetingFlow(runner, client_ns=ns.client_ns, server_ns=ns.server_ns,
+                                           server_ip=ns.server_ip, warmup_s=float(config.competing_warmup_s),
+                                           flows=int(profile.competing_flows))
 
     return sweep_mod.SweepExecutor(
         repository,
@@ -2231,6 +2239,7 @@ def build_executor(
         progress=_out,
         on_trial_stored=ownership.adopt,
         tc_factory=tc_factory,
+        competing_factory=competing_factory,
     )
 
 
