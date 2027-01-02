@@ -1438,6 +1438,14 @@ def build_trial(
         # byte first left the client, from the SYN-ACK, read off the capture.
         "hello_head_ns": capture.hello_head_ns if capture else None,
         "hello_tail_ns": capture.hello_tail_ns if capture else None,
+        # The server-flight trailer's evidence (schema v10, DESIGN.md §13.47): what the SERVER wrote
+        # (NULL off srv_trailer) and, from the capture on every arm, how many 23-byte application-data
+        # records left and how many rode alone in a frame (0 / 0 on base).
+        "srv_trailer_records": server.srv_trailer_records if server else None,
+        "srv_trailer_bytes": server.srv_trailer_bytes if server else None,
+        "srv_trailer_eor_writes": server.srv_trailer_eor_writes if server else None,
+        "srv_trailer_wire_records": capture.srv_trailer_wire_records if capture else None,
+        "srv_trailer_wire_frames": capture.srv_trailer_wire_frames if capture else None,
         # tcpi_rto: the EFFECTIVE timeout at the end of the handshake -- the proof the arm changed
         # TCP's behaviour, not merely a socket option (~204000 us base vs ~12000 us rto_low).
         "client_tcpi_rto_us": (client.tcp_info or {}).get("rto_us") if client else None,

@@ -130,6 +130,11 @@ class RecoveryArm(enum.StrEnum):
     #: client re-sent by RTO (the double-loss regression, docs/swarm/ACKHOLD-REGRESSION.md)
     ACK_HOLD2 = "ack_hold2"
     TAIL_GUARD_ACK_HOLD2 = "tail_guard_ack_hold2"
+    #: the server-flight trailer (DESIGN.md §13.47, SIDE-PROPOSAL Tier 1 #2): right after its first
+    #: flight the SERVER writes one 1-byte 0.5-RTT application-data record (23 B of TLS) in its OWN
+    #: segment (MSG_EOR on the flight), so a lost flight tail is a SACK hole RACK repairs in ~1 RTT.
+    #: The client runs the control's code path.  It has no tail-guard partner.
+    SRV_TRAILER = "srv_trailer"
 
     @property
     def sends_tail_guard(self) -> bool:
@@ -187,6 +192,11 @@ class RecoveryArm(enum.StrEnum):
         return self.without_tail_guard is RecoveryArm.ACK_HOLD2
 
     @property
+    def sends_srv_trailer(self) -> bool:
+        """Whether the server sends the one-record trailer after its flight (mirrors ``RecoveryArm::sends_srv_trailer``)."""
+        return self is RecoveryArm.SRV_TRAILER
+
+    @property
     def delays_server_acks(self) -> bool:
         """Whether the server runs in delayed-ACK mode (mirrors ``RecoveryArm::delays_server_acks``)."""
         return self.without_tail_guard is RecoveryArm.DELACK_SRV
@@ -235,6 +245,7 @@ RECOVERY_ARM_DESCRIPTIONS: Final[Mapping[RecoveryArm, str]] = MappingProxyType(
         RecoveryArm.TAIL_GUARD_ACK_HOLD_TLP_FLOOR_CS: "tail guard + ack_hold + tlp_floor_cs",
         RecoveryArm.ACK_HOLD2: "ack_hold, withheld only for a fresh ClientHello head (never after an RTO)",
         RecoveryArm.TAIL_GUARD_ACK_HOLD2: "tail guard + ack_hold2",
+        RecoveryArm.SRV_TRAILER: "server sends a 1-byte 0.5-RTT record in its own segment after its first flight",
     }
 )
 

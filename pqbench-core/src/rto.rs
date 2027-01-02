@@ -186,12 +186,21 @@ pub enum RecoveryArm {
     #[value(name = "tail_guard_ack_hold2")]
     #[serde(rename = "tail_guard_ack_hold2")]
     TailGuardAckHold2,
+    /// Server-flight trailer (DESIGN.md §13.47; SIDE-PROPOSAL Tier 1 #2): right after its first
+    /// flight the SERVER writes one ack-eliciting 0.5-RTT application-data record (1 byte of
+    /// plaintext, 23 B on the wire) in its OWN segment -- the flight's writes carry `MSG_EOR`, so
+    /// the kernel cannot append the trailer to the flight's last skb. A lost flight tail then
+    /// shows up at the client as a SACK hole that RACK repairs in about one RTT, instead of the
+    /// server's tail-loss probe / RTO. The client runs the `base` code path.
+    #[value(name = "srv_trailer")]
+    #[serde(rename = "srv_trailer")]
+    SrvTrailer,
 }
 
 impl RecoveryArm {
     /// Every arm, in declaration order (the CLI / database spelling is [`RecoveryArm::as_str`]).
     #[cfg_attr(not(test), allow(dead_code))]
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Base,
         Self::RtoLow,
         Self::TlpFloorC,
@@ -208,6 +217,7 @@ impl RecoveryArm {
         Self::TailGuardAckHoldTlpFloorCS,
         Self::AckHold2,
         Self::TailGuardAckHold2,
+        Self::SrvTrailer,
     ];
 
     /// The arm name as it appears in JSON, the CLI and the database: `base` | `rto_low` |
@@ -231,6 +241,7 @@ impl RecoveryArm {
             Self::TailGuardAckHoldTlpFloorCS => "tail_guard_ack_hold_tlp_floor_cs",
             Self::AckHold2 => "ack_hold2",
             Self::TailGuardAckHold2 => "tail_guard_ack_hold2",
+            Self::SrvTrailer => "srv_trailer",
         }
     }
 
@@ -291,6 +302,12 @@ impl RecoveryArm {
         )
     }
 
+    /// Whether the SERVER sends the one-record trailer in its own segment right after its first
+    /// flight (`srv_trailer`, DESIGN.md §13.47). Disjoint from every other predicate.
+    pub fn sends_srv_trailer(self) -> bool {
+        matches!(self, Self::SrvTrailer)
+    }
+
     /// Whether the client sends the tail guard ([`crate::tail_guard`]) after its ClientHello.
     /// Orthogonal to every other predicate: each `tail_guard_X` arm is `X` plus the guard.
     pub fn sends_tail_guard(self) -> bool {
@@ -342,6 +359,22 @@ pub struct RecoveryInfo {
     /// `delack_srv` only (server side; `None` everywhere else): the delayed-ACK audit trail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delack: Option<crate::delack::DelackInfo>,
+    /// `srv_trailer` only (server side; `None` everywhere else): what the trailer wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub srv_trailer: Option<SrvTrailerInfo>,
+}
+
+/// The `srv_trailer` arm's audit trail (server side), the arm's kill-switch evidence.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SrvTrailerInfo {
+    /// Trailer records written (1 on a handshake that got past its first flight, else 0).
+    pub records_sent: u32,
+    /// TLS bytes of the trailer record(s) handed to the socket (23 for one 1-byte record).
+    pub bytes_sent: u64,
+    /// Flight + trailer writes that asked for `MSG_EOR`.
+    pub eor_requested_writes: u64,
+    /// ... of which the kernel accepted `MSG_EOR` on (equal to the above on Linux).
+    pub eor_writes: u64,
 }
 
 impl RecoveryInfo {
@@ -1146,6 +1179,19 @@ mod tests {
             (false, false, false, false, true, false)
         );
         assert_eq!(RecoveryArm::AckHold2.as_str(), "ack_hold2");
+        // srv_trailer touches none of the other components, and only it sends the trailer.
+        assert_eq!(
+            parts(RecoveryArm::SrvTrailer),
+            (false, false, false, false, false, false)
+        );
+        assert_eq!(RecoveryArm::SrvTrailer.as_str(), "srv_trailer");
+        for arm in RecoveryArm::ALL {
+            assert_eq!(
+                arm.sends_srv_trailer(),
+                arm == RecoveryArm::SrvTrailer,
+                "{arm:?}"
+            );
+        }
         for arm in RecoveryArm::ALL {
             let inner = arm.without_tail_guard();
             assert!(!inner.sends_tail_guard(), "{arm:?}");
@@ -1169,8 +1215,11 @@ mod tests {
                 assert_eq!(inner, arm);
             }
         }
-        // every non-guard arm has exactly one guard partner
-        for arm in RecoveryArm::ALL.iter().filter(|a| !a.sends_tail_guard()) {
+        // every non-guard arm has exactly one guard partner (srv_trailer, DESIGN.md §13.47, has none)
+        for arm in RecoveryArm::ALL
+            .iter()
+            .filter(|a| !a.sends_tail_guard() && !a.sends_srv_trailer())
+        {
             assert_eq!(
                 RecoveryArm::ALL
                     .iter()
@@ -1180,6 +1229,11 @@ mod tests {
                 "{arm:?}"
             );
         }
+        assert!(
+            !RecoveryArm::ALL
+                .iter()
+                .any(|g| g.sends_tail_guard() && g.without_tail_guard() == RecoveryArm::SrvTrailer)
+        );
         for arm in RecoveryArm::ALL {
             let json = serde_json::to_string(&arm).unwrap();
             assert_eq!(json, format!("\"{}\"", arm.as_str()));

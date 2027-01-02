@@ -1444,3 +1444,52 @@ fn tail_guard_arms_handshake_over_loopback() {
         }
     }
 }
+
+/// DESIGN.md §13.47: the `srv_trailer` arm. The server writes exactly one 1-byte 0.5-RTT record
+/// (23 B of TLS) after its first flight, with MSG_EOR on the flight and trailer writes; the client
+/// (on `base`) completes as usual. On `base` the server reports no trailer block at all.
+#[test]
+fn srv_trailer_arm_sends_one_trailer_record() {
+    let dir = scratch("srvtrailer");
+    let manifest = gen_certs(&dir);
+    let cert_dir = dir.join(
+        manifest["profiles"]["rsa2048"]["depths"]["2"]["dir"]
+            .as_str()
+            .unwrap(),
+    );
+    for arm in ["base", "srv_trailer"] {
+        let server = spawn_server_with("hybrid", &cert_dir, 10_000, &["--recovery-arm", arm]);
+        let connect = format!("127.0.0.1:{}", server.port);
+        let ca = cert_dir.join("ca.pem");
+        let (rc, client, stderr) = run_json(&[
+            "client",
+            "--connect",
+            &connect,
+            "--kex",
+            "hybrid",
+            "--ca",
+            ca.to_str().unwrap(),
+            "--sni",
+            SNI,
+            "--timeout-ms",
+            "10000",
+        ]);
+        assert_eq!(rc, 0, "{arm}: {client} {stderr}");
+        let (src, server_json) = finish_server(server);
+        assert_eq!(src, 0, "{arm}: {server_json}");
+        assert_eq!(server_json["recovery"]["arm"], arm);
+        assert!(client["recovery"].get("srv_trailer").is_none());
+        let trailer = &server_json["recovery"]["srv_trailer"];
+        if arm == "base" {
+            assert!(trailer.is_null(), "{server_json}");
+        } else {
+            assert_eq!(u(&trailer["records_sent"]), 1, "{server_json}");
+            assert_eq!(u(&trailer["bytes_sent"]), 23, "{server_json}");
+            let requested = u(&trailer["eor_requested_writes"]);
+            assert!(requested >= 2, "{server_json}");
+            if cfg!(target_os = "linux") {
+                assert_eq!(u(&trailer["eor_writes"]), requested, "{server_json}");
+            }
+        }
+    }
+}

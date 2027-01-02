@@ -2794,3 +2794,27 @@ depend on it, so I7 writes it from the storage contract).
     * **Plumbing.** `DT_CH_ALL_PROBE = 4`; state in three new `cflow` flag bits (8 head, 16/32 tail once/twice),
       so no map layout changes. `trials.drop_target` has no CHECK, so no schema change. The other targets
       are unchanged byte for byte.
+
+47. **The server-flight trailer arm `srv_trailer`** (`docs/swarm/prelim/PRELIM-SRV-TRAILER.md`, SIDE-PROPOSAL
+    Tier 1 #2; replaces the env-gated `PQBENCH_SRV_TRAILER=1` prototype).
+    * **Why.** A lost last segment of the server's first flight has no later segment behind it, so the
+      client cannot SACK it and the server waits for its TLP / RTO (measured 246 / 406 ms at RTT 20 / 100).
+      The prototype cut that to 29 / 129 ms, but its control and trailer runs were separate, non-interleaved
+      sweeps told apart only by `runs.notes`. A real arm runs interleaved with `base` and is recorded per trial.
+    * **Definition.** On `srv_trailer` the server sets rustls `send_half_rtt_data = true` and, right after
+      the first write round of the handshake (ServerHello..Finished), writes one 1-byte 0.5-RTT
+      application-data record (23 B on the wire) in a separate `write()`, once per connection. The
+      flight's writes and the trailer's carry `MSG_EOR` (`ByteCounters::set_eor`, as the tail guard), so
+      `tcp_skb_can_collapse_to` refuses to append the trailer to the flight's last skb even if that skb is
+      still unsent; EOR is switched off right after the trailer. `TCP_NODELAY` is already set. The client
+      runs `base` code and reads the byte as ordinary 0.5-RTT data. No tail-guard partner exists.
+    * **Evidence (schema v10, APPENDED columns + CHECK rebuild).** From the server's
+      `recovery.srv_trailer` block (a new optional key; the TrialResult schema stays 4, like the `delack`
+      block): `srv_trailer_records` (1), `srv_trailer_bytes` (23), `srv_trailer_eor_writes` (NULL on every
+      other arm: the kill switch). From the capture on every arm (`capture.srv_trailer_wire`):
+      `srv_trailer_wire_records` = complete s2c application-data records of exactly 23 B (an encrypted
+      close_notify is 24 B, handshake records are larger, so only the trailer matches) and
+      `srv_trailer_wire_frames` = those whose frame range equals the record range (its own segment). The tap
+      is on the client veth, so both are exact at 0 % loss and in `srv_tail` cells only.
+    * **Notes.** `server_flight_bytes` / `server_server_flight_bytes` include the 23 trailer bytes on this arm.
+      `srv_tail` still steals the first PSH data segment, which is the flight's last (the trailer is a later write).

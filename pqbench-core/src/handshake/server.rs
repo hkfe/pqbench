@@ -73,11 +73,11 @@ impl Handshaker for ServerHandshaker {
 
         // 2. Configuration and bind (errors here → Err → exit 2, no READY line).
         let (cfg, chain) = build_server_config(self.config.kex, &self.cert_dir)?;
-        // PRELIMINARY prototype (docs/swarm/prelim/PRELIM-SRV-TRAILER.md), not an arm: with
-        // PQBENCH_SRV_TRAILER=1 in the environment the server sends one ack-eliciting 0.5-RTT
+        // The `srv_trailer` arm (DESIGN.md §13.47): the server sends one ack-eliciting 0.5-RTT
         // application-data record (1 byte of plaintext) in its OWN segment right after its first
-        // flight, so a lost flight tail shows up at the client as a SACK hole. Unset = unchanged.
-        let trailer = srv_trailer_enabled();
+        // flight, so a lost flight tail shows up at the client as a SACK hole. Every other arm
+        // runs the unchanged configuration and `drive_handshake`.
+        let trailer = self.config.recovery_arm.sends_srv_trailer();
         let cfg = if trailer {
             let mut c = (*cfg).clone();
             c.send_half_rtt_data = true;
@@ -210,8 +210,21 @@ impl Handshaker for ServerHandshaker {
         };
 
         // 4. Handshake.
+        let mut trailer_info = None;
         let hs = if trailer {
-            drive_handshake_with_trailer(&mut conn, &mut *io, deadline, timeout)
+            // The flight's writes carry MSG_EOR, so the trailer can never be appended to the
+            // flight's last skb (`tcp_skb_can_collapse_to`); switched off again after the trailer.
+            counters.set_eor(true);
+            let mut info = rto::SrvTrailerInfo::default();
+            let r = drive_handshake_with_trailer(
+                &mut conn, &mut *io, deadline, timeout, &counters, &mut info,
+            );
+            counters.set_eor(false);
+            let (requested, accepted) = counters.eor_counts();
+            info.eor_requested_writes = requested;
+            info.eor_writes = accepted;
+            trailer_info = Some(info);
+            r
         } else {
             drive_handshake(&mut conn, &mut *io, deadline, timeout)
         };
@@ -232,6 +245,7 @@ impl Handshaker for ServerHandshaker {
         }
         // Restore the kernel default before the close: the arm is handshake-scoped by design.
         rto::restore(fd, &mut result.recovery);
+        result.recovery.srv_trailer = trailer_info;
         if let Err(e) = hs {
             result.bytes_client_to_server = Some(snap.bytes_read);
             result.bytes_server_to_client = Some(snap.bytes_written);
@@ -295,20 +309,18 @@ impl Handshaker for ServerHandshaker {
     }
 }
 
-/// `PQBENCH_SRV_TRAILER=1` (PRELIMINARY prototype only; see `ServerHandshaker::run`).
-fn srv_trailer_enabled() -> bool {
-    std::env::var_os("PQBENCH_SRV_TRAILER").is_some_and(|v| v == "1")
-}
-
-/// `drive_handshake` for the server-flight trailer prototype: identical I/O, except that right after
-/// the first write round (the server's whole first flight, ServerHello..Finished) it queues one byte
-/// of half-RTT application data and writes that record in a separate `write()` (TCP_NODELAY is set,
-/// so it leaves as its own segment behind the flight), exactly once per connection.
+/// `drive_handshake` for the `srv_trailer` arm: identical I/O, except that right after the first
+/// write round (the server's whole first flight, ServerHello..Finished) it queues one byte of
+/// half-RTT application data and writes that record in a separate `write()` (TCP_NODELAY is set
+/// and the flight's write carried MSG_EOR, so it leaves as its own segment behind the flight),
+/// exactly once per connection. `MSG_EOR` is switched off right after the trailer.
 fn drive_handshake_with_trailer(
     conn: &mut rustls::ServerConnection,
     io: &mut dyn crate::transport::ReadWrite,
     deadline: Instant,
     budget: std::time::Duration,
+    counters: &crate::counting::ByteCounters,
+    info: &mut rto::SrvTrailerInfo,
 ) -> Result<(), PqbenchError> {
     use std::io::Write;
     let map = |e: std::io::Error| PqbenchError::from_io(e, budget);
@@ -332,7 +344,9 @@ fn drive_handshake_with_trailer(
                 n += conn.write_tls(io).map_err(map)?;
             }
             io.flush().map_err(map)?;
-            eprintln!("srv_trailer: {n} bytes after the first flight");
+            counters.set_eor(false);
+            info.records_sent += 1;
+            info.bytes_sent += n as u64;
         }
         if !conn.is_handshaking() {
             break;

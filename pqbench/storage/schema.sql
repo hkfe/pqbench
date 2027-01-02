@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS trials (
   kex_group TEXT NOT NULL,                    -- CONFIG name: classical|hybrid|pq_only (spec column; see decisions)
   kex_group_name TEXT, kex_codepoint INTEGER, -- + negotiated IANA name / codepoint
   cert_profile TEXT NOT NULL, chain_depth INTEGER NOT NULL,
-  recovery_arm TEXT NOT NULL DEFAULT 'base' CHECK (recovery_arm IN ('base','rto_low','tlp_floor_c','tlp_floor_cs','ack_hold','delack_srv','ack_hold_tlp_floor_cs','tail_guard','tail_guard_rto_low','tail_guard_tlp_floor_c','tail_guard_tlp_floor_cs','tail_guard_ack_hold','tail_guard_delack_srv','tail_guard_ack_hold_tlp_floor_cs','ack_hold2','tail_guard_ack_hold2')),  -- + schema v3: comparative recovery arm; v5: the tlp_floor arms; v6: ack_hold, delack_srv; v7: tail_guard and the combined tail_guard_<arm> arms; v8: ack_hold_tlp_floor_cs (+ guard); v9: ack_hold2 (+ guard)
+  recovery_arm TEXT NOT NULL DEFAULT 'base' CHECK (recovery_arm IN ('base','rto_low','tlp_floor_c','tlp_floor_cs','ack_hold','delack_srv','ack_hold_tlp_floor_cs','tail_guard','tail_guard_rto_low','tail_guard_tlp_floor_c','tail_guard_tlp_floor_cs','tail_guard_ack_hold','tail_guard_delack_srv','tail_guard_ack_hold_tlp_floor_cs','ack_hold2','tail_guard_ack_hold2','srv_trailer')),  -- + schema v3: comparative recovery arm; v5: the tlp_floor arms; v6: ack_hold, delack_srv; v7: tail_guard and the combined tail_guard_<arm> arms; v8: ack_hold_tlp_floor_cs (+ guard); v9: ack_hold2 (+ guard); v10: srv_trailer
   repetition_index INTEGER NOT NULL, is_warmup INTEGER NOT NULL CHECK (is_warmup IN (0,1)),
   tcp_connect_ns INTEGER, handshake_ns INTEGER, total_ns INTEGER,          -- client-side
   server_handshake_ns INTEGER, server_total_ns INTEGER,                     -- +
@@ -156,6 +156,15 @@ CREATE TABLE IF NOT EXISTS trials (
   pre_reply_ccs_records INTEGER, pre_reply_ccs_frames INTEGER,
   hello_head_ns INTEGER, hello_tail_ns INTEGER,
   -- (APPENDED after the v6 columns, like them, so a migrated v6 file and a fresh v7 file agree.)
+  -- + schema v10: the server-flight trailer's audit trail (DESIGN.md §13.47), APPENDED after v7.
+  -- srv_trailer_records / srv_trailer_bytes / srv_trailer_eor_writes: what the SERVER reported writing
+  -- on the srv_trailer arm (1 / 23 / flight+trailer writes the kernel accepted MSG_EOR on; NULL on every
+  -- other arm -- the kill switch).  srv_trailer_wire_records / srv_trailer_wire_frames come from the
+  -- CAPTURE, on every arm: complete s2c application-data records of exactly 23 wire bytes (only the
+  -- trailer has that size), and how many of them rode ALONE in a frame (its own TCP segment).  0 / 0 on
+  -- base; NULL when not captured.
+  srv_trailer_records INTEGER, srv_trailer_bytes INTEGER, srv_trailer_eor_writes INTEGER,
+  srv_trailer_wire_records INTEGER, srv_trailer_wire_frames INTEGER,
   UNIQUE (run_id, profile_id, kex_group, cert_profile, chain_depth, recovery_arm, repetition_index)  -- recovery_arm since schema v3
 );
 CREATE INDEX IF NOT EXISTS idx_trials_condition ON trials (run_id, profile_id, kex_group, cert_profile, recovery_arm);
