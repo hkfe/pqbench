@@ -95,6 +95,9 @@ LOSS_PROBE_UNAVAILABLE: Final[str] = "loss probe unavailable"
 #: Minimum number of captured trials in the run before the capture failure
 #: fraction is judged (1/1 = 100 % would otherwise abort immediately).
 MIN_TRIALS_FOR_CAPTURE_FRACTION = 20
+#: A ping under the competing flow must see at least this fraction of the bottleneck queue's full drain time as extra
+#: RTT for the block to count as "queue visibly filled" (a Cubic flow keeps the queue between about half and full).
+QUEUE_FILL_MIN_FRACTION = 0.2
 
 _YAML_KEYS: frozenset[str] = frozenset(
     {
@@ -103,6 +106,7 @@ _YAML_KEYS: frozenset[str] = frozenset(
         "loss_probe", "notes", "recovery_arms", "rto_min_us", "client_hello_extra_bytes",
         "client_fallback_x25519", "loss_burst_packets", "client_sysctls", "server_sysctls", "drop_targets",
         "tail_guard_variant", "waves", "pcap_retain", "iw_fit_flight_bytes",
+        "bottleneck_mbit", "bottleneck_queue_bdp", "competing_flows", "competing_warmup_s", "server_port",
     }
 )
 
@@ -240,6 +244,15 @@ class SweepConfig:
     #: measured first-flight sizes for the ``iw_fit`` arms (DESIGN.md §13.48): ``{"kex|cert|depth": bytes}``.
     #: A cell without an entry falls back to the duration model's rough ``DEFAULT_CELL_PROFILES`` guess.
     iw_fit_flight_bytes: tuple[tuple[str, int], ...] = ()
+    #: the bottleneck condition (DESIGN.md §13.50): a rate limit with a byte-limited queue on the server-to-client
+    #: path, ``competing_flows`` bulk TCP flows through it (started before each block's trials, kept running through
+    #: them, stopped at the block's end), and a FIXED trial server port (the tc programs and the capture key on it so
+    #: the competing flow is invisible to them).  All default to "off", and then the canonical JSON is unchanged.
+    bottleneck_mbit: float | None = None
+    bottleneck_queue_bdp: float = 1.5
+    competing_flows: int = 0
+    competing_warmup_s: float = 4.0
+    server_port: int = 0
     repetitions: int = 100
     warmup: int = 10
     #: time-balanced waves (DESIGN.md §13.44): the plan runs ``waves`` passes over every profile, each
@@ -285,6 +298,26 @@ class SweepConfig:
             set_(self, "bandwidth_mbit", float(self.bandwidth_mbit))
             if self.bandwidth_mbit <= 0:
                 raise ValueError("bandwidth_mbit must be > 0")
+        if self.bottleneck_mbit is not None:
+            if isinstance(self.bottleneck_mbit, bool) or not isinstance(self.bottleneck_mbit, (int, float)) or self.bottleneck_mbit <= 0:
+                raise ValueError("bottleneck_mbit must be a number > 0 or null")
+            set_(self, "bottleneck_mbit", float(self.bottleneck_mbit))
+            if self.bandwidth_mbit is not None:
+                raise ValueError("bottleneck_mbit and bandwidth_mbit are mutually exclusive")
+        if isinstance(self.competing_flows, bool) or not isinstance(self.competing_flows, int) or self.competing_flows not in (0, 1):
+            raise ValueError("competing_flows must be 0 or 1")
+        if self.competing_flows and self.bottleneck_mbit is None:
+            raise ValueError("competing_flows needs a bottleneck_mbit")
+        if not isinstance(self.bottleneck_queue_bdp, (int, float)) or isinstance(self.bottleneck_queue_bdp, bool) or self.bottleneck_queue_bdp <= 0:
+            raise ValueError("bottleneck_queue_bdp must be a number > 0")
+        set_(self, "bottleneck_queue_bdp", float(self.bottleneck_queue_bdp))
+        if not isinstance(self.competing_warmup_s, (int, float)) or isinstance(self.competing_warmup_s, bool) or self.competing_warmup_s < 0:
+            raise ValueError("competing_warmup_s must be a number >= 0")
+        set_(self, "competing_warmup_s", float(self.competing_warmup_s))
+        if isinstance(self.server_port, bool) or not isinstance(self.server_port, int) or not 0 <= self.server_port <= 65535:
+            raise ValueError("server_port must be an integer in 0..65535 (0 = the server picks one per trial)")
+        if self.competing_flows and self.server_port == 0:
+            raise ValueError("a competing flow needs a fixed server_port (the tc programs key on it)")
         if isinstance(self.repetitions, bool) or not isinstance(self.repetitions, int) or self.repetitions < 1:
             raise ValueError("repetitions must be an integer >= 1")
         if isinstance(self.warmup, bool) or not isinstance(self.warmup, int) or self.warmup < 0:
@@ -420,7 +453,8 @@ class SweepConfig:
             if drop is not DropTarget.NONE and loss != 0:
                 continue
             try:
-                out.append(NetworkProfile(latency, jitter, loss, mtu, self.bandwidth_mbit, drop))
+                out.append(NetworkProfile(latency, jitter, loss, mtu, self.bandwidth_mbit, drop,
+                                          self.bottleneck_mbit, self.bottleneck_queue_bdp, self.competing_flows))
             except ValueError as exc:
                 _LOG.warning(
                     "skipping profile latency=%g jitter=%g loss=%g mtu=%d: %s", latency, jitter, loss, mtu, exc
@@ -467,6 +501,11 @@ class SweepConfig:
             **({"iw_fit_flight_bytes": dict(self.iw_fit_flight_bytes)} if self.iw_fit_flight_bytes else {}),
             **({"drop_targets": [d.value for d in self.drop_targets]}
                if self.drop_targets != (DropTarget.NONE,) else {}),
+            # Only when set: configs without a bottleneck keep a byte-identical canonical JSON.
+            **({"bottleneck_mbit": self.bottleneck_mbit, "bottleneck_queue_bdp": self.bottleneck_queue_bdp,
+                "competing_flows": self.competing_flows, "competing_warmup_s": self.competing_warmup_s}
+               if self.bottleneck_mbit is not None else {}),
+            **({"server_port": self.server_port} if self.server_port else {}),
             # Only when > 1: single-wave configs keep a byte-identical canonical JSON.
             **({"waves": self.waves} if self.waves != 1 else {}),
         }
@@ -842,6 +881,7 @@ class SweepExecutor:
         capture_failure_abort_fraction: float = 0.05,
         on_trial_stored: Callable[[Path], None] | None = None,
         tc_factory: Callable[[NamespaceManager], TcPrograms] | None = None,
+        competing_factory: Callable[[NamespaceManager, NetworkProfile], Any] | None = None,
     ) -> None:
         self._repository = repository
         self._trial_runner_factory = trial_runner_factory
@@ -856,6 +896,8 @@ class SweepExecutor:
         self._capture_abort_fraction = float(capture_failure_abort_fraction)
         self._on_trial_stored = on_trial_stored
         self._tc_factory = tc_factory
+        self._competing_factory = competing_factory
+        self._competing_pre: dict[str, Any] = {}
         self._clock = time.monotonic
 
     def execute(self, plan: Sequence[TrialConfig], run_id: int, *, resume: bool = False) -> SweepResult:
@@ -943,7 +985,7 @@ class SweepExecutor:
         # BACK at every block boundary, so each block proves its own setting; the read-back is what
         # every trial of the block stores.  No command at all when the sweep sets none.
         sysctls = self._apply_sysctl_overrides(ns, profile)
-        with self._netem_factory(ns, profile) as netem:
+        with self._netem_factory(ns, profile) as netem, contextlib.ExitStack() as stack:
             verifier = self._rtt_verifier_factory(ns)
             # Two ping-based checks with deliberately different failure policies.  The RTT check is
             # load-bearing: a wrong delay invalidates every number in the block, so it still aborts.
@@ -960,7 +1002,7 @@ class SweepExecutor:
                 # ping could not even run (exit 2, timeout, not root): the emulation cannot be trusted
                 raise SweepAborted(f"RTT_VERIFICATION_ERROR {profile.label()}: {exc}") from exc
             loss_probe, loss_probe_error = self._loss_probe(verifier, profile)
-            self._repository.insert_profile_verification(
+            verification_id = self._repository.insert_profile_verification(
                 build_profile_verification(
                     run_id, profile, verdict, loss_probe, netem.describe(), loss_probe_error=loss_probe_error
                 )
@@ -973,6 +1015,11 @@ class SweepExecutor:
             if not verdict.ok:
                 raise SweepAborted(f"RTT_OUT_OF_TOLERANCE {profile.label()}: {verdict.reason}")
 
+            # The bottleneck condition (DESIGN.md §13.50): the RTT check above ran on the IDLE bottleneck (it
+            # must still measure the configured RTT); only now does the competing flow start, and the queue
+            # is checked to really fill.  It is stopped (and its goodput stored) before netem is removed.
+            flow = self._start_competing(ns, profile, verifier, netem, verification_id, stack)
+
             runner = self._trial_runner_factory(ns)
             if prewarm:
                 self._prewarm(ns, runner, pending, run_id, state, netem.configured_rtt_ms, tc=tc)
@@ -981,11 +1028,15 @@ class SweepExecutor:
                 server_iw = self._set_server_iw(ns, trial)
                 self._tc_arm(tc, trial)
                 before = self._counters(netem)
+                mark0 = self._competing_mark(flow)
                 outcome = self._run_one(runner, trial, index, netem.configured_rtt_ms)
+                mark1 = self._competing_mark(flow)
                 after = self._counters(netem)
                 tc_stats = self._tc_collect(tc)
                 row = build_trial(run_id, trial, outcome, verdict, before, after, sysctls=sysctls,
-                                  tc_stats=tc_stats, server_initcwnd=server_iw)
+                                  tc_stats=tc_stats, server_initcwnd=server_iw,
+                                  competing=(mark1.bytes - mark0.bytes, mark1.t_ns - mark0.t_ns)
+                                  if flow is not None else None)
                 records = self._packet_records(outcome, trial)
                 self._store(row, records)
                 state.executed += 1
@@ -1018,6 +1069,77 @@ class SweepExecutor:
                         f"CAPTURE_FAILURES: {state.capture_failures}/{state.captured} captures unusable "
                         f"(> {self._capture_abort_fraction:.0%}; last profile {profile.label()})"
                     )
+
+    @staticmethod
+    def _competing_mark(flow: Any) -> Any:
+        if flow is None:
+            return None
+        try:
+            return flow.mark()
+        except Exception as exc:  # noqa: BLE001
+            raise SweepAborted(f"COMPETING_FLOW_FAILED: {type(exc).__name__}: {exc}") from exc
+
+    def _start_competing(self, ns: NamespaceManager, profile: NetworkProfile, verifier: RttVerifier,
+                         netem: NetemController, verification_id: int, stack: contextlib.ExitStack) -> Any:
+        """Start the block's competing flow (``None`` for a profile without one) and register its teardown.
+
+        After the warm-up the queue is probed: a ping under load, whose median RTT must exceed the idle RTT by a
+        fraction of the queue's full drain time, or the block records ``queue_fill_ok = false``.  The stop callback
+        stores goodput, the bottleneck's counters (start to end) and the probe under ``netem_json["competing"]``.
+        """
+        if profile.competing_flows <= 0:
+            return None
+        if self._competing_factory is None:
+            raise SweepAborted("COMPETING_UNAVAILABLE: the profile has a competing flow but the executor was "
+                               "built without a competing_factory")
+        flow = self._competing_factory(ns, profile)
+        try:
+            flow.start()
+        except Exception as exc:  # noqa: BLE001
+            raise SweepAborted(f"COMPETING_FLOW_FAILED: {type(exc).__name__}: {exc}") from exc
+        stack.callback(self._stop_competing, flow, profile, netem, verification_id)
+        time.sleep(flow.warmup_s)
+        stats0 = netem.bottleneck_stats()
+        probe: dict[str, Any] = {}
+        try:
+            full_drain_ms = 1000.0 * (profile.bottleneck_queue_bytes or 0) / ((profile.bottleneck_mbit or 1.0) * 125_000.0)
+            loaded = verifier.measure(count=12, interval_s=0.25,
+                                      expected_rtt_ms=netem.configured_rtt_ms + full_drain_ms)
+            inflation = loaded.median_ms - netem.configured_rtt_ms
+            probe = {"loaded_rtt_median_ms": _nan_none(loaded.median_ms), "loaded_rtt_p95_ms": _nan_none(loaded.p95_ms),
+                     "loaded_rtt_max_ms": _nan_none(loaded.max_ms), "loaded_replies": loaded.received,
+                     "loaded_sent": loaded.transmitted, "inflation_ms": _nan_none(inflation),
+                     "full_queue_delay_ms": full_drain_ms,
+                     "queue_fill_ok": bool(inflation >= QUEUE_FILL_MIN_FRACTION * full_drain_ms)}
+        except PqbenchError as exc:
+            probe = {"probe_error": f"{type(exc).__name__}: {exc}", "queue_fill_ok": False}
+        if not probe.get("queue_fill_ok"):
+            _LOG.warning("profile %s: the bottleneck queue did not visibly fill under the competing flow (%s)",
+                         profile.label(), probe)
+        self._competing_pre = {"stats_start": stats0, "probe": probe}
+        flow.begin_window()
+        return flow
+
+    def _stop_competing(self, flow: Any, profile: NetworkProfile, netem: NetemController,
+                        verification_id: int) -> None:
+        pre = self._competing_pre
+        try:
+            stats1 = netem.bottleneck_stats()
+        except Exception:  # noqa: BLE001
+            stats1 = None
+        try:
+            result = flow.stop().to_dict()
+        except Exception as exc:  # noqa: BLE001 - the block is over; record, do not mask a running error
+            result = {"error": f"{type(exc).__name__}: {exc}"}
+        stats0 = pre.get("stats_start")
+        delta = ({k: stats1[k] - stats0[k] for k in ("packets", "bytes", "drops", "overlimits")}
+                 if stats0 and stats1 else None)
+        try:
+            self._repository.merge_verification_json(
+                verification_id, "competing", {**result, **pre.get("probe", {}), "bottleneck_delta": delta,
+                                               "bottleneck_end": stats1})
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("could not store the competing-flow result of %s: %s", profile.label(), exc)
 
     def _apply_sysctl_overrides(self, ns: NamespaceManager, profile: NetworkProfile) -> tuple[str | None, str | None]:
         """Apply the configured client/server sysctl overrides; the read-backs as canonical JSON (or ``None``)."""
@@ -1358,6 +1480,7 @@ def build_trial(
     sysctls: tuple[str | None, str | None] = (None, None),
     tc_stats: TcTrialStats | None = None,
     server_initcwnd: int | None = None,
+    competing: tuple[int, int] | None = None,
 ) -> Trial:
     """Pure mapping ``TrialOutcome`` → ``Trial`` row (one field per ``trials`` column).
 
@@ -1406,6 +1529,9 @@ def build_trial(
         "recovery_arm": config.recovery_arm.value,
         # schema v11: the server route's initcwnd read back before the trial (NULL: no iw_fit arm in the sweep)
         "server_initcwnd": server_initcwnd,
+        # schema v13: the competing bulk flow's bytes and sample-time window around this trial (NULL: none)
+        "competing_bytes": competing[0] if competing else None,
+        "competing_ns": competing[1] if competing else None,
         "repetition_index": config.repetition_index,
         "is_warmup": config.is_warmup,
         "tcp_connect_ns": client.tcp_connect_ns if client else None,

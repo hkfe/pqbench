@@ -30,6 +30,7 @@ import logging
 import os
 import struct
 from collections.abc import Mapping, Sequence
+import dataclasses
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -193,7 +194,8 @@ class TcPrograms:
     """
 
     def __init__(self, runner: CommandRunner, namespaces: Any, bpf_object: Path,
-                 pin_dir: Path | None = None) -> None:
+                 pin_dir: Path | None = None, port: int = 0) -> None:
+        self._port = int(port)  # 0 = any port; a fixed trial port keeps a competing flow out of the programs
         self._runner = runner
         self._ns = namespaces
         self.bpf_object = Path(bpf_object)
@@ -295,7 +297,7 @@ class TcPrograms:
 
     def arm(self, trial: TrialConfig) -> TcConfig:
         """Zero the counters and switch the programs to ``trial``'s config (before the trial)."""
-        config = TcConfig.for_trial(trial)
+        config = dataclasses.replace(TcConfig.for_trial(trial), port=self._port)
         self.reset_stats()
         self.set_config(config)
         return config

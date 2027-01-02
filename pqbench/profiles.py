@@ -503,6 +503,14 @@ class NetworkProfile:
     #: a deterministic forced drop (DESIGN.md §13.40); ``none`` keeps the profile -- and its
     #: ``profile_id`` -- exactly what it was before forced drops existed
     drop_target: DropTarget = DropTarget.NONE
+    #: a BOTTLENECK on the server-to-client path only (DESIGN.md §13.50): a token-bucket rate limit with a
+    #: byte-limited FIFO of ``bottleneck_queue_bdp`` x (rate x RTT) behind the netem delay of the server's
+    #: veth, so a bigger initial burst can overflow a real queue.  ``None`` (the default) = no bottleneck and
+    #: a ``profile_id`` exactly as before.
+    bottleneck_mbit: float | None = None
+    bottleneck_queue_bdp: float = 1.5
+    #: long-running bulk TCP flows (server to client, same namespace pair) competing for the bottleneck
+    competing_flows: int = 0
 
     def __post_init__(self) -> None:
         try:
@@ -541,6 +549,21 @@ class NetworkProfile:
             )
         if bandwidth is not None and bandwidth <= 0:
             raise ValueError(f"bandwidth_mbit must be None or > 0 (got {bandwidth:g})")
+        bneck: float | None = None if self.bottleneck_mbit is None else _finite_float("bottleneck_mbit", self.bottleneck_mbit)
+        if bneck is not None and bneck <= 0:
+            raise ValueError(f"bottleneck_mbit must be None or > 0 (got {bneck:g})")
+        qbdp = _finite_float("bottleneck_queue_bdp", self.bottleneck_queue_bdp)
+        if qbdp <= 0:
+            raise ValueError(f"bottleneck_queue_bdp must be > 0 (got {qbdp:g})")
+        if isinstance(self.competing_flows, bool) or int(self.competing_flows) != self.competing_flows or self.competing_flows < 0:
+            raise ValueError(f"competing_flows must be an integer >= 0 (got {self.competing_flows!r})")
+        if self.competing_flows and bneck is None:
+            raise ValueError("competing_flows needs a bottleneck_mbit (nothing to compete for)")
+        if bneck is not None and bandwidth is not None:
+            raise ValueError("bottleneck_mbit and bandwidth_mbit (the symmetric netem rate) are mutually exclusive")
+        object.__setattr__(self, "bottleneck_mbit", bneck)
+        object.__setattr__(self, "bottleneck_queue_bdp", qbdp)
+        object.__setattr__(self, "competing_flows", int(self.competing_flows))
 
         object.__setattr__(self, "latency_ms", latency)
         object.__setattr__(self, "jitter_ms", jitter)
@@ -564,6 +587,10 @@ class NetworkProfile:
         }
         if self.drop_target is not DropTarget.NONE:
             fields["drop_target"] = self.drop_target.value
+        if self.bottleneck_mbit is not None:
+            fields["bottleneck_mbit"] = self.bottleneck_mbit
+            fields["bottleneck_queue_bdp"] = self.bottleneck_queue_bdp
+            fields["competing_flows"] = self.competing_flows
         canonical = json.dumps(
             fields,
             sort_keys=True,
@@ -606,7 +633,19 @@ class NetworkProfile:
             text += f"/{self.bandwidth_mbit:g}mbit"
         if self.drop_target is not DropTarget.NONE:
             text += f"/drop:{self.drop_target.value}"
+        if self.bottleneck_mbit is not None:
+            text += f"/bneck{self.bottleneck_mbit:g}mbit"
+            if self.competing_flows:
+                text += f"+{self.competing_flows}flow"
         return text
+
+    @property
+    def bottleneck_queue_bytes(self) -> int | None:
+        """The bottleneck FIFO's byte limit: ``queue_bdp`` x (rate x RTT), never below three full frames."""
+        if self.bottleneck_mbit is None:
+            return None
+        bdp = self.bottleneck_mbit * 125_000.0 * self.latency_ms / 1000.0
+        return max(3 * (self.mtu + 14), int(round(self.bottleneck_queue_bdp * bdp)))
 
     def to_dict(self) -> dict[str, float | int | str | None]:
         """Plain-JSON representation (inverse of :meth:`from_dict`); ``drop_target`` only when set."""
@@ -619,12 +658,17 @@ class NetworkProfile:
         }
         if self.drop_target is not DropTarget.NONE:
             out["drop_target"] = self.drop_target.value
+        if self.bottleneck_mbit is not None:
+            out["bottleneck_mbit"] = self.bottleneck_mbit
+            out["bottleneck_queue_bdp"] = self.bottleneck_queue_bdp
+            out["competing_flows"] = self.competing_flows
         return out
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> NetworkProfile:
         """Build a profile from a mapping produced by :meth:`to_dict` (unknown keys are an error)."""
-        allowed = {"latency_ms", "jitter_ms", "loss_pct", "mtu", "bandwidth_mbit", "drop_target"}
+        allowed = {"latency_ms", "jitter_ms", "loss_pct", "mtu", "bandwidth_mbit", "drop_target",
+                   "bottleneck_mbit", "bottleneck_queue_bdp", "competing_flows"}
         unknown = set(d) - allowed
         if unknown:
             raise ValueError(f"unknown NetworkProfile keys: {sorted(unknown)}")
@@ -637,6 +681,9 @@ class NetworkProfile:
             mtu=d.get("mtu", SUPPORTED_MTU),
             bandwidth_mbit=d.get("bandwidth_mbit"),
             drop_target=d.get("drop_target", DropTarget.NONE),
+            bottleneck_mbit=d.get("bottleneck_mbit"),
+            bottleneck_queue_bdp=d.get("bottleneck_queue_bdp", 1.5),
+            competing_flows=d.get("competing_flows", 0),
         )
 
 

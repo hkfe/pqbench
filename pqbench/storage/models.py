@@ -402,6 +402,9 @@ class Trial:
     srv_trailer_wire_frames: int | None = None
     # schema v11: the server route's initcwnd read back before the trial (NULL: no iw_fit arm in the sweep)
     server_initcwnd: int | None = None
+    # schema v13: the competing bulk flow's bytes / sample-time window around this trial (NULL: no competing flow)
+    competing_bytes: int | None = None
+    competing_ns: int | None = None
 
     def __post_init__(self) -> None:
         _coerce_fields(self, bool_fields=self._BOOL_FIELDS, json_fields=self._JSON_FIELDS,
