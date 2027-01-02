@@ -1,0 +1,58 @@
+916cf97b175abab13ace2ca56244775a558a7adce1c0a39d876e54ad44325412  w00.db
+098f233f8cd1ac0dfff5fb1987e92276f7c44e3e423c8967bd5760277e4d0faa  w01.db
+6bc0b04e1bfc9dff4a59a2b43b17eef8a1cc46f700ed982bf26779b4edc17354  w02.db
+3497c27b4389c7bfd23f49f6c7bf63b50a9723ee80854040678472f75ffd3b94  w03.db
+7f3f3aedc59a244eb163ab81b0b22194b6870ccbd6a7156c268ce444f460a52f  w04.db
+214190203f4c1ed394060f1689c92384fdbacba6c2eddde3a402e6125284a61d  w05.db
+bbefea1a8bef6d1e1aedfe25ca77596f1725eba8cb4d91e623bfb09e249d3c4e  w06.db
+163c724a81a77bd4c4bdbee1bc880afcb5d003fb5cc87b2f3d9e5ef4e2998682  w07.db
+50d21b68ef76c017901d3c324a2356a60feef2d819a3a83a7905bbd4c23e2c07  w08.db
+a4aa30b7217305eb39b9aa9053cb54df8cb8ccd4e6b2576f082bbb8b4bbbb4c6  w09.db
+95394a8812eb11e660ecb7172794323457e600ee728dc374a961e7789fd65dd7  w10.db
+0641e10692c75bc0d1e6d6c4f8e9d58e02216a4940bf805f6a4a99cb14430625  w11.db
+d3d974d1a0573ccaeac6606a7b5912c2ecdbdc80409b887126e62bb38cafaadc  w12.db
+1142ab5d73751f6506512bfbeaa8e2d30057e90dd64a16f2a819b3cc1456b0f2  w13.db
+80a31e1ac7e7583408dab82f600c21ed92b2b9e795946f40e4af6e6a9bf9187f  w14.db
+6ef32c873c5b419def0f7a3f5029da5afd011df7663d1b55b45d14d735b1b3c5  w15.db
+ba3abfafa9db8bad5fd69bab15c7b04a5383dcdaef76402d4fa201b90fca2be3  w16.db
+01292b8c9a66da92284174c2fe7cddc03e315e208124dd558bb203b8c50398d3  w17.db
+64d7b20e08cbf2ceb5c71f6f407a6d3973ae705fdf1357202343bcde20252208  w18.db
+9314feadcc7849f2c2fcd66f6fa27ee86cf27d2416c206e6c7f69c5f1e21c4f4  w19.db
+d5150b32130bf3c93534333b17244da063fe7c1771ade7c55089d6d9ef8de905  w20.db
+5d72a05d09120350ad6ec6d42b9a530659e2f6f1ca4f5af6d7592eed3cbaff34  w21.db
+000ded107bfcccfbdd6d36b2d95e26d543ab02b31fb816d5c81ab5f67a587549  w22.db
+288b8dc18bcf847321657af177b0130a93df77b161393a33b4eeecfc37e40e28  w23.db
+9d7be061f5ab6deb04e577aca16ac0f304926ee5506aafcb9dd939bde560b134  w24.db
+f868e6b0ef0c867f68de4c333f3147e10a5511086db9edb95db47e04bb165646  w25.db
+d193a010d443bc4b1d881510de4b4d3f996a97dd8fa4ad24401cac6d9675a1cf  w26.db
+9da0946d62b3efe224692fca4f590603e9b1f323ea6f5d113aec1dde9b5c0a66  w27.db
+-rw-r--r-- 1 admin users 303697920 Jan  2 07:03 w00.db
+-rw-r--r-- 1 admin users 303648768 Jan  2 07:06 w01.db
+-rw-r--r-- 1 admin users 303648768 Jan  2 07:06 w02.db
+-rw-r--r-- 1 admin users 303747072 Jan  2 07:06 w03.db
+-rw-r--r-- 1 admin users 303706112 Jan  2 07:03 w04.db
+-rw-r--r-- 1 admin users 303599616 Jan  2 07:02 w05.db
+-rw-r--r-- 1 admin users 303767552 Jan  2 07:03 w06.db
+-rw-r--r-- 1 admin users 303718400 Jan  2 07:04 w07.db
+-rw-r--r-- 1 admin users 303742976 Jan  2 07:07 w08.db
+-rw-r--r-- 1 admin users 303611904 Jan  2 07:10 w09.db
+-rw-r--r-- 1 admin users 303804416 Jan  2 07:01 w10.db
+-rw-r--r-- 1 admin users 303796224 Jan  2 06:59 w11.db
+-rw-r--r-- 1 admin users 303812608 Jan  2 07:02 w12.db
+-rw-r--r-- 1 admin users 303796224 Jan  2 06:57 w13.db
+-rw-r--r-- 1 admin users 303763456 Jan  2 07:02 w14.db
+-rw-r--r-- 1 admin users 303640576 Jan  2 07:04 w15.db
+-rw-r--r-- 1 admin users 303738880 Jan  2 07:03 w16.db
+-rw-r--r-- 1 admin users 303591424 Jan  2 07:00 w17.db
+-rw-r--r-- 1 admin users 303620096 Jan  2 07:04 w18.db
+-rw-r--r-- 1 admin users 303738880 Jan  2 07:05 w19.db
+-rw-r--r-- 1 admin users 303726592 Jan  2 07:05 w20.db
+-rw-r--r-- 1 admin users 303837184 Jan  2 07:00 w21.db
+-rw-r--r-- 1 admin users 303517696 Jan  2 07:02 w22.db
+-rw-r--r-- 1 admin users 303689728 Jan  2 07:07 w23.db
+-rw-r--r-- 1 admin users 303628288 Jan  2 07:06 w24.db
+-rw-r--r-- 1 admin users 303812608 Jan  2 07:01 w25.db
+-rw-r--r-- 1 admin users 303656960 Jan  2 07:05 w26.db
+-rw-r--r-- 1 admin users 303673344 Jan  2 06:59 w27.db
+5f36c167a4bc47d696e2252edc863c37afa1ea4ddcb297cdc6a667a9d3a0b0ef  /home/admin/work/adam/data/out/devbox-population-trials.csv.gz
+8e7a0a53ed703a174fb6300718569286e5d8b344c9a0605e9f37d4fcaee632f1  /home/admin/work/adam/data/out/devbox-calibration.db.gz
