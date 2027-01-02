@@ -51,6 +51,7 @@ Other experiment pre-registrations are embedded in the YAML headers in [configs/
 
 ## Research and ideas
 
+- [Codex research swarm, January 2027](swarm/codex-swarm/README.md): 108 research agents, 522 ideas, 315 mechanisms, adversarial checks; finds that today's all-connection costs are small and future PQ certificates are the big one.
 - [ML-KEM bottleneck survey](MLKEM768-BOTTLENECKS.md): sourced claims about network and computation costs, separated from ML-DSA certificate costs.
 - [Literature alignment](RESEARCH-ALIGNMENT-KEM.md): a pre-run review of the packet-boundary hypothesis and possible measurement bias.
 - [ack_hold regression](swarm/ACKHOLD-REGRESSION.md): post hoc diagnosis of double-loss failures and the exploratory fresh-head repair.
