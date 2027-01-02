@@ -65,7 +65,7 @@ def test_the_arms_mirror_the_rust_enum() -> None:
     # the tc program is switched on for the ack_hold arms (alone, guarded, with the late floor) and nothing else
     assert TC_RECOVERY_ARMS == {RecoveryArm.ACK_HOLD, RecoveryArm.TAIL_GUARD_ACK_HOLD, RecoveryArm.ACK_HOLD_TLP_FLOOR_CS,
                                 RecoveryArm.TAIL_GUARD_ACK_HOLD_TLP_FLOOR_CS, RecoveryArm.ACK_HOLD2,
-                                RecoveryArm.TAIL_GUARD_ACK_HOLD2, RecoveryArm.IW_FIT_ACK_HOLD2}
+                                RecoveryArm.TAIL_GUARD_ACK_HOLD2, RecoveryArm.IW_FIT_ACK_HOLD2, RecoveryArm.PROFILE}
     # ack_hold_tlp_floor_cs (DESIGN §13.44) is exactly ack_hold + tlp_floor_cs
     both = RecoveryArm.ACK_HOLD_TLP_FLOOR_CS
     assert parts(both) == tuple(x or y for x, y in zip(parts(RecoveryArm.ACK_HOLD), parts(RecoveryArm.TLP_FLOOR_CS),

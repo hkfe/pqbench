@@ -30,7 +30,7 @@ def test_the_arms_decompose_into_the_modifier_and_a_core_arm() -> None:
         RecoveryArm.IW_FIT_SRV_TRAILER: RecoveryArm.SRV_TRAILER,
     }
     assert all(a.fits_server_iw for a in IW_ARMS)
-    assert not any(a.fits_server_iw for a in RecoveryArm if a not in IW_ARMS)
+    assert not any(a.fits_server_iw for a in RecoveryArm if a not in IW_ARMS and a is not RecoveryArm.PROFILE)
     assert all(a.core_arm is a for a in RecoveryArm if not a.fits_server_iw)
     # the component's behaviour is inherited exactly; nothing else switches on
     assert RecoveryArm.IW_FIT_ACK_HOLD2.holds_server_acks and RecoveryArm.IW_FIT_ACK_HOLD2.gates_hold_on_fresh_head

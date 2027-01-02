@@ -174,7 +174,7 @@ def test_a_failed_rebuild_leaves_the_v4_file_intact(tmp_path: Path, monkeypatch:
     run_id, _ = make_v4_db(path)
     before = path.read_bytes()
     broken = MIGRATIONS[4]._replace(check_rewrite=("CHECK (no such constraint)", V5_CHECK))
-    monkeypatch.setattr(repository_module, "MIGRATIONS", {3: MIGRATIONS[3], 4: broken, 5: MIGRATIONS[5], 6: MIGRATIONS[6], 7: MIGRATIONS[7], 8: MIGRATIONS[8], 9: MIGRATIONS[9], 10: MIGRATIONS[10]})
+    monkeypatch.setattr(repository_module, "MIGRATIONS", {3: MIGRATIONS[3], 4: broken, 5: MIGRATIONS[5], 6: MIGRATIONS[6], 7: MIGRATIONS[7], 8: MIGRATIONS[8], 9: MIGRATIONS[9], 10: MIGRATIONS[10], 11: MIGRATIONS[11]})
     with ResultRepository(path) as repo:
         with pytest.raises(StorageError, match="expected constraint"):
             repo.migrate()
