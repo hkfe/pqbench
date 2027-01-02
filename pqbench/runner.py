@@ -364,6 +364,26 @@ class CoreResult:
         return _opt_int(self.tail_guard.get("compat_ccs_suppressed"))
 
     @property
+    def _srv_trailer(self) -> dict[str, Any]:
+        raw = self.recovery.get("srv_trailer")
+        return raw if isinstance(raw, dict) else {}
+
+    @property
+    def srv_trailer_records(self) -> int | None:
+        """Trailer records the server wrote (``srv_trailer`` arm; ``None``: no trailer block)."""
+        return _opt_int(self._srv_trailer.get("records_sent"))
+
+    @property
+    def srv_trailer_bytes(self) -> int | None:
+        """TLS bytes of the trailer record(s) the server wrote (23 for one 1-byte record)."""
+        return _opt_int(self._srv_trailer.get("bytes_sent"))
+
+    @property
+    def srv_trailer_eor_writes(self) -> int | None:
+        """Flight + trailer writes the kernel accepted ``MSG_EOR`` on (the separation guarantee)."""
+        return _opt_int(self._srv_trailer.get("eor_writes"))
+
+    @property
     def guard_error(self) -> str | None:
         """The tail guard's failure, if any (the core fails such a trial as ``config``)."""
         return _opt_str(self.tail_guard.get("error"))

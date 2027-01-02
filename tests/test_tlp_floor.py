@@ -71,6 +71,7 @@ def test_the_arm_predicates_mirror_the_rust_enum() -> None:
         RecoveryArm.DELACK_SRV: (False, False, False),
         RecoveryArm.ACK_HOLD_TLP_FLOOR_CS: (True, True, True),
         RecoveryArm.ACK_HOLD2: (False, False, False),
+        RecoveryArm.SRV_TRAILER: (False, False, False),
     }
     # the late floor is NOT the pre-SYN floor: those arms connect like base
     assert not RecoveryArm.TLP_FLOOR_C.lowers_rto_floor and not RecoveryArm.TLP_FLOOR_CS.lowers_rto_floor

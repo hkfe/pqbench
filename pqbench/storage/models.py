@@ -394,6 +394,12 @@ class Trial:
     pre_reply_ccs_frames: int | None = None
     hello_head_ns: int | None = None
     hello_tail_ns: int | None = None
+    # schema v10: the server-flight trailer (DESIGN.md §13.47); the first three NULL off srv_trailer
+    srv_trailer_records: int | None = None
+    srv_trailer_bytes: int | None = None
+    srv_trailer_eor_writes: int | None = None
+    srv_trailer_wire_records: int | None = None
+    srv_trailer_wire_frames: int | None = None
 
     def __post_init__(self) -> None:
         _coerce_fields(self, bool_fields=self._BOOL_FIELDS, json_fields=self._JSON_FIELDS,

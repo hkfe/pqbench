@@ -77,6 +77,7 @@ TRIALS_CAPTURE_COLUMNS = {
     "server_flight_payload_bytes", "server_flight_wire_bytes", "server_flight_aligned",
     "hello_retry_request", "offered_groups", "selected_group", "syn_mss", "syn_to_synack_ns",
     "client_port", "capture_ok", "capture_issues", "pre_reply_ccs_records", "pre_reply_ccs_frames", "hello_head_ns", "hello_tail_ns",
+    "srv_trailer_wire_records", "srv_trailer_wire_frames",
 }
 
 
@@ -509,6 +510,31 @@ def test_to_row_dict_matches_trials_columns(tmp_path: Path) -> None:
     assert row["capture_ok"] is True and row["capture_issues"] == ()
     assert row["offered_groups"] == (X25519MLKEM768, X25519)
     assert row["packet_count_c2s"] == 11 and row["client_hello_record_bytes"] == 1400
+    # a base handshake carries no 23-byte application-data record (DESIGN.md §13.47)
+    assert row["srv_trailer_wire_records"] == 0 and row["srv_trailer_wire_frames"] == 0
+
+
+def test_srv_trailer_wire_counts_the_23_byte_record_and_whether_it_rode_alone() -> None:
+    from types import SimpleNamespace
+
+    from pqbench.capture import S2C, C2S, TlsRecord, srv_trailer_wire
+
+    def pkt(direction: str, rel_seq: int, payload_len: int) -> SimpleNamespace:
+        return SimpleNamespace(direction=direction, rel_seq=rel_seq, payload_len=payload_len)
+
+    flight = TlsRecord(offset=0, content_type=22, legacy_version=0x0303, body_len=3251, complete=True,
+                       handshake_type=2)
+    trailer = TlsRecord(offset=3256, content_type=23, legacy_version=0x0303, body_len=18, complete=True,
+                        handshake_type=None)
+    other = TlsRecord(offset=3279, content_type=23, legacy_version=0x0303, body_len=19, complete=True,
+                      handshake_type=None)  # a 24-byte close_notify is not a trailer
+    records = (flight, trailer, other)
+    alone = SimpleNamespace(packets=(pkt(S2C, 1, 1448), pkt(S2C, 1449, 1448), pkt(S2C, 2897, 360),
+                                     pkt(S2C, 3257, 23), pkt(S2C, 3280, 24), pkt(C2S, 1, 100)))
+    assert srv_trailer_wire(alone, records) == (1, 1)
+    coalesced = SimpleNamespace(packets=(pkt(S2C, 1, 1448), pkt(S2C, 1449, 1448), pkt(S2C, 2897, 383)))
+    assert srv_trailer_wire(coalesced, records) == (1, 0)
+    assert srv_trailer_wire(alone, (flight, other)) == (0, 0)
 
 
 def test_explicit_client_port_pins_the_flow(tmp_path: Path) -> None:

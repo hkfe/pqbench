@@ -742,3 +742,20 @@ def test_fallback_x25519_reaches_only_the_client_and_only_when_set(tmp_path: Pat
                          client_fallback_x25519=True)
     assert chrome.client_argv(cfg, 1) == [*plain.client_argv(cfg, 1), "--fallback-x25519"]
     assert "--fallback-x25519" not in chrome.server_argv(cfg, 0)
+
+
+def test_srv_trailer_block_is_read_from_the_recovery_block() -> None:
+    """DESIGN.md §13.47: the server reports its trailer under ``recovery.srv_trailer``; absent = NULL."""
+    import json as _json
+
+    from pqbench.runner import CoreResult
+
+    base = {"role": "server", "success": True, "recovery": {"arm": "base"}}
+    on = {"role": "server", "success": True,
+          "recovery": {"arm": "srv_trailer",
+                       "srv_trailer": {"records_sent": 1, "bytes_sent": 23, "eor_requested_writes": 2,
+                                       "eor_writes": 2}}}
+    off = CoreResult.parse(_json.dumps(base))
+    assert (off.srv_trailer_records, off.srv_trailer_bytes, off.srv_trailer_eor_writes) == (None, None, None)
+    got = CoreResult.parse(_json.dumps(on))
+    assert (got.srv_trailer_records, got.srv_trailer_bytes, got.srv_trailer_eor_writes) == (1, 23, 2)

@@ -101,6 +101,7 @@ __all__ = [
     "parse_server_hello",
     "parse_tcpdump_summary",
     "pre_reply_ccs",
+    "srv_trailer_wire",
     "reassemble",
     "scan_records",
 ]
@@ -1734,6 +1735,41 @@ def pre_reply_ccs(flow: FlowSummary, client_records: Sequence[TlsRecord]) -> tup
     return records, frames
 
 
+#: wire length of the ``srv_trailer`` record: a 1-byte TLS 1.3 application-data record (5-byte header +
+#: 1 byte of data + 1 inner content type + 16-byte AEAD tag).  No other server record of a pqbench
+#: handshake has this length (an encrypted close_notify is 24 B, every handshake record is larger).
+SRV_TRAILER_RECORD_LEN: Final[int] = 23
+
+
+def srv_trailer_wire(flow: FlowSummary, server_records: Sequence[TlsRecord]) -> tuple[int, int]:
+    """``(records, frames)``: complete s2c application-data records of exactly 23 wire bytes, and how
+    many of them rode ALONE in a captured s2c frame (frame range == record range: its own segment).
+
+    The on-the-wire proof of the ``srv_trailer`` arm (DESIGN.md §13.47): 1 / 1 when the trailer left as
+    its own segment, 1 / 0 when it was coalesced with the flight, 0 / 0 on ``base``.  The tap is on the
+    client's veth, so a trailer lost on the path is not seen (only a retransmission of it, which the
+    kernel may have collapsed): the numbers are exact at 0 % loss and in the ``srv_tail`` cells (only the
+    flight's tail is dropped), which is where the pre-registered manipulation check reads them.
+    """
+    spans = {(p.rel_seq, p.rel_seq + p.payload_len) for p in flow.packets
+             if p.direction == S2C and p.payload_len > 0}
+    records = frames = 0
+    for rec in server_records:
+        if rec.content_type != TLS_APPDATA or not rec.complete or rec.wire_len != SRV_TRAILER_RECORD_LEN:
+            continue
+        start = rec.offset + 1  # stream offset 0 is relative sequence 1 (the SYN occupies 0)
+        end = start + rec.wire_len
+        covered = ByteRangeSet()
+        for a, b in spans:
+            if a < end and b > start:
+                covered.add(max(a, start), min(b, end))
+        if _covers(covered, start, end):
+            records += 1
+            if (start, end) in spans:
+                frames += 1
+    return records, frames
+
+
 def ccs_run_after_hello(client_records: Sequence[TlsRecord], client_hello_bytes: int | None) -> int:
     """Bytes of the complete change_cipher_spec records that directly follow the ClientHello.
 
@@ -1891,6 +1927,10 @@ class CaptureSummary:
     #: (:func:`hello_timing`; the arm-agnostic tail-loss classifier of sweep-guard.yaml S1)
     hello_head_ns: int | None = None
     hello_tail_ns: int | None = None
+    #: 23-byte s2c application-data records and how many rode alone in a frame (:func:`srv_trailer_wire`;
+    #: the srv_trailer arm's wire proof, 0/0 on ``base``)
+    srv_trailer_wire_records: int | None = None
+    srv_trailer_wire_frames: int | None = None
 
     @property
     def capture_ok(self) -> bool:
@@ -1931,6 +1971,8 @@ class CaptureSummary:
             "pre_reply_ccs_frames": self.pre_reply_ccs_frames,
             "hello_head_ns": self.hello_head_ns,
             "hello_tail_ns": self.hello_tail_ns,
+            "srv_trailer_wire_records": self.srv_trailer_wire_records,
+            "srv_trailer_wire_frames": self.srv_trailer_wire_frames,
             "capture_ok": self.capture_ok,
             "capture_issues": self.anomalies,
         }
@@ -1993,6 +2035,7 @@ class PcapAnalyzer:
             first_flights = None
         ccs_records, ccs_frames = pre_reply_ccs(flow, tls.client_records)
         hello_head_ns, hello_tail_ns = hello_timing(flow, tls.client_hello_bytes)
+        trailer_records, trailer_frames = srv_trailer_wire(flow, tls.server_records)
         return CaptureSummary(
             packet_count_c2s=flow.frames_c2s,
             packet_count_s2c=flow.frames_s2c,
@@ -2026,6 +2069,8 @@ class PcapAnalyzer:
             pre_reply_ccs_frames=ccs_frames,
             hello_head_ns=hello_head_ns,
             hello_tail_ns=hello_tail_ns,
+            srv_trailer_wire_records=trailer_records,
+            srv_trailer_wire_frames=trailer_frames,
         )
 
     def _anomalies(

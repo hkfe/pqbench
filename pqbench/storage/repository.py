@@ -171,7 +171,7 @@ _FINAL_STATUSES: Final[frozenset[str]] = frozenset({"finished", "aborted"})
 """The statuses :meth:`ResultRepository.finish_run` may set; only :meth:`ResultRepository.reopen_run`
 returns a run to ``running`` (otherwise a row could carry ``finished_at`` while still ``running``)."""
 
-SCHEMA_VERSION: Final[int] = 9
+SCHEMA_VERSION: Final[int] = 10
 """Stamped into ``PRAGMA user_version`` by :meth:`ResultRepository.init_schema`.
 
 History: 1 = initial schema; 2 = ``profile_verifications.rtt_quantum_ms`` (the print resolution of
@@ -213,6 +213,9 @@ v7 -> v8 step is a CHECK-only REBUILD; a v7 file is readable as is and refuses w
 (it could not store the new arms).
 9 = the repaired hold (DESIGN §13.45): the CHECK also admits ``ack_hold2`` and ``tail_guard_ack_hold2``.
 CHECK-only, like v7 -> v8.
+10 = the server-flight trailer (DESIGN §13.47): the CHECK also admits ``srv_trailer``, and the
+:data:`V10_TRIAL_COLUMNS` (APPENDED after the v7 ones) record what the server's trailer wrote and
+what the capture saw of it.  The v9 -> v10 step adds the columns and REBUILDS the CHECK, like v6 -> v7.
 
 The column comparison in :meth:`ResultRepository.check_schema` is the primary compatibility
 guard: databases created before this stamp existed carry ``user_version`` 0, which is
@@ -251,6 +254,12 @@ V7_TRIAL_COLUMNS: Final[tuple[str, ...]] = (
     "hello_head_ns", "hello_tail_ns",
 )
 """The ``trials`` columns schema v7 (the tail guard) added, in table order.  A v6 database lacks exactly these."""
+
+V10_TRIAL_COLUMNS: Final[tuple[str, ...]] = (
+    "srv_trailer_records", "srv_trailer_bytes", "srv_trailer_eor_writes",
+    "srv_trailer_wire_records", "srv_trailer_wire_frames",
+)
+"""The ``trials`` columns schema v10 (the server-flight trailer) added, in table order.  A v9 database lacks exactly these."""
 
 
 METRIC_COLUMNS: Final[frozenset[str]] = frozenset({
@@ -300,6 +309,9 @@ METRIC_COLUMNS: Final[frozenset[str]] = frozenset({
     # tail guard (schema v7): what the client's guard wrote, and the capture's wire proof
     "guard_records_sent", "guard_bytes_sent", "guard_eor_writes", "guard_compat_ccs_suppressed",
     "pre_reply_ccs_records", "pre_reply_ccs_frames", "hello_head_ns", "hello_tail_ns",
+    # server-flight trailer (schema v10): what the server wrote, and the capture's wire proof
+    "srv_trailer_records", "srv_trailer_bytes", "srv_trailer_eor_writes",
+    "srv_trailer_wire_records", "srv_trailer_wire_frames",
     # bookkeeping
     "server_port", "client_port", "wall_clock_ns", "client_exit_code", "server_exit_code",
 })
@@ -386,6 +398,10 @@ _RECOVERY_ARM_CHECK_V9: Final[str] = (
     "'tail_guard_ack_hold','tail_guard_delack_srv','tail_guard_ack_hold_tlp_floor_cs','ack_hold2','tail_guard_ack_hold2'))"
 )
 
+_RECOVERY_ARM_CHECK_V10: Final[str] = _RECOVERY_ARM_CHECK_V9[:-2] + ",'srv_trailer'))"
+
+_V10_TRIAL_DECLS: Final[tuple[tuple[str, str], ...]] = tuple((name, "INTEGER") for name in V10_TRIAL_COLUMNS)
+
 MIGRATIONS: Final[Mapping[int, Migration]] = MappingProxyType({
     3: Migration(
         from_version=3,
@@ -421,6 +437,12 @@ MIGRATIONS: Final[Mapping[int, Migration]] = MappingProxyType({
         added_columns=MappingProxyType({}),
         statements=(),
         check_rewrite=(_RECOVERY_ARM_CHECK_V8, _RECOVERY_ARM_CHECK_V9),
+    ),
+    9: Migration(
+        from_version=9,
+        added_columns=MappingProxyType({"trials": frozenset(V10_TRIAL_COLUMNS)}),
+        statements=tuple(f"ALTER TABLE trials ADD COLUMN {name} {decl}" for name, decl in _V10_TRIAL_DECLS),
+        check_rewrite=(_RECOVERY_ARM_CHECK_V9, _RECOVERY_ARM_CHECK_V10),
     ),
 })
 """Registered schema migrations keyed by the version they upgrade FROM.  Only additive, nullable

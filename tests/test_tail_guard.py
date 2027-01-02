@@ -42,7 +42,7 @@ def test_the_arms_mirror_the_rust_enum() -> None:
         "base", "rto_low", "tlp_floor_c", "tlp_floor_cs", "ack_hold", "delack_srv", "ack_hold_tlp_floor_cs",
         "tail_guard", "tail_guard_rto_low", "tail_guard_tlp_floor_c", "tail_guard_tlp_floor_cs",
         "tail_guard_ack_hold", "tail_guard_delack_srv", "tail_guard_ack_hold_tlp_floor_cs", "ack_hold2",
-        "tail_guard_ack_hold2",
+        "tail_guard_ack_hold2", "srv_trailer",
     ]
 
     def parts(a: RecoveryArm) -> tuple[bool, ...]:
