@@ -1,0 +1,24 @@
+hybrid|mldsa44|d1 rtt=20 arm=base: 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/549B
+hybrid|mldsa44|d1 rtt=20 arm=iw_fit: 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/549B
+hybrid|mldsa44|d1 rtt=100 arm=base: 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/549B
+hybrid|mldsa44|d1 rtt=100 arm=iw_fit: 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/549B
+hybrid|mldsa44|d2 rtt=20 arm=base: 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/235B
+hybrid|mldsa44|d2 rtt=20 arm=iw_fit: 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/235B
+hybrid|mldsa44|d2 rtt=100 arm=base: 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/235B
+hybrid|mldsa44|d2 rtt=100 arm=iw_fit: 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/235B
+hybrid|mldsa44|d3 rtt=20 arm=base: 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 20.1ms/1369B
+hybrid|mldsa44|d3 rtt=20 arm=iw_fit: 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1369B
+hybrid|mldsa44|d3 rtt=100 arm=base: 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 100.2ms/1369B
+hybrid|mldsa44|d3 rtt=100 arm=iw_fit: 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1448B 0.0ms/1369B
+hybrid|rsa2048|d1 rtt=20 arm=base: 0.0ms/1448B 0.0ms/977B
+hybrid|rsa2048|d1 rtt=20 arm=iw_fit: 0.0ms/1448B 0.0ms/977B
+hybrid|rsa2048|d1 rtt=100 arm=base: 0.0ms/1448B 0.0ms/977B
+hybrid|rsa2048|d1 rtt=100 arm=iw_fit: 0.0ms/1448B 0.0ms/977B
+hybrid|rsa2048|d2 rtt=20 arm=base: 0.0ms/1448B 0.0ms/1448B 0.0ms/359B
+hybrid|rsa2048|d2 rtt=20 arm=iw_fit: 0.0ms/1448B 0.0ms/1448B 0.0ms/359B
+hybrid|rsa2048|d2 rtt=100 arm=base: 0.0ms/1448B 0.0ms/1448B 0.0ms/359B
+hybrid|rsa2048|d2 rtt=100 arm=iw_fit: 0.0ms/1448B 0.0ms/1448B 0.0ms/359B
+hybrid|rsa2048|d3 rtt=20 arm=base: 0.0ms/1448B 0.0ms/1448B 0.0ms/1189B
+hybrid|rsa2048|d3 rtt=20 arm=iw_fit: 0.0ms/1448B 0.0ms/1448B 0.0ms/1189B
+hybrid|rsa2048|d3 rtt=100 arm=base: 0.0ms/1448B 0.0ms/1448B 0.0ms/1189B
+hybrid|rsa2048|d3 rtt=100 arm=iw_fit: 0.0ms/1448B 0.0ms/1448B 0.0ms/1189B

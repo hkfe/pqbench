@@ -30,6 +30,7 @@ Start with the [project overview](../README.md) for the current findings. Docume
 - [Recovery-arm worked example](RESULTS-ARMS.md): the pre-registered evaluation of handshake-scoped RTO tuning.
 - [Client sentinel prototype](swarm/prelim/PRELIM-SENTINEL.md): preliminary real-internet testing, including a substantial path artifact.
 - [Server-flight trailer prototype](swarm/prelim/PRELIM-SRV-TRAILER.md): preliminary lab testing of a separate data segment after the server flight.
+- [PQ-sized server initial window](swarm/prelim/PRELIM-IW-FIT.md): preliminary lab test of `iw_fit` (route initcwnd sized to the server flight); removes one RTT on an ML-DSA chain that overflows IW10, with and without `ack_hold2` / `srv_trailer`.
 - [Variant-size emulation](swarm/prelim/PRELIM-VARIANT-SIZES.md): preliminary packet-delivery tests using padded ClientHellos; variant cryptography was not implemented.
 - [Population analysis output](swarm/overnight/analysis-devbox-population.md): full frozen-script results, including the calibration gate and failed primary test.
 - [Double-loss analysis output](swarm/overnight/analysis-double-loss.md): forced and natural loss tables, manipulation checks and hypothesis tests.
@@ -38,6 +39,7 @@ Start with the [project overview](../README.md) for the current findings. Docume
 - [Internet survey tables](swarm/realnet/summary.md): negotiation outcomes, partial ACK classes and per-site penalty summaries.
 - [Sentinel summary tables](swarm/prelim/sentinel/sentinel-summary.md): preliminary wire checks, head-loss artifacts and interoperability counts.
 - [Trailer comparison table](swarm/prelim/srv-trailer/trailer-table.md): preliminary control and trailer timings at 20 and 100 ms RTT.
+- [iw_fit analysis output](swarm/prelim/iw-fit/analysis-iw-fit.txt): per-cell tables, bootstrap CIs, pooled means and failure counts (plus a [successful-trials-only view](swarm/prelim/iw-fit/analysis-iw-fit-successful-only.txt) and the [pcap manipulation check](swarm/prelim/iw-fit/manipulation-check-pcap.tsv)).
 
 ## Pre-registrations
 

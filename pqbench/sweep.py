@@ -45,6 +45,7 @@ from pqbench import PqbenchError
 from pqbench.capture import FIRST_FLIGHT_COLUMNS, capture_usable
 from pqbench.environment import EnvironmentInfo
 from pqbench.netns import (
+    DEFAULT_INITCWND,
     NamespaceManager,
     NetemController,
     NetemCounters,
@@ -101,7 +102,7 @@ _YAML_KEYS: frozenset[str] = frozenset(
         "chain_depths", "repetitions", "warmup", "capture_packets", "pcap", "rtt_tolerance", "trial_timeout_s",
         "loss_probe", "notes", "recovery_arms", "rto_min_us", "client_hello_extra_bytes",
         "client_fallback_x25519", "loss_burst_packets", "client_sysctls", "server_sysctls", "drop_targets",
-        "tail_guard_variant", "waves", "pcap_retain",
+        "tail_guard_variant", "waves", "pcap_retain", "iw_fit_flight_bytes",
     }
 )
 
@@ -164,6 +165,24 @@ def _sysctl_pairs(name: str, value: Any) -> tuple[tuple[str, str], ...]:
     return tuple(sorted(out.items()))
 
 
+def _flight_pairs(value: Any) -> tuple[tuple[str, int], ...]:
+    """Validate ``iw_fit_flight_bytes``: a mapping (or pair list) ``"kex|cert|depth" -> bytes``, sorted."""
+    if not value:
+        return ()
+    items = list(value.items()) if isinstance(value, Mapping) else [tuple(p) for p in value]
+    out: list[tuple[str, int]] = []
+    for key, size in items:
+        parts = str(key).split("|")
+        if len(parts) != 3 or parts[0] not in {k.value for k in KexConfig} or parts[1] not in {c.value for c in CertProfile}:
+            raise ValueError(f"iw_fit_flight_bytes key must be 'kex|cert|depth', got {key!r}")
+        if not parts[2].isdigit() or int(parts[2]) not in (1, 2, 3):
+            raise ValueError(f"iw_fit_flight_bytes depth must be 1, 2 or 3, got {key!r}")
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            raise ValueError(f"iw_fit_flight_bytes[{key!r}] must be a positive integer")
+        out.append((str(key), int(size)))
+    return tuple(sorted(out))
+
+
 def _str_tuple(name: str, value: Any) -> tuple[str, ...]:
     if isinstance(value, str):
         value = [value]
@@ -218,6 +237,9 @@ class SweepConfig:
     #: under random loss would confound the mechanism it exists to isolate).  The default keeps
     #: every existing config's exact meaning.
     drop_targets: tuple[DropTarget, ...] = (DropTarget.NONE,)
+    #: measured first-flight sizes for the ``iw_fit`` arms (DESIGN.md §13.48): ``{"kex|cert|depth": bytes}``.
+    #: A cell without an entry falls back to the duration model's rough ``DEFAULT_CELL_PROFILES`` guess.
+    iw_fit_flight_bytes: tuple[tuple[str, int], ...] = ()
     repetitions: int = 100
     warmup: int = 10
     #: time-balanced waves (DESIGN.md §13.44): the plan runs ``waves`` passes over every profile, each
@@ -318,6 +340,7 @@ class SweepConfig:
         object.__setattr__(self, "loss_burst_packets", float(burst))
         set_(self, "client_sysctls", _sysctl_pairs("client_sysctls", self.client_sysctls))
         set_(self, "server_sysctls", _sysctl_pairs("server_sysctls", self.server_sysctls))
+        set_(self, "iw_fit_flight_bytes", _flight_pairs(self.iw_fit_flight_bytes))
         if any(v < 0 for v in self.latencies_ms):
             raise ValueError("latencies_ms must be >= 0")
         if any(v < 0 for v in self.jitter_ms):
@@ -441,6 +464,7 @@ class SweepConfig:
             # Only when set: configs without overrides keep a byte-identical canonical JSON.
             **({"client_sysctls": dict(self.client_sysctls)} if self.client_sysctls else {}),
             **({"server_sysctls": dict(self.server_sysctls)} if self.server_sysctls else {}),
+            **({"iw_fit_flight_bytes": dict(self.iw_fit_flight_bytes)} if self.iw_fit_flight_bytes else {}),
             **({"drop_targets": [d.value for d in self.drop_targets]}
                if self.drop_targets != (DropTarget.NONE,) else {}),
             # Only when > 1: single-wave configs keep a byte-identical canonical JSON.
@@ -559,6 +583,24 @@ def trial_seconds(
     t_rec = rtt + max(rtt / 2, RTO_MIN_S)
     t_loss = p * (2 * SYN_RTO_S + cell.data_frames * t_rec)
     return {"fixed": fixed_s, "network": t_net, "loss": t_loss}
+
+
+def server_initcwnd_for(trial: TrialConfig, config: SweepConfig) -> int | None:
+    """The route ``initcwnd`` the orchestrator installs on the server for ``trial`` (DESIGN.md §13.48).
+
+    ``None`` on every arm that is not an ``iw_fit`` arm (the route keeps the kernel default, 10).  On
+    an ``iw_fit`` arm: ``max(10, ceil(first_flight_bytes / MSS) + 1)``, so the whole flight leaves in
+    one burst, and the window is never LOWERED below the default (a flight that already fits in 10
+    segments gets exactly the control's window).
+    """
+    if not trial.recovery_arm.fits_server_iw:
+        return None
+    key = f"{trial.kex_config.value}|{trial.cert_profile.value}|{trial.chain_depth}"
+    flight = dict(config.iw_fit_flight_bytes).get(key)
+    if flight is None:
+        cell = DEFAULT_CELL_PROFILES.get((trial.kex_config.value, trial.cert_profile.value, trial.chain_depth))
+        flight = (cell or _default_cell(trial.kex_config.value, trial.cert_profile.value, trial.chain_depth)).server_flight_bytes
+    return max(DEFAULT_INITCWND, math.ceil(flight / effective_mss(trial.profile.mtu)) + 1)
 
 
 # ------------------------------------------------------------------------ planner
@@ -936,13 +978,14 @@ class SweepExecutor:
                 self._prewarm(ns, runner, pending, run_id, state, netem.configured_rtt_ms, tc=tc)
             for index, trial in pending:
                 self._flush_metrics(ns)
+                server_iw = self._set_server_iw(ns, trial)
                 self._tc_arm(tc, trial)
                 before = self._counters(netem)
                 outcome = self._run_one(runner, trial, index, netem.configured_rtt_ms)
                 after = self._counters(netem)
                 tc_stats = self._tc_collect(tc)
                 row = build_trial(run_id, trial, outcome, verdict, before, after, sysctls=sysctls,
-                                  tc_stats=tc_stats)
+                                  tc_stats=tc_stats, server_initcwnd=server_iw)
                 records = self._packet_records(outcome, trial)
                 self._store(row, records)
                 state.executed += 1
@@ -1056,6 +1099,7 @@ class SweepExecutor:
         _LOG.info("resume: %d discarded warm-up handshake(s) before plan index %d", n, first_index)
         for index, trial in pending[:n]:
             self._flush_metrics(ns)
+            self._set_server_iw(ns, trial)
             self._tc_arm(tc, trial)
             outcome = self._run_one(runner, dataclasses.replace(trial, capture_packets=False), index, rtt_ms)
             self._tc_collect(tc)
@@ -1162,6 +1206,22 @@ class SweepExecutor:
             ns.flush_tcp_metrics()
         except Exception as exc:  # noqa: BLE001 - best effort state reset
             _LOG.warning("tcp_metrics flush failed: %s", exc)
+
+    def _set_server_iw(self, ns: NamespaceManager, trial: TrialConfig) -> int | None:
+        """Install ``trial``'s server route initcwnd and return the READ-BACK (``None``: sweep has no iw arm).
+
+        In a sweep that contains an ``iw_fit`` arm EVERY trial re-installs the route (the non-iw arms
+        with no metric, so they run the kernel default of 10): the setting is per trial, never left
+        over from the previous one.  A failure ABORTS -- a trial that silently ran with the wrong
+        window would be stored as if it had not.
+        """
+        if not any(a.fits_server_iw for a in self._config.recovery_arms):
+            return None
+        want = server_initcwnd_for(trial, self._config)
+        try:
+            return ns.set_server_initcwnd(want)
+        except Exception as exc:  # noqa: BLE001
+            raise SweepAborted(f"SERVER_INITCWND_FAILED: {type(exc).__name__}: {exc}") from exc
 
     @staticmethod
     def _tc_arm(tc: TcPrograms | None, trial: TrialConfig) -> None:
@@ -1297,6 +1357,7 @@ def build_trial(
     *,
     sysctls: tuple[str | None, str | None] = (None, None),
     tc_stats: TcTrialStats | None = None,
+    server_initcwnd: int | None = None,
 ) -> Trial:
     """Pure mapping ``TrialOutcome`` → ``Trial`` row (one field per ``trials`` column).
 
@@ -1343,6 +1404,8 @@ def build_trial(
         "cert_profile": config.cert_profile.value,
         "chain_depth": config.chain_depth,
         "recovery_arm": config.recovery_arm.value,
+        # schema v11: the server route's initcwnd read back before the trial (NULL: no iw_fit arm in the sweep)
+        "server_initcwnd": server_initcwnd,
         "repetition_index": config.repetition_index,
         "is_warmup": config.is_warmup,
         "tcp_connect_ns": client.tcp_connect_ns if client else None,

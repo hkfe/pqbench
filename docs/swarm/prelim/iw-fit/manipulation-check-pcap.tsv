@@ -1,0 +1,26 @@
+chain	rtt_ms	arm	n	flight_segments_median	flight_bytes_median	one_burst_share	first_burst_segments_median	max_gap_ms_median	syn_window_min	server_initcwnd	retransmits_max	handshake_ms_median
+hybrid|mldsa44|d1	20	base	20	6.0	7789.0	1.0	6.0	0.01	64240	[10]	0	20.7
+hybrid|mldsa44|d1	20	iw_fit	20	6.0	7789.0	1.0	6.0	0.01	64240	[10]	0	20.71
+hybrid|mldsa44|d1	100	base	20	6.0	7789.0	1.0	6.0	0.02	64240	[10]	0	100.89
+hybrid|mldsa44|d1	100	iw_fit	20	6.0	7789.0	1.0	6.0	0.02	64240	[10]	0	100.9
+hybrid|mldsa44|d2	20	base	20	9.0	11819.0	1.0	9.0	0.01	64240	[10]	0	20.78
+hybrid|mldsa44|d2	20	iw_fit	20	9.0	11819.0	1.0	9.0	0.01	64240	[11]	0	20.77
+hybrid|mldsa44|d2	100	base	20	9.0	11819.0	1.0	9.0	0.02	64240	[10]	0	100.97
+hybrid|mldsa44|d2	100	iw_fit	20	9.0	11819.0	1.0	9.0	0.02	64240	[11]	0	100.95
+hybrid|mldsa44|d3	20	base	20	11.0	15849.0	0.0	10.0	20.04	64240	[10]	0	40.77
+hybrid|mldsa44|d3	20	iw_fit	20	11.0	15849.0	1.0	11.0	0.01	64240	[15]	0	20.87
+hybrid|mldsa44|d3	100	base	20	11.0	15849.0	0.0	10.0	100.12	64240	[10]	0	201.06
+hybrid|mldsa44|d3	100	iw_fit	20	11.0	15849.0	1.0	11.0	0.02	64240	[15]	0	101.05
+hybrid|rsa2048|d1	20	base	20	2.0	2425.0	1.0	2.0	0.01	64240	[10]	0	21.08
+hybrid|rsa2048|d1	20	iw_fit	20	2.0	2425.0	1.0	2.0	0.01	64240	[10]	0	21.08
+hybrid|rsa2048|d1	100	base	20	2.0	2425.0	1.0	2.0	0.02	64240	[10]	0	101.3
+hybrid|rsa2048|d1	100	iw_fit	20	2.0	2425.0	1.0	2.0	0.02	64240	[10]	0	101.29
+hybrid|rsa2048|d2	20	base	20	3.0	3255.0	1.0	3.0	0.01	64240	[10]	0	21.11
+hybrid|rsa2048|d2	20	iw_fit	20	3.0	3255.0	1.0	3.0	0.01	64240	[10]	0	21.12
+hybrid|rsa2048|d2	100	base	20	3.0	3255.0	1.0	3.0	0.02	64240	[10]	0	101.31
+hybrid|rsa2048|d2	100	iw_fit	20	3.0	3255.0	1.0	3.0	0.02	64240	[10]	0	101.31
+hybrid|rsa2048|d3	20	base	20	3.0	4085.0	1.0	3.0	0.01	64240	[10]	0	21.14
+hybrid|rsa2048|d3	20	iw_fit	20	3.0	4085.0	1.0	3.0	0.01	64240	[10]	0	21.13
+hybrid|rsa2048|d3	100	base	20	3.0	4085.0	1.0	3.0	0.02	64240	[10]	0	101.35
+hybrid|rsa2048|d3	100	iw_fit	20	3.0	4085.0	1.0	3.0	0.02	64240	[10]	0	101.34
+# pcaps unreadable or missing: 0

@@ -20,6 +20,7 @@ Half-delay arithmetic (the RTT-doubling trap) -- see :meth:`NetemCommands.netem_
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import math
@@ -40,6 +41,12 @@ from pqbench.profiles import (
     gemodel_params,
     loss_model_name,
 )
+
+#: the kernel's initial congestion window when a route carries no ``initcwnd`` metric
+DEFAULT_INITCWND: Final[int] = 10
+#: upper bound accepted for a route ``initcwnd`` (the kernel takes far more; nothing here needs it)
+MAX_INITCWND: Final[int] = 1000
+_INITCWND_RE = re.compile(r"\binitcwnd (\d+)")
 
 __all__ = [
     "CLIENT_MAC",
@@ -317,6 +324,19 @@ class NetnsCommands:
     def addr_show_json(ns: str, dev: str) -> list[str]:
         """``ip -j addr show`` for one device."""
         return ["ip", "-n", ns, "-j", "addr", "show", "dev", dev]
+
+    @staticmethod
+    def route_replace_initcwnd(ns: str, subnet: str, dev: str, src: str, initcwnd: int | None) -> list[str]:
+        """Re-install the connected route with ``initcwnd N`` (``None``: no metric, the kernel default of 10)."""
+        argv = ["ip", "-n", ns, "route", "replace", subnet, "dev", dev, "proto", "kernel", "scope", "link", "src", src]
+        if initcwnd is not None:
+            argv += ["initcwnd", str(int(initcwnd))]
+        return argv
+
+    @staticmethod
+    def route_show(ns: str, subnet: str) -> list[str]:
+        """``ip route show`` of one prefix (the read-back of :meth:`route_replace_initcwnd`)."""
+        return ["ip", "-n", ns, "route", "show", subnet]
 
     @staticmethod
     def netns_list() -> list[str]:
@@ -861,6 +881,26 @@ class NamespaceManager:
             raise NetnsError("sysctl override did not take: " + "; ".join(problems))
         log.info("%s sysctl overrides: %s", ns, ", ".join(f"{k}={v}" for k, v in values.items()))
         return values
+
+    def set_server_initcwnd(self, initcwnd: int | None) -> int:
+        """Set ``initcwnd`` on the SERVER's route to the client and return what the route READS BACK.
+
+        ``None`` re-installs the route without the metric (kernel default, reported as
+        :data:`DEFAULT_INITCWND`).  The receive side needs no metric: the client's initial receive
+        window is its ~64 KB default, far above any first flight (checked per pcap by the
+        experiment's manipulation check).  A read-back that differs is a ``NetnsError``.
+        """
+        if initcwnd is not None and not 1 <= int(initcwnd) <= MAX_INITCWND:
+            raise NetnsError(f"initcwnd must be within [1, {MAX_INITCWND}] (got {initcwnd!r})")
+        subnet = str(ipaddress.ip_network(f"{self.server_ip}/{self.prefix_len}", strict=False))
+        self._run(NetnsCommands.route_replace_initcwnd(self.server_ns, subnet, self.veth_server, self.server_ip, initcwnd))
+        shown = self._run(NetnsCommands.route_show(self.server_ns, subnet)).stdout
+        match = _INITCWND_RE.search(shown)
+        got = int(match.group(1)) if match else DEFAULT_INITCWND
+        want = DEFAULT_INITCWND if initcwnd is None else int(initcwnd)
+        if got != want:
+            raise NetnsError(f"{self.server_ns}: route initcwnd reads {got}, not {want} ({shown.strip()!r})")
+        return got
 
     # -- per-trial / per-run helpers -----------------------------------------------
     def flush_tcp_metrics(self) -> None:

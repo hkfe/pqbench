@@ -46,7 +46,7 @@ from pqbench.storage import (
     iso_utc_now,
     trial_keys,
 )
-from pqbench.storage.repository import V5_TRIAL_COLUMNS, V6_TRIAL_COLUMNS, V7_TRIAL_COLUMNS, V10_TRIAL_COLUMNS
+from pqbench.storage.repository import V5_TRIAL_COLUMNS, V6_TRIAL_COLUMNS, V7_TRIAL_COLUMNS, V10_TRIAL_COLUMNS, V11_TRIAL_COLUMNS
 
 # SPEC.md §4.4 column names, verbatim. The schema must contain every one of them.
 SPEC_RUNS_COLUMNS = (
@@ -135,6 +135,7 @@ def full_trial(run_id: int) -> Trial:
         mtu=1500, pcap_path="runs/1/pcaps/trial-000042.pcap",
         ch_recovery_mode="rto", sf_recovery_mode="fast",  # CHECK-constrained (schema v4)
         ch_lost_segments="[1]", sf_lost_segments="[]",
+        server_initcwnd=14,  # CHECK-constrained 1..1000 (schema v11)
     )
     return Trial(**values)
 
@@ -181,14 +182,28 @@ V8_CHECK = (
 )
 V9_CHECK = V8_CHECK[:-2] + ",'ack_hold2','tail_guard_ack_hold2'))"
 V10_CHECK = V9_CHECK[:-2] + ",'srv_trailer'))"
+V11_CHECK = V10_CHECK[:-2] + ",'iw_fit','iw_fit_ack_hold2','iw_fit_srv_trailer'))"
 V6_CHECK = "CHECK (recovery_arm IN ('base','rto_low','tlp_floor_c','tlp_floor_cs','ack_hold','delack_srv'))"
 V5_CHECK = "CHECK (recovery_arm IN ('base','rto_low','tlp_floor_c','tlp_floor_cs'))"
 V3_CHECK = "CHECK (recovery_arm IN ('base','rto_low'))"
 
 
+def v10_schema_sql() -> str:
+    """The packaged schema as it was at version 10: the schema-v11 column removed, the v10 arm CHECK back."""
+    current = ResultRepository.schema_sql()
+    assert current.count(V11_CHECK) == 1
+    current = current.replace(V11_CHECK, V10_CHECK)
+    start = current.index("  -- + schema v11: the SERVER route's initcwnd")
+    marker = "BETWEEN 1 AND 1000),\n"
+    end = current.index(marker, start) + len(marker)
+    older = current[:start] + current[end:]
+    assert "server_initcwnd" not in older and "srv_trailer_wire_frames" in older
+    return older
+
+
 def v9_schema_sql() -> str:
     """The packaged schema as it was at version 9: the schema-v10 trailer block removed, the v9 arm CHECK back."""
-    current = ResultRepository.schema_sql()
+    current = v10_schema_sql()
     assert current.count(V10_CHECK) == 1
     current = current.replace(V10_CHECK, V9_CHECK)
     start = current.index("  -- + schema v10: the server-flight trailer's audit trail")
@@ -222,7 +237,7 @@ def write_v6_database(path: Path, *, stamp: int = 6, with_trial: bool = True) ->
             run.pop("run_id")
             conn.execute(f"INSERT INTO runs ({', '.join(run)}) VALUES ({', '.join('?' * len(run))})", list(run.values()))
             trial = {k: v for k, v in make_trial(1).to_row().items()
-                     if k != "trial_id" and k not in V7_TRIAL_COLUMNS and k not in V10_TRIAL_COLUMNS}
+                     if k != "trial_id" and k not in V7_TRIAL_COLUMNS and k not in V10_TRIAL_COLUMNS and k not in V11_TRIAL_COLUMNS}
             conn.execute(f"INSERT INTO trials ({', '.join(trial)}) VALUES ({', '.join('?' * len(trial))})",
                          list(trial.values()))
         conn.execute(f"PRAGMA user_version = {stamp:d}")
@@ -256,7 +271,7 @@ def write_v5_database(path: Path, *, stamp: int = 5, with_trial: bool = True) ->
             conn.execute(f"INSERT INTO runs ({', '.join(run)}) VALUES ({', '.join('?' * len(run))})", list(run.values()))
             trial = {k: v for k, v in make_trial(1).to_row().items()
                      if k != "trial_id" and k not in V6_TRIAL_COLUMNS and k not in V7_TRIAL_COLUMNS
-                     and k not in V10_TRIAL_COLUMNS}
+                     and k not in V10_TRIAL_COLUMNS and k not in V11_TRIAL_COLUMNS}
             conn.execute(f"INSERT INTO trials ({', '.join(trial)}) VALUES ({', '.join('?' * len(trial))})",
                          list(trial.values()))
         conn.execute(f"PRAGMA user_version = {stamp:d}")
@@ -300,7 +315,7 @@ def write_v3_database(path: Path, *, stamp: int = 3, with_trial: bool = True) ->
             conn.execute(f"INSERT INTO runs ({', '.join(run)}) VALUES ({', '.join('?' * len(run))})", list(run.values()))
             trial = {k: v for k, v in make_trial(1).to_row().items()
                      if k != "trial_id" and k not in V5_TRIAL_COLUMNS and k not in V6_TRIAL_COLUMNS
-                     and k not in V7_TRIAL_COLUMNS and k not in V10_TRIAL_COLUMNS
+                     and k not in V7_TRIAL_COLUMNS and k not in V10_TRIAL_COLUMNS and k not in V11_TRIAL_COLUMNS
                      and not k.startswith(("ch_", "sf_", "syn_ret", "synack_", "syn_phase", "syn_rtt"))}
             conn.execute(f"INSERT INTO trials ({', '.join(trial)}) VALUES ({', '.join('?' * len(trial))})",
                          list(trial.values()))
@@ -357,7 +372,7 @@ class TestSchema:
         assert repo.table_names() == ["packets", "profile_verifications", "runs", "trials"]
 
     def test_init_schema_stamps_schema_version(self, repo: ResultRepository, db_path: Path) -> None:
-        assert SCHEMA_VERSION == 10  # 2 rtt_quantum_ms; 3 the recovery arm; 4 first-flight attribution; 5 the tlp floor; 6 ack_hold + forced drops; 7 the tail guard; 8 ack_hold_tlp_floor_cs; 9 ack_hold2; 10 srv_trailer
+        assert SCHEMA_VERSION == 11  # 2 rtt_quantum_ms; 3 the recovery arm; 4 first-flight attribution; 5 the tlp floor; 6 ack_hold + forced drops; 7 the tail guard; 8 ack_hold_tlp_floor_cs; 9 ack_hold2; 10 srv_trailer; 11 iw_fit
         assert repo.schema_version() == SCHEMA_VERSION
         repo.init_schema()  # idempotent: the stamp stays
         assert repo.schema_version() == SCHEMA_VERSION
@@ -541,7 +556,7 @@ class TestMigration:
     })
 
     def test_registered_migration_adds_exactly_the_v4_columns(self) -> None:
-        assert set(MIGRATIONS) == {3, 4, 5, 6, 7, 8, 9}
+        assert set(MIGRATIONS) == {3, 4, 5, 6, 7, 8, 9, 10}
         assert MIGRATIONS[3].added_columns["trials"] == self.V4
         assert MIGRATIONS[4].added_columns["trials"] == frozenset(V5_TRIAL_COLUMNS)
         assert MIGRATIONS[5].added_columns["trials"] == frozenset(V6_TRIAL_COLUMNS)
@@ -587,8 +602,8 @@ class TestMigration:
     def test_migrate_upgrades_in_place_and_matches_a_fresh_schema(self, tmp_path: Path) -> None:
         path = write_v3_database(tmp_path / "v3.db")
         with ResultRepository(path) as repo:
-            assert repo.migrate() == [4, 5, 6, 7, 8, 9, 10]
-            assert repo.schema_version() == SCHEMA_VERSION == 10 and not repo.needs_migration
+            assert repo.migrate() == [4, 5, 6, 7, 8, 9, 10, 11]
+            assert repo.schema_version() == SCHEMA_VERSION == 11 and not repo.needs_migration
             migrated_types = repo.table_column_types("trials")
             migrated_order = repo.table_columns("trials")
             [old] = repo.fetch_trials(1)
@@ -616,8 +631,8 @@ class TestMigration:
         path = write_v3_database(tmp_path / "v0.db", stamp=0)
         with ResultRepository(path) as repo:
             assert repo.schema_version() == 0 and repo.needs_migration
-            assert repo.migrate() == [4, 5, 6, 7, 8, 9, 10]
-            assert repo.schema_version() == 10
+            assert repo.migrate() == [4, 5, 6, 7, 8, 9, 10, 11]
+            assert repo.schema_version() == 11
 
     def test_failed_migration_leaves_the_file_unchanged(self, tmp_path: Path,
                                                         monkeypatch: pytest.MonkeyPatch) -> None:
@@ -664,8 +679,8 @@ class TestMigrationV6:
         with ResultRepository(path) as repo:
             with pytest.raises(StorageError, match="migrate-db"):
                 repo.insert_trial(make_trial(1, repetition_index=7))
-            assert repo.migrate() == [6, 7, 8, 9, 10]
-            assert repo.schema_version() == 10 and not repo.needs_migration
+            assert repo.migrate() == [6, 7, 8, 9, 10, 11]
+            assert repo.schema_version() == 11 and not repo.needs_migration
             [old] = repo.fetch_trials(1)
             assert old.trial_id == 1 and old.drop_target is None
             # the v5 arms survive the second rebuild
@@ -694,8 +709,8 @@ class TestMigrationV6:
         finally:
             conn.close()
         with ResultRepository(path) as repo:
-            assert repo.migrate() == [5, 6, 7, 8, 9, 10]
-            assert repo.schema_version() == 10
+            assert repo.migrate() == [5, 6, 7, 8, 9, 10, 11]
+            assert repo.schema_version() == 11
             run_id = repo.create_run(make_run())
             for i, arm in enumerate(("base", "rto_low", "tlp_floor_c", "tlp_floor_cs", "ack_hold", "delack_srv")):
                 repo.insert_trial(make_trial(run_id, repetition_index=i, recovery_arm=arm))
@@ -730,8 +745,8 @@ class TestMigrationV7:
 
     def test_the_v10_check_admits_exactly_the_profiles_arms(self) -> None:
         from pqbench.profiles import RecoveryArm
-        assert V10_CHECK in ResultRepository.schema_sql()
-        assert V10_CHECK == "CHECK (recovery_arm IN (" + ",".join(f"'{a.value}'" for a in RecoveryArm) + "))"
+        assert V11_CHECK in ResultRepository.schema_sql()
+        assert V11_CHECK == "CHECK (recovery_arm IN (" + ",".join(f"'{a.value}'" for a in RecoveryArm) + "))"
 
     def test_v6_database_migrates_rebuilding_the_check(self, tmp_path: Path) -> None:
         path = write_v6_database(tmp_path / "v6.db")
@@ -743,8 +758,8 @@ class TestMigrationV7:
         with ResultRepository(path) as repo:
             with pytest.raises(StorageError, match="migrate-db"):
                 repo.insert_trial(make_trial(1, repetition_index=7))
-            assert repo.migrate() == [7, 8, 9, 10]
-            assert repo.schema_version() == 10 and not repo.needs_migration
+            assert repo.migrate() == [7, 8, 9, 10, 11]
+            assert repo.schema_version() == 11 and not repo.needs_migration
             [old] = repo.fetch_trials(1)
             assert old.trial_id == 1 and old.tail_guard_variant is None
             # the v5 and v6 arms survive the third rebuild; every guard arm is admitted
@@ -787,8 +802,8 @@ class TestMigrationV8:
         with ResultRepository(path) as repo:
             with pytest.raises(StorageError, match="migrate-db"):
                 repo.create_run(make_run())
-            assert repo.migrate() == [8, 9, 10]
-            assert repo.schema_version() == 10 and not repo.needs_migration
+            assert repo.migrate() == [8, 9, 10, 11]
+            assert repo.schema_version() == 11 and not repo.needs_migration
             assert repo.migrate() == []
             run_id = repo.create_run(make_run())
             for i, arm in enumerate(("ack_hold_tlp_floor_cs", "tail_guard_ack_hold_tlp_floor_cs", "tail_guard_ack_hold")):
@@ -819,7 +834,7 @@ class TestMigrationV9:
         with ResultRepository(path) as repo:
             with pytest.raises(StorageError, match="migrate-db"):
                 repo.create_run(make_run())
-            assert repo.migrate() == [9, 10]
+            assert repo.migrate() == [9, 10, 11]
             run_id = repo.create_run(make_run())
             for i, arm in enumerate(("ack_hold2", "tail_guard_ack_hold2", "ack_hold_tlp_floor_cs")):
                 tid = repo.insert_trial(make_trial(run_id, repetition_index=i, recovery_arm=arm))
@@ -845,7 +860,7 @@ class TestMigrationV10:
         with ResultRepository(path) as repo:
             with pytest.raises(StorageError, match="migrate-db"):
                 repo.create_run(make_run())
-            assert repo.migrate() == [10]
+            assert repo.migrate() == [10, 11]
             run_id = repo.create_run(make_run())
             tid = repo.insert_trial(make_trial(run_id, repetition_index=0, recovery_arm="srv_trailer",
                                                srv_trailer_records=1, srv_trailer_bytes=23,
@@ -859,6 +874,57 @@ class TestMigrationV10:
         with ResultRepository(tmp_path / "fresh.db") as fresh:
             fresh.init_schema()
             assert fresh.table_columns("trials") == migrated
+
+
+class TestMigrationV11:
+    """Schema v11 (DESIGN §13.48): the iw_fit arms and ``trials.server_initcwnd``."""
+
+    def _v10_db(self, path: Path) -> None:
+        conn = sqlite3.connect(path)
+        try:
+            conn.executescript(v10_schema_sql())
+            conn.execute("PRAGMA user_version = 10")
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_v10_database_migrates_adds_the_column_and_admits_the_iw_fit_arms(self, tmp_path: Path) -> None:
+        from pqbench.storage.repository import V11_TRIAL_COLUMNS
+        assert MIGRATIONS[10].added_columns["trials"] == frozenset(V11_TRIAL_COLUMNS) == {"server_initcwnd"}
+        path = tmp_path / "v10.db"
+        self._v10_db(path)
+        with ResultRepository.open_read_only(path) as repo:
+            assert repo.schema_version() == 10 and repo.needs_migration
+        with ResultRepository(path) as repo:
+            with pytest.raises(StorageError, match="migrate-db"):
+                repo.create_run(make_run())
+            assert repo.migrate() == [11]
+            run_id = repo.create_run(make_run())
+            for i, (arm, iw) in enumerate((("iw_fit", 14), ("iw_fit_ack_hold2", 15), ("iw_fit_srv_trailer", 16), ("base", 10))):
+                tid = repo.insert_trial(make_trial(run_id, repetition_index=i, recovery_arm=arm, server_initcwnd=iw))
+                got = repo.fetch_trial(tid)
+                assert (got.recovery_arm, got.server_initcwnd) == (arm, iw)
+            tid = repo.insert_trial(make_trial(run_id, repetition_index=9))
+            assert repo.fetch_trial(tid).server_initcwnd is None
+            migrated = repo.table_columns("trials")
+        with ResultRepository(tmp_path / "fresh.db") as fresh:
+            fresh.init_schema()
+            assert fresh.table_columns("trials") == migrated
+
+    @pytest.mark.parametrize("bad", [0, -3, 1001])
+    def test_server_initcwnd_is_checked_in_a_fresh_and_a_migrated_database(self, tmp_path: Path, bad: int) -> None:
+        with ResultRepository(tmp_path / "fresh.db") as fresh:
+            fresh.init_schema()
+            run_id = fresh.create_run(make_run())
+            with pytest.raises(StorageError, match="CHECK constraint"):
+                fresh.insert_trial(make_trial(run_id, repetition_index=0, server_initcwnd=bad))
+        path = tmp_path / "v10.db"
+        self._v10_db(path)
+        with ResultRepository(path) as repo:
+            repo.migrate()
+            run_id = repo.create_run(make_run())
+            with pytest.raises(StorageError, match="CHECK constraint"):
+                repo.insert_trial(make_trial(run_id, repetition_index=0, server_initcwnd=bad))
 
 
 class TestRuns:

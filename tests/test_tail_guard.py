@@ -38,19 +38,21 @@ GUARD_BLOCK = {
 
 
 def test_the_arms_mirror_the_rust_enum() -> None:
-    assert [a.value for a in RecoveryArm] == [
+    assert [a.value for a in RecoveryArm if not a.fits_server_iw] == [
         "base", "rto_low", "tlp_floor_c", "tlp_floor_cs", "ack_hold", "delack_srv", "ack_hold_tlp_floor_cs",
         "tail_guard", "tail_guard_rto_low", "tail_guard_tlp_floor_c", "tail_guard_tlp_floor_cs",
         "tail_guard_ack_hold", "tail_guard_delack_srv", "tail_guard_ack_hold_tlp_floor_cs", "ack_hold2",
         "tail_guard_ack_hold2", "srv_trailer",
     ]
+    # the iw_fit arms are a Python-side modifier (DESIGN §13.48): not in the Rust enum, the cores run core_arm
+    assert [a.value for a in RecoveryArm if a.fits_server_iw] == ["iw_fit", "iw_fit_ack_hold2", "iw_fit_srv_trailer"]
 
     def parts(a: RecoveryArm) -> tuple[bool, ...]:
         return (a.lowers_rto_floor, a.late_floor_client, a.late_floor_server, a.delays_server_acks,
                 a.holds_server_acks, a.needs_rto_min_us)
 
     # each combined arm is exactly its component plus the guard (DESIGN §13.42), and only those send one
-    for arm in RecoveryArm:
+    for arm in (a for a in RecoveryArm if not a.fits_server_iw):
         inner = arm.without_tail_guard
         assert not inner.sends_tail_guard
         assert parts(arm) == parts(inner), arm
@@ -63,7 +65,7 @@ def test_the_arms_mirror_the_rust_enum() -> None:
     # the tc program is switched on for the ack_hold arms (alone, guarded, with the late floor) and nothing else
     assert TC_RECOVERY_ARMS == {RecoveryArm.ACK_HOLD, RecoveryArm.TAIL_GUARD_ACK_HOLD, RecoveryArm.ACK_HOLD_TLP_FLOOR_CS,
                                 RecoveryArm.TAIL_GUARD_ACK_HOLD_TLP_FLOOR_CS, RecoveryArm.ACK_HOLD2,
-                                RecoveryArm.TAIL_GUARD_ACK_HOLD2}
+                                RecoveryArm.TAIL_GUARD_ACK_HOLD2, RecoveryArm.IW_FIT_ACK_HOLD2}
     # ack_hold_tlp_floor_cs (DESIGN §13.44) is exactly ack_hold + tlp_floor_cs
     both = RecoveryArm.ACK_HOLD_TLP_FLOOR_CS
     assert parts(both) == tuple(x or y for x, y in zip(parts(RecoveryArm.ACK_HOLD), parts(RecoveryArm.TLP_FLOOR_CS),
@@ -129,8 +131,8 @@ def test_client_argv_carries_the_variant_only_on_guard_arms(tmp_path: Path) -> N
         client = runner.client_argv(cfg, 4433)
         server = runner.server_argv(cfg, 0)
         # both peers always run the same arm
-        assert client[client.index("--recovery-arm") + 1] == arm.value
-        assert server[server.index("--recovery-arm") + 1] == arm.value
+        assert client[client.index("--recovery-arm") + 1] == arm.core_arm.value
+        assert server[server.index("--recovery-arm") + 1] == arm.core_arm.value
         assert "--tail-guard-variant" not in server, "the server needs no variant"
         if arm.sends_tail_guard:
             assert client[client.index("--tail-guard-variant") + 1] == "guard_ccs_x2"
@@ -245,12 +247,12 @@ def test_combined_arms_get_both_interventions(tmp_path: Path) -> None:
         client = runner.client_argv(cfg, 4433)
         server = runner.server_argv(cfg, 0)
         # the core decomposes the arm itself; the orchestrator hands over the one name and the guard variant
-        assert client[client.index("--recovery-arm") + 1] == arm.value
-        assert server[server.index("--recovery-arm") + 1] == arm.value
+        assert client[client.index("--recovery-arm") + 1] == arm.core_arm.value
+        assert server[server.index("--recovery-arm") + 1] == arm.core_arm.value
         assert ("--tail-guard-variant" in client) == arm.sends_tail_guard
         # the tc program withholds on both ack_hold arms only; observe-only everywhere
         tc = TcConfig.for_trial(cfg)
-        assert tc.ack_hold == (arm.without_tail_guard in (RecoveryArm.ACK_HOLD, RecoveryArm.ACK_HOLD_TLP_FLOOR_CS,
+        assert tc.ack_hold == (arm.core_arm.without_tail_guard in (RecoveryArm.ACK_HOLD, RecoveryArm.ACK_HOLD_TLP_FLOOR_CS,
                                                                 RecoveryArm.ACK_HOLD2))
         assert tc.observe
 

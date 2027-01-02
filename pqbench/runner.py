@@ -578,7 +578,7 @@ class TrialRunner:
             # Both peers must run the SAME arm: the server sends the certificate flight and the
             # client waits for it, so a floor on only one side measures neither arm.
             "--recovery-arm",
-            config.recovery_arm.value,
+            config.recovery_arm.core_arm.value,
             "--rto-min-us",
             str(self._rto_min_us),
         ]
@@ -601,7 +601,7 @@ class TrialRunner:
             "--timeout-ms",
             str(int(self._timeout_s * 1000)),
             "--recovery-arm",
-            config.recovery_arm.value,
+            config.recovery_arm.core_arm.value,
             "--rto-min-us",
             str(self._rto_min_us),
             # Browser-size padding (DESIGN.md §13.33): omitted when 0 so the minimal-hello argv
