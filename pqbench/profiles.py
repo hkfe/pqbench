@@ -142,17 +142,24 @@ class RecoveryArm(enum.StrEnum):
     IW_FIT = "iw_fit"
     IW_FIT_ACK_HOLD2 = "iw_fit_ack_hold2"
     IW_FIT_SRV_TRAILER = "iw_fit_srv_trailer"
+    #: the student's complete server-side solution, the "PQ server handshake profile" (DESIGN.md §13.49):
+    #: ``iw_fit`` + ``ack_hold2`` + ``srv_trailer`` in ONE arm.  The cores run ``srv_trailer`` (the only
+    #: component with a Rust side; ``ack_hold2`` is a tc tag the orchestrator acts on, ``iw_fit`` a route
+    #: metric), so no Rust change is needed and every component's per-trial columns are recorded.
+    PROFILE = "profile"
 
     @property
     def fits_server_iw(self) -> bool:
         """Whether the orchestrator sizes the server's route initcwnd to the first flight."""
-        return self.value == "iw_fit" or self.value.startswith("iw_fit_")
+        return self.value == "iw_fit" or self.value.startswith("iw_fit_") or self is RecoveryArm.PROFILE
 
     @property
     def core_arm(self) -> RecoveryArm:
         """The arm the ``pqbench-core`` processes are told to run: ``iw_fit_X`` -> ``X``, ``iw_fit`` -> ``base``."""
         if self is RecoveryArm.IW_FIT:
             return RecoveryArm.BASE
+        if self is RecoveryArm.PROFILE:
+            return RecoveryArm.SRV_TRAILER
         if self.fits_server_iw:
             return RecoveryArm(self.value.removeprefix("iw_fit_"))
         return self
@@ -203,14 +210,14 @@ class RecoveryArm(enum.StrEnum):
     @property
     def holds_server_acks(self) -> bool:
         """Whether the orchestrator switches the tc ACK-withholding program on (``ack_hold`` arms)."""
-        return self.core_arm.without_tail_guard in (
+        return self is RecoveryArm.PROFILE or self.core_arm.without_tail_guard in (
             RecoveryArm.ACK_HOLD, RecoveryArm.ACK_HOLD_TLP_FLOOR_CS, RecoveryArm.ACK_HOLD2
         )
 
     @property
     def gates_hold_on_fresh_head(self) -> bool:
         """Whether the tc hold runs with its fresh-head gate (``ack_hold2``, DESIGN.md §13.45)."""
-        return self.core_arm.without_tail_guard is RecoveryArm.ACK_HOLD2
+        return self is RecoveryArm.PROFILE or self.core_arm.without_tail_guard is RecoveryArm.ACK_HOLD2
 
     @property
     def sends_srv_trailer(self) -> bool:
@@ -270,6 +277,7 @@ RECOVERY_ARM_DESCRIPTIONS: Final[Mapping[RecoveryArm, str]] = MappingProxyType(
         RecoveryArm.IW_FIT: "server route initcwnd = ceil(first flight / MSS) + 1 (the flight leaves in one burst)",
         RecoveryArm.IW_FIT_ACK_HOLD2: "iw_fit + ack_hold2",
         RecoveryArm.IW_FIT_SRV_TRAILER: "iw_fit + srv_trailer",
+        RecoveryArm.PROFILE: "the PQ server handshake profile: iw_fit + ack_hold2 + srv_trailer",
     }
 )
 
